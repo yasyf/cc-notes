@@ -353,7 +353,7 @@ func (s *Store) actor(ctx context.Context) (name, email string, err error) {
 	return s.Git.AuthorIdent(ctx)
 }
 
-func session() string {
+func session(ctx context.Context) string {
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
@@ -364,24 +364,24 @@ func session() string {
 		return value
 	}
 	if sock := os.Getenv(cursorAgentSocketEnv); sock != "" {
-		return cursorAgentSessionID(sock)
+		return cursorAgentSessionID(ctx, sock)
 	}
 	return ""
 }
 
-func cursorAgentSessionID(sockPath string) string {
+func cursorAgentSessionID(ctx context.Context, sockPath string) string {
 	dialer := &net.Dialer{Timeout: cursorSocketTimeout}
 	transport := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", sockPath)
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(dialCtx, "unix", sockPath)
 		},
 	}
 	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), cursorSocketTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, cursorSocketTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost"+cursorAgentIDPath, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost"+cursorAgentIDPath, nil)
 	if err != nil {
 		return ""
 	}

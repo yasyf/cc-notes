@@ -40,7 +40,7 @@ func (s *Store) create(ctx context.Context, ops []model.Op, deduplicate bool) (m
 		return nil, fmt.Errorf("create: first op is %s, want create_note, create_task, create_sprint, create_project, create_doc, create_log, create_runbook, create_investigation, create_plan, or create_answer", ops[0].OpKind())
 	}
 	kind := create.CreateKind()
-	pack, err := roundTrip(model.Pack{Lamport: 1, Session: session(), Ops: ops})
+	pack, err := roundTrip(model.Pack{Lamport: 1, Session: session(ctx), Ops: ops})
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", kind, err)
 	}
@@ -141,7 +141,7 @@ func (s *Store) appendBuilt(ctx context.Context, ref string, build func(context.
 		if err != nil {
 			return nil, fmt.Errorf("append to %s: %w", ref, err)
 		}
-		pack := model.Pack{Lamport: top + 1, Session: session(), Ops: validated.Ops}
+		pack := model.Pack{Lamport: top + 1, Session: session(ctx), Ops: validated.Ops}
 		sig := gitobj.Signature{Name: name, Email: email, When: s.now()}
 		sha, err := s.Repo.WriteOpsCommit(ctx, []model.SHA{tip}, sig, "cc-notes: "+strings.Join(kinds, " "), pack)
 		if err != nil {
@@ -211,7 +211,7 @@ func (s *Store) Compact(ctx context.Context, ref string) (model.Snapshot, error)
 			CoversLamport: topLamport(chain),
 			CoversShas:    coversShas,
 		}
-		pack, err := roundTrip(model.Pack{Lamport: topLamport(chain) + 1, Session: session(), Ops: []model.Op{checkpoint}})
+		pack, err := roundTrip(model.Pack{Lamport: topLamport(chain) + 1, Session: session(ctx), Ops: []model.Op{checkpoint}})
 		if err != nil {
 			return nil, fmt.Errorf("compact %s: %w", ref, err)
 		}
@@ -256,7 +256,7 @@ func (s *Store) Merge(ctx context.Context, ref string, ours, theirs model.SHA) (
 		}
 		top = max(top, side)
 	}
-	pack := model.Pack{Lamport: top + 1, Session: session()}
+	pack := model.Pack{Lamport: top + 1, Session: session(ctx)}
 	sig, _, err := s.signature(ctx)
 	if err != nil {
 		return "", fmt.Errorf("merge %s: %w", ref, err)
