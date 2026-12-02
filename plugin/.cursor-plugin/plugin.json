@@ -1,0 +1,24 @@
+{
+  "name": "cc-notes",
+  "displayName": "cc-notes",
+  "version": "0.76.30",
+  "description": "Git-native notes, docs, logs, and tasks layer for AI agents — durable, synced work items, design decisions, append-only journals, runbooks, investigations, approved plans recorded verbatim, and a sprint/project grouping layer stored as objects in the git ODB on refs/cc-notes/*.",
+  "author": {
+    "name": "yasyf"
+  },
+  "homepage": "https://github.com/yasyf/cc-notes",
+  "repository": "https://github.com/yasyf/cc-notes",
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "tasks",
+    "notes",
+    "agents",
+    "crdt",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "rules": "./rules/",
+  "hooks": "./cursor-hooks.json",
+  "mcpServers": "./mcp.cursor.json"
+}

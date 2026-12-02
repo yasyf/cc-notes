@@ -79,7 +79,7 @@ class MemoryWrite(CustomCondition):
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("Write|Edit|MultiEdit"), MemoryWrite(), CcNotesAvailable()],
+    only_if=[Tool("Write|Edit|MultiEdit|StrReplace"), MemoryWrite(), CcNotesAvailable()],
     tests={
         Input(tool="Read", file="/n/.cc-pool/p/memory/x.md"): Allow(),
         Input(tool="Write", file="internal/store/store.go", content="x = 1\n"): Allow(),

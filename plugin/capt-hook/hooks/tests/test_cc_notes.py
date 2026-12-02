@@ -50,6 +50,7 @@ from hooks.answers import (
     record_user_answers,
     refine_user_answers,
     restore_answers_after_compact,
+    restore_answers_after_precompact,
     stage_prompt_answers,
 )
 import hooks.answers as answers_module
@@ -159,11 +160,16 @@ import hooks.compact as compact
 from hooks.compact import (
     CompactResume,
     MAX_ENTRIES,
+    PendingCompactAnswers,
+    PendingCompactEntities,
+    PendingCompactRestore,
     TouchedEntities,
     TouchedEntity,
     _classify,
+    mark_pending_compact_restore,
     record_touched_entities,
     restore_after_compact,
+    restore_after_precompact,
 )
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
@@ -5588,6 +5594,163 @@ def test_answer_reads_spawn_once_until_the_authority_changes(monkeypatch, tmp_pa
     common.branch_answers(evt)
     common.branch_answers(evt)
     check("cache: a storage binding in any spelling always runs", calls == [BRANCH_ANSWER_LIST] * 6, repr(calls))
+
+
+def test_cursor_mcp_tool_names(tmp_path) -> None:
+    """Cursor MCP naming forms resolve through cc_notes_mcp_tool while rejecting foreign servers."""
+    cases: list[tuple[str, str | None]] = [
+        ("MCP:cc-notes:note_add", "note_add"),
+        ("MCP:cc-notes/task_done", "task_done"),
+        ("MCP:plugin_cc-notes_cc-notes:status", "status"),
+        ("MCP:user-cc-notes:doc_add", "doc_add"),
+        ("user-cc-notes-note_add", "note_add"),
+        ("mcp__user-cc-notes__status", "status"),
+        ("MCP:evil:note_add", None),
+        ("MCP:cc-notes-evil:status", None),
+        ("MCP:cc-notes", None),
+        ("MCP:cc-notes:", None),
+        ("user-cc-notes-", None),
+        ("user-other-note_add", None),
+    ]
+    for tool_name, expected in cases:
+        got = cc_notes_mcp_tool(tool_name)
+        check(f"cursor-mcp: {tool_name!r} -> {expected!r}", got == expected, repr(got))
+
+    write_cond = workflow.CcNotesMcpWrite()
+    check(
+        "cursor-mcp: CcNotesMcpWrite matches Cursor note_add",
+        check_condition(write_cond, mock_tool_event(tool="MCP:cc-notes:note_add", event=Event.PostToolUse, session_dir=tmp_path)),
+    )
+    check(
+        "cursor-mcp: CcNotesMcpWrite rejects Cursor read tool",
+        not check_condition(write_cond, mock_tool_event(tool="MCP:cc-notes:status", event=Event.PostToolUse, session_dir=tmp_path)),
+    )
+    check(
+        "cursor-mcp: CcNotesMcpWrite rejects foreign Cursor server",
+        not check_condition(write_cond, mock_tool_event(tool="MCP:evil:note_add", event=Event.PostToolUse, session_dir=tmp_path)),
+    )
+
+    mcp_evt = mock_tool_event(
+        tool="MCP:cc-notes:note_add",
+        event=Event.PostToolUse,
+        tool_input={"title": "Cursor note"},
+        output=json.dumps({"id": "cur0001aaaa", "title": "Cursor note"}),
+        session_dir=tmp_path / "compact",
+    )
+    record_touched_entities(mcp_evt)
+    touched = mcp_evt.ctx.s.load(TouchedEntities).entries
+    check("cursor-mcp: compact tracker records Cursor MCP create", [e.id for e in touched] == ["cur0001aaaa"], repr(touched))
+
+
+def test_cursor_ask_question_schema(monkeypatch, tmp_path) -> None:
+    """Cursor AskQuestion payloads map id/prompt/options[].label and multi-select lists cleanly."""
+    monkeypatch.setattr(common.shutil, "which", lambda _name, **_: "/usr/bin/cc-notes")
+    questions = [
+        {
+            "id": "db",
+            "prompt": "Which database?",
+            "options": [
+                {"id": "pg", "label": "PostgreSQL"},
+                {"id": "sqlite", "label": "SQLite"},
+            ],
+        },
+        {
+            "id": "targets",
+            "prompt": "Which targets?",
+            "allow_multiple": True,
+            "options": [
+                {"id": "ide", "label": "Cursor IDE"},
+                {"id": "cloud", "label": "Cloud Agents"},
+            ],
+        },
+    ]
+    evt = mock_tool_event(
+        tool="AskQuestion",
+        event=Event.PostToolUse,
+        tool_input={"questions": questions},
+        session_dir=tmp_path,
+    )
+    evt._raw["tool_response"] = {
+        "answers": {
+            "db": "pg",
+            "targets": ["ide", "cloud"],
+        }
+    }
+    calls: list[tuple[str, ...]] = []
+    ids = iter(("ansc001aaaa", "ansc002bbbb"))
+
+    def _call(args, *, input=None, timeout=30, env=None, throw=True):
+        calls.append(tuple(args[1:]))
+        if args[1:3] == ["answer", "add"]:
+            return json.dumps({"id": next(ids)})
+        return "{}"
+
+    monkeypatch.setattr(evt.ctx, "call_cli", _call)
+    monkeypatch.setattr(evt.ctx, "git", stub_git(ANSWER_GIT))
+    record_user_answers(evt)
+    adds = answer_adds(calls)
+    check("cursor-ask: recorded both questions", len(adds) == 2, repr(adds))
+    check(
+        "cursor-ask: resolved option id to label",
+        "Which database?" in adds[0] and "PostgreSQL" in adds[0],
+        repr(adds[0]),
+    )
+    check(
+        "cursor-ask: resolved multi-select option ids to comma-joined labels",
+        "Which targets?" in adds[1] and "Cursor IDE, Cloud Agents" in adds[1],
+        repr(adds[1]),
+    )
+
+
+def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
+    """PreCompact arms UserPromptSubmit restoration for Cursor; SessionStart(compact) clears it on Claude Code."""
+    monkeypatch.setattr(common.shutil, "which", lambda _name, **_: "/usr/bin/cc-notes")
+
+    # Cursor path: PreCompact -> UserPromptSubmit restores entities + answers once, then clears.
+    cur_dir = tmp_path / "cursor"
+    pre = mock_event("PreCompact", session_dir=cur_dir)
+    _seed_touched(pre, [TouchedEntity(id="aaa0001", kind="note", title="Cursor Note", verbs=["create"], seq=0)])
+    with pre.ctx.s[SessionAnswers].mutate() as st:
+        st.lines.append("ans0001aaaa")
+    mark_pending_compact_restore(pre)
+    pending = pre.ctx.s.load(PendingCompactRestore)
+    check("precompact: sets both pending flags", pending.entities and pending.answers, repr(pending))
+
+    prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
+    check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
+    check("precompact: PendingCompactAnswers matches", check_condition(PendingCompactAnswers(), prompt))
+    ent_res = restore_after_precompact(prompt)
+    check("precompact: restores touched entities on next prompt", ent_res is not None and "Cursor Note" in ent_res.message, repr(ent_res))
+    check("precompact: clears entities pending flag", not check_condition(PendingCompactEntities(), prompt))
+
+    monkeypatch.setattr(
+        prompt.ctx,
+        "call_cli",
+        stub_cli({("answer", "list", "--json"): json.dumps([durable_answer("ans0001aaaa", title="Use Go?", body="Yes")])}),
+    )
+    ans_res = restore_answers_after_precompact(prompt)
+    check("precompact: restores session answers on next prompt", ans_res is not None and "ans0001" in ans_res.message, repr(ans_res))
+    check("precompact: clears answers pending flag", not check_condition(PendingCompactAnswers(), prompt))
+
+    # Claude Code path: PreCompact followed by SessionStart(source="compact") clears pending flags so UserPromptSubmit never double-injects.
+    cc_dir = tmp_path / "claude"
+    cc_pre = mock_event("PreCompact", session_dir=cc_dir)
+    _seed_touched(cc_pre, [TouchedEntity(id="bbb0002", kind="task", title="CC Task", verbs=["create"], seq=0)])
+    with cc_pre.ctx.s[SessionAnswers].mutate() as st:
+        st.lines.append("ans0002bbbb")
+    mark_pending_compact_restore(cc_pre)
+
+    cc_compact = mock_event("SessionStart", source="compact", session_dir=cc_dir)
+    monkeypatch.setattr(
+        cc_compact.ctx,
+        "call_cli",
+        stub_cli({("answer", "list", "--json"): json.dumps([durable_answer("ans0002bbbb", title="Keep CC?", body="Yes")])}),
+    )
+    check("precompact cc: SessionStart(compact) restores entities", restore_after_compact(cc_compact) is not None)
+    check("precompact cc: SessionStart(compact) restores answers", restore_answers_after_compact(cc_compact) is not None)
+    cc_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
+    check("precompact cc: entities flag cleared (no double-inject)", not check_condition(PendingCompactEntities(), cc_prompt))
+    check("precompact cc: answers flag cleared (no double-inject)", not check_condition(PendingCompactAnswers(), cc_prompt))
 
 
 def main() -> int:

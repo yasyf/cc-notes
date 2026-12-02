@@ -37,9 +37,9 @@ todo tool.
 
 ## MCP tools — the primary interface
 
-Where the Claude Code plugin is enabled (or any MCP client points at `cc-notes mcp`), the
+Where the plugin is enabled in Claude Code or Cursor (or any MCP client points at `cc-notes mcp`), the
 agent-facing command surface is MCP tools — one `noun_verb` tool per command (`note_add`, `answer_add`,
-`task_start`, `runbook_run_done`, …), surfaced as `mcp__plugin_cc-notes_cc-notes__<tool>`.
+`task_start`, `runbook_run_done`, …) on the `cc-notes` MCP server (surfaced with the harness's MCP prefix, such as `mcp__plugin_cc-notes_cc-notes__<tool>` in Claude Code or `MCP:cc-notes:<tool>` / `user-cc-notes-<tool>` in Cursor).
 **Call the tool; shell out only when no server is live.** The schemas structurally prevent
 the flag-spelling errors that dog the CLI path — repeatable flags are arrays, toggles are
 booleans, and the properties are named in the schema instead of remembered — and each tool
@@ -143,7 +143,7 @@ executes.
 | `task_*` / `cc-notes task` | Durable — git ODB, synced across machines and agents | Global: one flat ref per task, with a mutable `branch` attribute and a shared backlog every agent sees | Work that outlives the session or coordinates agents: claim, lease, deps, comments, priority, lifecycle |
 | `plan_*` / `cc-notes plan` | Durable — git ODB, synced | Repo-global, anchored like a note | An approved plan held verbatim — context, approach, pitfalls, verification — with a typed status (`draft → approved → executing → done`/`abandoned`) and a derived roll-up of the tasks pointing at it |
 | `note_*` / `cc-notes note` | Durable — git ODB, synced | Repo-global, optionally anchored to a commit, path, or branch | Design decisions and durable facts, verified and searchable |
-| `answer_*` / `cc-notes answer` | Durable — git ODB, synced | Repo-global, anchored like a note | A user's reply kept with the question as `title`, clamped to the CLI title cap, with the full text on a `Question:` body line when clamped; captured from `AskUserQuestion`; scope labels distinguish durable choices from ephemeral ones |
+| `answer_*` / `cc-notes answer` | Durable — git ODB, synced | Repo-global, anchored like a note | A user's reply kept with the question as `title`, clamped to the CLI title cap, with the full text on a `Question:` body line when clamped; captured from `AskUserQuestion` / `AskQuestion`; scope labels distinguish durable choices from ephemeral ones |
 | `doc_*` / `cc-notes doc` | Durable — git ODB, synced | Repo-global, anchored like a note, plus a `when` read-trigger | Multi-paragraph guidance written *for the next agent*, verified and floated on read |
 | `log_*` / `cc-notes log` | Durable — git ODB, synced | Repo-global, anchored like a doc | An append-only chronological journal — a rollout log, a migration diary — whose entries are never edited or reordered, with no verify/drift/supersede lifecycle and no verdict |
 | `investigation_*` / `cc-notes investigation` | Durable — git ODB, synced | Repo-global, anchored like a note | A debugging arc: an immutable premise, an append-only evidence timeline, findings with per-finding dispositions, and a typed status that carries the verdict (`open → root_caused → fixed → confirmed`, plus `exonerated`/`abandoned`) |
@@ -178,7 +178,7 @@ title cap, with the full text on a `Question:` body line when clamped. The chose
 the first line of `body`, with optional `Options:` and `Notes:` lines after it.
 
 It carries exactly one `scope:durable` or `scope:ephemeral` label, a `header:<text>` label when present,
-and branch/path anchors. The capt-hook pack records `AskUserQuestion` replies automatically.
+and branch/path anchors. The capt-hook pack records `AskUserQuestion` and Cursor `AskQuestion` replies automatically.
 Use `answer_add` by hand for a durable answer given in plain chat that should bind future
 sessions; use `answer_supersede` when the user changes their answer, or `answer_expire` when
 its premise stops holding without a replacement. Verification and review follow notes and
@@ -247,16 +247,16 @@ Each step names the MCP tool first; the CLI form is the fallback when no server 
 `git push` publishes the cc-notes refs alongside your branches, and a plain `git
 fetch`/`git pull` stages incoming refs in a tracking namespace that `sync` (or the
 capt-hook pack, automatically) folds into your view. init then wires whatever the repo is
-already set up for: when a `.claude/` directory exists it registers the cc-notes plugin in
+already set up for (`--harness auto|claude|cursor|both`, default `auto`): when a `.claude/` directory exists it registers the cc-notes plugin in
 `.claude/settings.json` and enables the cc-notes capt-hook pack (manifest at
-`.claude/capt-hook.toml`); when a `.github/` directory exists it installs the reconcile CI
-workflow (`--no-ci` to skip, `--ci` to force without `.github/`). init never creates
-`.claude/` — it wires Claude Code only when the repo already uses it. Under jj the plain-git
+`.claude/capt-hook.toml`); when a `.cursor/` directory exists it registers the `cc-notes` MCP server in `.cursor/mcp.json`; when a `.github/` directory exists it installs the reconcile CI
+workflow (`--no-ci` to skip, `--ci` to force without `.github/`). Under `auto`, init never creates
+`.claude/` or `.cursor/` — it wires each harness only when the repo already uses it (pass `--harness cursor`, `--harness claude`, or `--harness both` to configure explicitly). Under jj the plain-git
 path doesn't hold (`jj git push`/`jj git fetch` bridge only `refs/heads/*`, leaving
 `refs/cc-notes/*` behind), so run `sync`, which drives git directly and carries the refs
 both ways regardless of front-end.
 On macOS this step provisions the repository through the already-installed signed service;
-it never installs or upgrades that service. If it is absent, a human must first run
+it never installs or upgrades that service (on Linux and other non-macOS hosts this step is skipped automatically). If it is absent on macOS, a human must first run
 `cc-notes package install` outside the agent-facing MCP flow.
 
 ```console
@@ -497,7 +497,7 @@ the entity lists its attachments and flags any not yet on this clone.
 ## Answers (automatic)
 
 Where the capt-hook pack is enabled, `record_user_answers` captures replies after every
-`AskUserQuestion`, in the background, and `float_deferred_notices` acknowledges the capture on
+`AskUserQuestion` or Cursor `AskQuestion`, in the background, and `float_deferred_notices` acknowledges the capture on
 the next event. Both prompt-time floats recall two sets: the durable answers anchored to the
 current branch, except on the trunk, whose newest answers say nothing about the session, and the
 answers `cc-notes answer match` ranks for the prompt. On the first prompt, `float_session_answers`

@@ -138,7 +138,7 @@ def recall_stale_notes(evt: PostToolUseEvent) -> HookResult | None:
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("Edit|Write|MultiEdit"), CcNotesAvailable()],
+    only_if=[Tool("Edit|Write|MultiEdit|StrReplace"), CcNotesAvailable()],
     async_=True,
     tests={
         Input(tool="Read", file="m.py"): Allow(),

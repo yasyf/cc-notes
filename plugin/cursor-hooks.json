@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run SessionStart'"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run SessionEnd'"
+      }
+    ],
+    "preToolUse": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PreToolUse'"
+      }
+    ],
+    "postToolUse": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PostToolUse'"
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PostToolUseFailure'"
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run UserPromptSubmit'"
+      }
+    ],
+    "preCompact": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PreCompact'"
+      }
+    ]
+  }
+}

@@ -49,7 +49,7 @@ def redirect_target(evt: PostToolUseFailureEvent) -> str | None:
 
 @on(
     Event.PostToolUseFailure,
-    only_if=[Tool("Bash"), CcNotesAvailable()],
+    only_if=[Tool("Bash", "Shell"), CcNotesAvailable()],
     max_fires=NUDGE_MAX_FIRES,
     tests={
         Input(tool="Read", file="m.py"): Allow(),

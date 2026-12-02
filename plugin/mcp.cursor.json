@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cc-notes": {
+      "command": "${CURSOR_PLUGIN_ROOT}/bin/cc-notes",
+      "args": [
+        "mcp",
+        "--dir",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}

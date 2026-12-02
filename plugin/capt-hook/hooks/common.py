@@ -43,6 +43,7 @@ MAX_TITLE_BYTES = 256
 
 RECORD_KINDS = ("note", "doc", "log", "task", "papercut")
 
+CC_NOTES_SERVERS = frozenset({"cc-notes", "plugin_cc-notes_cc-notes", "user-cc-notes"})
 MCP_TOOL_PREFIX = "mcp__plugin_cc-notes_cc-notes__"
 
 type FileStamp = tuple[int, int, int] | None
@@ -154,6 +155,37 @@ def resolve_cli_tool(args: Sequence[str]) -> tuple[str, int] | None:
 def mapped_tool(args: Sequence[str]) -> str | None:
     resolved = resolve_cli_tool(args)
     return resolved[0] if resolved else None
+
+
+def cc_notes_mcp_tool(tool_name: str | None) -> str | None:
+    if not tool_name:
+        return None
+    if tool_name.startswith("mcp__"):
+        match tool_name.split("__", 2):
+            case ["mcp", server, tool] if server in CC_NOTES_SERVERS and tool:
+                return tool
+            case _:
+                return None
+    if tool_name.startswith("MCP:"):
+        rest = tool_name[4:]
+        for sep in (":", "/"):
+            if sep in rest:
+                server, tool = rest.split(sep, 1)
+                return tool if server in CC_NOTES_SERVERS and tool else None
+        return None
+    if tool_name.startswith("user-cc-notes-"):
+        tool = tool_name[len("user-cc-notes-") :]
+        return tool if tool in CC_NOTES_TOOLS else None
+    return None
+
+
+class CcNotesMcpTool(CustomCondition):
+    def __init__(self, *tools: str) -> None:
+        self._tools = frozenset(tools)
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        tool = cc_notes_mcp_tool(evt.tool_name)
+        return tool is not None and (not self._tools or tool in self._tools)
 
 
 def cc_notes_search_path() -> str:

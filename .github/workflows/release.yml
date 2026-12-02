@@ -364,14 +364,16 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#v}"
           FILE=plugin/.claude-plugin/plugin.json
+          CURSOR_FILES=(plugin/.cursor-plugin/plugin.json .cursor-plugin/marketplace.json)
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           for attempt in 1 2 3; do
             git fetch origin main
             git reset --hard origin/main
-            python3 - "$VERSION" "$FILE" <<'PY'
+            python3 - "$VERSION" "$FILE" "${CURSOR_FILES[@]}" <<'PY'
           import json, os, pathlib, re, subprocess, sys
           target, path = sys.argv[1], pathlib.Path(sys.argv[2])
+          extra_paths = [pathlib.Path(p) for p in sys.argv[3:] if pathlib.Path(p).exists()]
           text = path.read_text()
           current = json.loads(text)["version"]
           comparison = int(subprocess.check_output([os.environ["RELEASE_VERSION_COMPARE"], target, current], text=True))
@@ -380,6 +382,13 @@ jobs:
           new = re.sub(r'(^\s*"version":\s*")[^"]*(")', rf'\g<1>{target}\g<2>', text, count=1, flags=re.M)
           assert json.loads(new)["version"] == target, "version substitution did not take"
           path.write_text(new)
+          for extra in extra_paths:
+              extra_text = extra.read_text()
+              extra_new = re.sub(r'(^\s*"version":\s*")[^"]*(")', rf'\g<1>{target}\g<2>', extra_text, count=1, flags=re.M)
+              parsed = json.loads(extra_new)
+              got = parsed.get("version") or parsed.get("metadata", {}).get("version")
+              assert got == target, f"version substitution did not take in {extra}"
+              extra.write_text(extra_new)
           pathlib.Path("plugin/bin/cc-notes.binrun").write_text(pathlib.Path(os.environ["DESCRIPTOR"]).read_text())
           PY
 
@@ -387,7 +396,13 @@ jobs:
               echo "plugin.json already current or newer than $VERSION; nothing to sync"
               exit 0
             fi
-            git add "$FILE" plugin/bin/cc-notes.binrun
+            STAGE=("$FILE" plugin/bin/cc-notes.binrun)
+            for extra in "${CURSOR_FILES[@]}"; do
+              if [ -f "$extra" ]; then
+                STAGE+=("$extra")
+              fi
+            done
+            git add "${STAGE[@]}"
             git commit -m "chore(release): sync plugin.json to $VERSION [skip ci]"
             if git push origin HEAD:main; then
               echo "pushed plugin.json sync on attempt $attempt"
