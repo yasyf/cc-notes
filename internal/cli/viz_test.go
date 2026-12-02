@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/yasyf/cc-notes/internal/cli"
+	"github.com/yasyf/cc-notes/internal/viz"
 )
 
 func TestVizBadFlag(t *testing.T) {
@@ -85,5 +87,70 @@ func TestVizPortInUse(t *testing.T) {
 	}
 	if got := cli.ExitCode(err); got != 1 {
 		t.Fatalf("exit code = %d, want 1 (error)", got)
+	}
+}
+
+func TestVizSnapshotJSON(t *testing.T) {
+	dir := initRepo(t)
+	commitFile(t, dir, "internal/auth/login.go", "package auth\n")
+
+	var sprint struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(mustRun(t, dir, "sprint", "add", "Sprint 1", "--json")), &sprint); err != nil {
+		t.Fatalf("parse sprint: %v", err)
+	}
+	var t1, t2 struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(mustRun(t, dir, "task", "add", "Blocker task", "--sprint", sprint.ID, "--json")), &t1); err != nil {
+		t.Fatalf("parse task 1: %v", err)
+	}
+	if err := json.Unmarshal([]byte(mustRun(t, dir, "task", "add", "Blocked task", "--sprint", sprint.ID, "--blocked-by", t1.ID, "--json")), &t2); err != nil {
+		t.Fatalf("parse task 2: %v", err)
+	}
+	mustRun(t, dir, "note", "add", "Auth invariant", "--body", "always verify", "--path", "internal/auth/login.go", "--dir", "internal/auth")
+
+	out := mustRun(t, dir, "viz", "snapshot", "--json")
+	var snap viz.Snapshot
+	if err := json.Unmarshal([]byte(out), &snap); err != nil {
+		t.Fatalf("parse viz snapshot json: %v\n%s", err, out)
+	}
+	if snap.Repo.Root == "" || snap.Repo.Trunk == "" {
+		t.Fatalf("snapshot repo header incomplete: %+v", snap.Repo)
+	}
+	if len(snap.Lanes) == 0 {
+		t.Fatalf("snapshot lanes empty: %+v", snap)
+	}
+	if len(snap.DAG.Nodes) != 3 {
+		t.Fatalf("dag nodes = %d, want 3 (1 sprint + 2 tasks): %+v", len(snap.DAG.Nodes), snap.DAG.Nodes)
+	}
+	var sawBlocks, sawSprint bool
+	for _, edge := range snap.DAG.Edges {
+		if edge.Kind == "blocks" && string(edge.From) == t1.ID && string(edge.To) == t2.ID {
+			sawBlocks = true
+		}
+		if edge.Kind == "sprint" && string(edge.From) == sprint.ID && string(edge.To) == t1.ID {
+			sawSprint = true
+		}
+	}
+	if !sawBlocks || !sawSprint {
+		t.Fatalf("missing expected DAG edges (sawBlocks=%v sawSprint=%v): %+v", sawBlocks, sawSprint, snap.DAG.Edges)
+	}
+	if len(snap.Anchors) != 1 || len(snap.Anchors[0].Paths) != 1 || snap.Anchors[0].Paths[0] != "internal/auth/login.go" || len(snap.Anchors[0].Dirs) != 1 || snap.Anchors[0].Dirs[0] != "internal/auth" {
+		t.Fatalf("unexpected anchors: %+v", snap.Anchors)
+	}
+}
+
+func TestVizSnapshotBadFlags(t *testing.T) {
+	dir := initRepo(t)
+	for _, args := range [][]string{
+		{"viz", "snapshot", "--since", "-1"},
+		{"viz", "snapshot", "--max-lanes", "-1"},
+	} {
+		_, _, err := runCLI(t, dir, args...)
+		if cli.ExitCode(err) != 2 {
+			t.Fatalf("%v err = %v (exit %d), want UsageError exit 2", args, err, cli.ExitCode(err))
+		}
 	}
 }

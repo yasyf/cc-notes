@@ -21,3 +21,9 @@ func TestServicePlatformRejectsUnsupportedOS(t *testing.T) {
 		})
 	}
 }
+
+func TestProvisionRepositoryPlatformSkipsOnNonMacOS(t *testing.T) {
+	if err := provisionRepositoryPlatform(t.Context(), t.TempDir()); err != nil {
+		t.Fatalf("provisionRepositoryPlatform on non-macOS = %v, want nil", err)
+	}
+}

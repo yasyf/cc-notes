@@ -6,6 +6,8 @@ package store
 import (
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1125,24 +1127,62 @@ func TestActorOverride(t *testing.T) {
 	}
 }
 
+func startCursorAgentSocket(t *testing.T, status int, body string) string {
+	t.Helper()
+	sockPath := filepath.Join(t.TempDir(), "api.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(cursorAgentIDPath, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: time.Second}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		<-done
+	})
+	return sockPath
+}
+
 func TestSessionStamp(t *testing.T) {
 	const (
 		ccSession     = "cc-session"
+		grokSession   = "grok-session"
 		claudeSession = "claude-session"
+		cursorSession = "bc-cursor-agent-123"
 	)
+	goodSock := startCursorAgentSocket(t, http.StatusOK, cursorSession+"\n")
+	errSock := startCursorAgentSocket(t, http.StatusNotFound, "not found")
+	missingSock := filepath.Join(t.TempDir(), "missing.sock")
+
 	tests := []struct {
 		name       string
 		setCCNotes bool
 		ccNotes    string
-		setClaude  bool
+		grok       string
 		claude     string
+		cursorSock string
 		want       string
 	}{
 		{name: "cc-notes session", setCCNotes: true, ccNotes: ccSession, want: ccSession},
-		{name: "Claude session", setClaude: true, claude: claudeSession, want: claudeSession},
-		{name: "cc-notes wins", setCCNotes: true, ccNotes: ccSession, setClaude: true, claude: claudeSession, want: ccSession},
+		{name: "Grok session", grok: grokSession, want: grokSession},
+		{name: "Claude session", claude: claudeSession, want: claudeSession},
+		{name: "Cursor agent socket", cursorSock: goodSock, want: cursorSession},
+		{name: "cc-notes wins over all", setCCNotes: true, ccNotes: ccSession, grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: ccSession},
+		{name: "Grok wins over Claude and Cursor", grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: grokSession},
+		{name: "Claude wins over Cursor socket", claude: claudeSession, cursorSock: goodSock, want: claudeSession},
 		{name: "neither", want: ""},
-		{name: "empty cc-notes suppresses Claude", setCCNotes: true, setClaude: true, claude: claudeSession, want: ""},
+		{name: "empty cc-notes suppresses all fallbacks", setCCNotes: true, grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: ""},
+		{name: "Cursor socket non-200 omits stamp", cursorSock: errSock, want: ""},
+		{name: "Cursor socket missing omits stamp", cursorSock: missingSock, want: ""},
 	}
 
 	for _, tt := range tests {
@@ -1151,8 +1191,14 @@ func TestSessionStamp(t *testing.T) {
 			if tt.setCCNotes {
 				t.Setenv(sessionEnv, tt.ccNotes)
 			}
-			if tt.setClaude {
+			if tt.grok != "" {
+				t.Setenv(grokSessionEnv, tt.grok)
+			}
+			if tt.claude != "" {
 				t.Setenv(claudeSessionEnv, tt.claude)
+			}
+			if tt.cursorSock != "" {
+				t.Setenv(cursorAgentSocketEnv, tt.cursorSock)
 			}
 
 			note := create(t, s, noteOps("session stamp")).(model.Note)

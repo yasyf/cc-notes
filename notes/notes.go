@@ -48,8 +48,10 @@ type Client struct {
 // identity still come from the checkout at dir. The author identity for writes
 // resolves lazily on each write: the CC_NOTES_ACTOR environment variable
 // ("Name <email>") when set, otherwise git's configured author identity.
-// Each write also stamps the Claude session id from CC_NOTES_SESSION_ID,
-// falling back to CLAUDE_CODE_SESSION_ID, omitted when neither is set.
+// Each write also stamps the agent session id from CC_NOTES_SESSION_ID,
+// falling back to GROK_SESSION_ID, CLAUDE_CODE_SESSION_ID, and finally
+// CURSOR_AGENT_SOCKET (/v1/meta-data/agent/id on Cursor Cloud VMs), omitted
+// when none resolves.
 func Open(dir string) (*Client, error) {
 	s, err := store.Open(dir)
 	if err != nil {
