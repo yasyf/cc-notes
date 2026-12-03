@@ -21,7 +21,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,12 +40,17 @@ import (
 // "Name <email>".
 const actorEnv = "CC_NOTES_ACTOR"
 
-// sessionEnv overrides the Claude session id stamped on each write; when
-// unset, claudeSessionEnv (set by Claude Code itself) is the fallback.
-// sessionEnv set but empty suppresses stamping.
+// sessionEnv overrides the agent session id stamped on each write; when unset,
+// grokSessionEnv, claudeSessionEnv, and cursorAgentSocketEnv (Cursor Cloud VM
+// metadata socket) are checked in order. sessionEnv set but empty suppresses
+// stamping.
 const (
-	sessionEnv       = "CC_NOTES_SESSION_ID"
-	claudeSessionEnv = "CLAUDE_CODE_SESSION_ID"
+	sessionEnv           = "CC_NOTES_SESSION_ID"
+	grokSessionEnv       = "GROK_SESSION_ID"
+	claudeSessionEnv     = "CLAUDE_CODE_SESSION_ID"
+	cursorAgentSocketEnv = "CURSOR_AGENT_SOCKET"
+	cursorAgentIDPath    = "/v1/meta-data/agent/id"
+	cursorSocketTimeout  = 200 * time.Millisecond
 )
 
 const (
@@ -169,9 +177,10 @@ type policyMemo struct {
 // subdirectory indirection. The author identity is resolved lazily, on each
 // write: the CC_NOTES_ACTOR environment variable ("Name <email>") when set —
 // a malformed value is an error, never a fallback — otherwise git's author
-// identity for the repository. Each write also stamps the Claude session id
-// from CC_NOTES_SESSION_ID, falling back to CLAUDE_CODE_SESSION_ID, omitted
-// when neither is set.
+// identity for the repository. Each write also stamps the agent session id
+// from CC_NOTES_SESSION_ID, falling back to GROK_SESSION_ID,
+// CLAUDE_CODE_SESSION_ID, and CURSOR_AGENT_SOCKET (/v1/meta-data/agent/id on
+// Cursor Cloud VMs), omitted when none resolves.
 func Open(dir string) (*Store, error) {
 	return OpenContext(context.Background(), dir)
 }
@@ -344,11 +353,56 @@ func (s *Store) actor(ctx context.Context) (name, email string, err error) {
 	return s.Git.AuthorIdent(ctx)
 }
 
-func session() string {
+func session(ctx context.Context) string {
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
-	return os.Getenv(claudeSessionEnv)
+	if value := os.Getenv(grokSessionEnv); value != "" {
+		return value
+	}
+	if value := os.Getenv(claudeSessionEnv); value != "" {
+		return value
+	}
+	if sock := os.Getenv(cursorAgentSocketEnv); sock != "" {
+		return cursorAgentSessionID(ctx, sock)
+	}
+	return ""
+}
+
+func cursorAgentSessionID(ctx context.Context, sockPath string) string {
+	dialer := &net.Dialer{Timeout: cursorSocketTimeout}
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(dialCtx, "unix", sockPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+
+	reqCtx, cancel := context.WithTimeout(ctx, cursorSocketTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://localhost"+cursorAgentIDPath, nil)
+	if err != nil {
+		return ""
+	}
+	client := &http.Client{Transport: transport, Timeout: cursorSocketTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+	if err != nil {
+		return ""
+	}
+	id := strings.TrimSpace(string(body))
+	if id == "" || strings.ContainsAny(id, "\r\n") {
+		return ""
+	}
+	return id
 }
 
 func parseActor(value string) (name, email string, err error) {

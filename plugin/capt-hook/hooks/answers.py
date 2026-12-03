@@ -51,7 +51,7 @@ from .common import (
     unseen_answers,
     utf8_len,
 )
-from .compact import CompactResume
+from .compact import CompactResume, PendingCompactAnswers, clear_pending_compact
 
 MAX_ANSWER_PATHS = 10
 RECENT_ANSWER_LIMIT = 100
@@ -145,6 +145,21 @@ class PromptAnswerPicks(BaseModel):
     lines: dict[str, str] = {}
 
 
+def _normalize_answer(raw_answer: object, options: list[dict[str, Any]]) -> str | None:
+    by_id = {str(o["id"]): str(o["label"]) for o in options if o.get("id") and o.get("label")}
+    labels = {str(o["label"]) for o in options if o.get("label")}
+    if isinstance(raw_answer, str):
+        return by_id[raw_answer] if raw_answer in by_id and raw_answer not in labels else raw_answer
+    if isinstance(raw_answer, list):
+        parts = [
+            by_id[item] if item in by_id and item not in labels else item
+            for item in raw_answer
+            if isinstance(item, str) and item
+        ]
+        return ", ".join(parts) if parts else None
+    return None
+
+
 def answered_questions(evt: PostToolUseEvent) -> list[AnsweredQuestion]:
     response = evt.tool_response
     if isinstance(response, str):
@@ -154,16 +169,21 @@ def answered_questions(evt: PostToolUseEvent) -> list[AnsweredQuestion]:
     annotations = response.get("annotations") or {}
     pairs = []
     for q in evt.input.raw.get("questions", []):
-        answer = answers.get(q["question"])
+        question = q.get("question") or q.get("prompt") or ""
+        if not isinstance(question, str) or not question:
+            continue
+        q_id = q.get("id")
+        raw_answer = answers.get(question) if question in answers else (answers.get(q_id) if isinstance(q_id, str) else None)
+        options = q.get("options", [])
+        answer = _normalize_answer(raw_answer, options)
         if not isinstance(answer, str) or SECRET_RE.search(answer):
             continue
-        annotation = annotations.get(q["question"]) or {}
+        annotation = annotations.get(question) or (annotations.get(q_id) if isinstance(q_id, str) else None) or {}
         notes = annotation.get("notes") or ""
         preview = annotation.get("preview") or ""
-        options = q.get("options", [])
         pairs.append(
             AnsweredQuestion(
-                question=q["question"],
+                question=question,
                 header=q.get("header", ""),
                 answer=answer,
                 options=[o["label"] for o in options],
@@ -297,10 +317,11 @@ def add_answer(evt: PostToolUseEvent, pair: AnsweredQuestion, anchors: list[str]
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("AskUserQuestion"), CcNotesAvailable()],
+    only_if=[Tool("AskUserQuestion", "AskQuestion"), CcNotesAvailable()],
     max_fires=None,
     tests={
         Input(tool="AskUserQuestion", tool_input={"questions": [{"question": "Q?", "header": "h", "multiSelect": False, "options": [{"label": "A"}]}]}): Allow(),
+        Input(tool="AskQuestion", tool_input={"questions": [{"id": "q1", "prompt": "Q?", "options": [{"id": "a", "label": "A"}]}]}): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
@@ -354,11 +375,12 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("AskUserQuestion"), CcNotesAvailable()],
+    only_if=[Tool("AskUserQuestion", "AskQuestion"), CcNotesAvailable()],
     max_fires=None,
     async_=True,
     tests={
         Input(tool="AskUserQuestion", tool_input={"questions": [{"question": "Q?", "header": "h", "multiSelect": False, "options": [{"label": "A"}]}]}): Allow(),
+        Input(tool="AskQuestion", tool_input={"questions": [{"id": "q1", "prompt": "Q?", "options": [{"id": "a", "label": "A"}]}]}): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
@@ -413,7 +435,7 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
 
 
-def current_answers(evt: SessionStartEvent, ids: list[str]) -> list[dict[str, Any]]:
+def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
     rows = {a["id"]: a for a in parse_answers(run_cc_notes(evt, "answer", "list", "--json", "--include-superseded"))}
 
     def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
@@ -450,6 +472,15 @@ def restore_digest(answers: list[dict[str, Any]]) -> list[str]:
     return [RESTORE_ANSWERS_HEADER, *kept, restore_pointer(len(durable) - len(kept))]
 
 
+def _restore_answers_digest(evt: BaseHookEvent) -> HookResult | None:
+    clear_pending_compact(evt, answers=True)
+    state = evt.ctx.s.load(SessionAnswers)
+    ids = [aid for aid in state.lines if state.owners.get(aid, "main") == agent_key(evt)]
+    if not ids or not (lines := restore_digest(current_answers(evt, ids))):
+        return None
+    return evt.warn(*lines)
+
+
 @on(
     Event.SessionStart,
     only_if=[CompactResume(), CcNotesAvailable()],
@@ -459,8 +490,13 @@ def restore_digest(answers: list[dict[str, Any]]) -> list[str]:
     },
 )
 def restore_answers_after_compact(evt: SessionStartEvent) -> HookResult | None:
-    state = evt.ctx.s.load(SessionAnswers)
-    ids = [aid for aid in state.lines if state.owners.get(aid, "main") == agent_key(evt)]
-    if not ids or not (lines := restore_digest(current_answers(evt, ids))):
-        return None
-    return evt.warn(*lines)
+    return _restore_answers_digest(evt)
+
+
+@on(
+    Event.UserPromptSubmit,
+    only_if=[PendingCompactAnswers(), CcNotesAvailable()],
+    tests={Input(prompt="continue"): Allow()},
+)
+def restore_answers_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
+    return _restore_answers_digest(evt)

@@ -33,6 +33,7 @@ from .common import (
     CC_NOTES_EXECUTABLES,
     CcNotesAvailable,
     MCP_TOOL_PREFIX,
+    cc_notes_mcp_tool,
     cc_notes_search_path,
     current_branch,
     ids_match,
@@ -191,10 +192,9 @@ class CcNotesCliWrite(CustomCondition):
 class CcNotesMcpWrite(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
-        name = evt.tool_name
-        if not name or not name.startswith(MCP_TOOL_PREFIX):
+        suffix = cc_notes_mcp_tool(evt.tool_name)
+        if suffix is None:
             return False
-        suffix = name[len(MCP_TOOL_PREFIX) :]
         if suffix in MCP_READ_TOOLS:
             return False
         if suffix == "reconcile" and bool(evt.input.raw.get("dry_run")):
@@ -377,10 +377,9 @@ class ClaimedTasks(BaseModel):
 
 
 def _task_lease_call(evt: BaseHookEvent) -> tuple[str, str] | None:
-    name = evt.tool_name or ""
-    if name.startswith(TASK_MCP_PREFIX):
+    if (mcp_tool := cc_notes_mcp_tool(evt.tool_name)) is not None and mcp_tool.startswith("task_"):
         task_id = evt.input.raw.get("id")
-        return (name[len(TASK_MCP_PREFIX) :], task_id) if isinstance(task_id, str) and task_id else None
+        return (mcp_tool[len("task_") :], task_id) if isinstance(task_id, str) and task_id else None
     for call in evt.cmd.calls():
         if call.name not in CC_NOTES_EXECUTABLES or not HELP_FLAGS.isdisjoint(call.args):
             continue

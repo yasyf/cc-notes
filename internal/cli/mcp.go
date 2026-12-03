@@ -46,6 +46,6 @@ func newMCPCmd() *cobra.Command {
 			})
 		},
 	}
-	cmd.Flags().StringVar(&dir, "dir", "", "project directory (default: --repo, then $CCN_REPO, then $CLAUDE_PROJECT_DIR, then cwd)")
+	cmd.Flags().StringVar(&dir, "dir", "", "project directory (default: --repo, then $CCN_REPO, then $CC_NOTES_PROJECT_DIR, then $CURSOR_PROJECT_DIR, then $CLAUDE_PROJECT_DIR, then cwd)")
 	return cmd
 }

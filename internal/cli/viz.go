@@ -46,7 +46,60 @@ func newVizCmd() *cobra.Command {
 	f.DurationVar(&opts.poll, "poll", 2*time.Second, "liveness poll interval")
 	f.IntVar(&opts.maxLanes, "max-lanes", 0, "maximum branch lanes to render (0 = default)")
 	f.DurationVar(&opts.buildTimeout, "build-timeout", viz.DefaultBuildTimeout, "maximum time one graph build may take")
+	cmd.AddCommand(newVizSnapshotCmd())
 	return cmd
+}
+
+type vizSnapshotOptions struct {
+	jsonOut      bool
+	since        int64
+	maxLanes     int
+	buildTimeout time.Duration
+}
+
+// newVizSnapshotCmd builds "cc-notes viz snapshot": emit a single Canvas-friendly
+// JSON snapshot of the repository's branch graph, entity legend, task/sprint DAG,
+// and file/dir anchors without starting an HTTP server.
+func newVizSnapshotCmd() *cobra.Command {
+	var opts vizSnapshotOptions
+	cmd := &cobra.Command{
+		Use:   "snapshot",
+		Short: "Print a Canvas-friendly JSON snapshot of the visualization graph",
+		Args:  exactArgs(0),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runVizSnapshot(cmd, opts)
+		},
+	}
+	f := cmd.Flags()
+	bindJSON(f, &opts.jsonOut)
+	f.Int64Var(&opts.since, "since", 0, "unix timestamp lower bound for the history window (0 = default 90d)")
+	f.IntVar(&opts.maxLanes, "max-lanes", 0, "maximum branch lanes to render (0 = default)")
+	f.DurationVar(&opts.buildTimeout, "build-timeout", viz.DefaultBuildTimeout, "maximum time one graph build may take")
+	return cmd
+}
+
+func runVizSnapshot(cmd *cobra.Command, opts vizSnapshotOptions) error {
+	if opts.since < 0 {
+		return &UsageError{Err: fmt.Errorf("--since must not be negative, got %d", opts.since)}
+	}
+	if opts.maxLanes < 0 {
+		return &UsageError{Err: fmt.Errorf("--max-lanes must not be negative, got %d", opts.maxLanes)}
+	}
+	if opts.buildTimeout <= 0 {
+		return &UsageError{Err: fmt.Errorf("--build-timeout must be positive, got %s", opts.buildTimeout)}
+	}
+	s, err := openStore(cmd)
+	if err != nil {
+		return err
+	}
+	builder := viz.NewBuilder(s)
+	builder.MaxLanes = opts.maxLanes
+	builder.BuildTimeout = opts.buildTimeout
+	snap, err := builder.Snapshot(cmd.Context(), opts.since)
+	if err != nil {
+		return err
+	}
+	return printJSON(cmd.OutOrStdout(), snap)
 }
 
 // runViz opens the store, binds a loopback listener, prints the URL on stdout

@@ -228,3 +228,49 @@ func TestRegisterPluginWritesGlobalSettings(t *testing.T) {
 		t.Fatalf("global extraKnownMarketplaces[cc-notes] autoUpdate = %v, want true", cc)
 	}
 }
+
+func TestRegisterCursorPluginPreservesExistingAndIsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".cursor", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	seed := "{\n  \"other\": true,\n  \"mcpServers\": {\n    \"existing\": {\"command\": \"foo\"}\n  }\n}\n"
+	if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+
+	if err := registerCursorPlugin(path); err != nil {
+		t.Fatalf("registerCursorPlugin (first): %v", err)
+	}
+	//nolint:gosec // G304: reads the test's own temp mcp.json.
+	first, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read first: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(first, &m); err != nil {
+		t.Fatalf("parse first: %v", err)
+	}
+	if m["other"] != true {
+		t.Fatalf("lost unrelated top-level key: %v", m)
+	}
+	servers, _ := m["mcpServers"].(map[string]any)
+	if servers["existing"] == nil {
+		t.Fatalf("lost existing mcpServers entry: %v", servers)
+	}
+	cc, _ := servers["cc-notes"].(map[string]any)
+	if cc["command"] != "cc-notes" {
+		t.Fatalf("cc-notes command = %v, want cc-notes", cc["command"])
+	}
+	if err := registerCursorPlugin(path); err != nil {
+		t.Fatalf("registerCursorPlugin (second): %v", err)
+	}
+	//nolint:gosec // G304: reads the test's own temp mcp.json.
+	second, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read second: %v", err)
+	}
+	if string(first) != string(second) {
+		t.Fatalf("registerCursorPlugin is not idempotent:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+}

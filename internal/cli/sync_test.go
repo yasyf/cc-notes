@@ -555,3 +555,77 @@ func assertCCNotesRegistered(t *testing.T, path string) {
 		t.Fatalf("extraKnownMarketplaces[cc-notes] autoUpdate = %v, want true", cc)
 	}
 }
+
+func TestInitRegistersCursorWhenCursorExists(t *testing.T) {
+	dir, _ := initRepoWithRemote(t)
+	if err := os.MkdirAll(filepath.Join(dir, ".cursor"), 0o750); err != nil {
+		t.Fatalf("mkdir .cursor: %v", err)
+	}
+	out := mustRun(t, dir, "init")
+	assertCursorMCPRegistered(t, filepath.Join(dir, ".cursor", "mcp.json"))
+	if !strings.Contains(out, "registered: cc-notes MCP server in .cursor/mcp.json") {
+		t.Fatalf("init output %q missing Cursor registration line", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".claude")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("init created .claude in a Cursor-only repo (stat err = %v)", err)
+	}
+}
+
+func TestInitHarnessCursorExplicit(t *testing.T) {
+	dir, _ := initRepoWithRemote(t)
+	out := mustRun(t, dir, "init", "--harness", "cursor")
+	assertCursorMCPRegistered(t, filepath.Join(dir, ".cursor", "mcp.json"))
+	if !strings.Contains(out, "registered: cc-notes MCP server in .cursor/mcp.json") {
+		t.Fatalf("init output %q missing Cursor registration line", out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".claude")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("init --harness cursor created .claude (stat err = %v)", err)
+	}
+}
+
+func TestInitHarnessBoth(t *testing.T) {
+	dir, _ := initRepoWithRemote(t)
+	stubUvx(t)
+	out := mustRun(t, dir, "init", "--harness", "both")
+	assertCCNotesRegistered(t, filepath.Join(dir, ".claude", "settings.json"))
+	assertCursorMCPRegistered(t, filepath.Join(dir, ".cursor", "mcp.json"))
+	if !strings.Contains(out, "registered: cc-notes plugin in .claude/settings.json") || !strings.Contains(out, "registered: cc-notes MCP server in .cursor/mcp.json") {
+		t.Fatalf("init --harness both output = %q, want both registration lines", out)
+	}
+}
+
+func TestInitHarnessInvalid(t *testing.T) {
+	dir, _ := initRepoWithRemote(t)
+	_, _, err := runCLI(t, dir, "init", "--harness", "invalid")
+	if cli.ExitCode(err) != 2 {
+		t.Fatalf("init --harness invalid err = %v (exit %d), want UsageError exit 2", err, cli.ExitCode(err))
+	}
+}
+
+func assertCursorMCPRegistered(t *testing.T, path string) {
+	t.Helper()
+	//nolint:gosec // G304: reads a .cursor/mcp.json path under the test's own temp repo.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	servers, _ := m["mcpServers"].(map[string]any)
+	cc, _ := servers["cc-notes"].(map[string]any)
+	if cc["command"] != "cc-notes" {
+		t.Fatalf("mcpServers[cc-notes].command = %v, want cc-notes", cc["command"])
+	}
+	args, _ := cc["args"].([]any)
+	wantArgs := []string{"mcp", "--dir", "${workspaceFolder}"}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("mcpServers[cc-notes].args = %v, want %v", args, wantArgs)
+	}
+	for i, want := range wantArgs {
+		if args[i] != want {
+			t.Fatalf("mcpServers[cc-notes].args[%d] = %v, want %q", i, args[i], want)
+		}
+	}
+}

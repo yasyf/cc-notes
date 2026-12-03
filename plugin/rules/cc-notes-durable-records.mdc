@@ -1,0 +1,15 @@
+---
+description: Route durable repository knowledge, tasks, approved plans, investigations, and user rulings into cc-notes via MCP tools
+alwaysApply: true
+---
+
+# Durable Records with cc-notes
+
+Use the `cc-notes` MCP server tools (`status`, `note_add`, `doc_add`, `log_add`, `log_append`, `task_add`, `task_start`, `task_done`, `plan_add`, `answer_add`, `investigation_open`, `papercut`, `sync`) whenever information or work must survive the current session or reach another agent. Fall back to the `cc-notes` CLI only when no MCP server is live.
+
+- **Orient first:** Call `status` before claiming shared work or starting a multi-step investigation.
+- **Durable facts vs. guidance:** Use `note_add` for concise present-tense invariants anchored to code (`paths`/`dirs`), `doc_add` (with a `when` trigger) for multi-paragraph agent guidance, `log_append` for append-only journals and attached evidence artifacts, and `investigation_open` for debugging arcs with falsifiable hypotheses.
+- **Approved plans:** After finalizing a plan in Cursor Plan Mode, record the approved plan verbatim with `plan_add` (`approved: true`) and link implementing tasks via `plan`.
+- **User rulings:** When the user states a standing preference or design decision in chat or via `AskQuestion`, record it with `answer_add` (`labels: ["scope:durable"]`) if the hook pack did not already capture it.
+- **Visualizations in Canvas:** Run `cc-notes viz snapshot --json` to fetch the repository's branch lanes, entity legend, task/sprint/project/plan DAG, and path anchors in one JSON document without starting a local HTTP server.
+- **Sync:** Call `sync` after recording durable entities if auto-sync hooks are not active in this environment.

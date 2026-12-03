@@ -13,7 +13,9 @@ from captain_hook import (
     HookResult,
     Input,
     PostToolUseEvent,
+    PreCompactEvent,
     SessionStartEvent,
+    UserPromptSubmitEvent,
     on,
 )
 from captain_hook.cmd import Call
@@ -22,8 +24,8 @@ from pydantic import BaseModel, Field
 from .common import (
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
-    MCP_TOOL_PREFIX,
     agent_key,
+    cc_notes_mcp_tool,
     fit_lines,
     ids_match,
     is_single_command,
@@ -157,10 +159,9 @@ def _response_text(evt: BaseHookEvent) -> str:
 
 
 def _touches(evt: BaseHookEvent) -> list[_Touch]:
-    name = evt.tool_name or ""
     output = _response_text(evt)
-    if name.startswith(MCP_TOOL_PREFIX):
-        touch = _resolve(name[len(MCP_TOOL_PREFIX) :], "mcp", dict(evt.input.raw), [], output, can_mint=True, prefer_json=True)
+    if (mcp_tool := cc_notes_mcp_tool(evt.tool_name)) is not None:
+        touch = _resolve(mcp_tool, "mcp", dict(evt.input.raw), [], output, can_mint=True, prefer_json=True)
         return [touch] if touch else []
     single = is_single_command(evt.cmd.line)
     out: list[_Touch] = []
@@ -207,7 +208,7 @@ def _apply(state: TouchedEntities, touch: _Touch, agent: str) -> None:
 
 class CcNotesEntityCall(CustomCondition):
     def check(self, evt: BaseHookEvent) -> bool:
-        return (evt.tool_name or "").startswith(MCP_TOOL_PREFIX) or bool(cli_calls(evt))
+        return cc_notes_mcp_tool(evt.tool_name) is not None or bool(cli_calls(evt))
 
 
 @on(
@@ -215,6 +216,7 @@ class CcNotesEntityCall(CustomCondition):
     only_if=[CcNotesEntityCall()],
     tests={
         Input(tool="mcp__plugin_cc-notes_cc-notes__note_add", tool_input={"title": "x"}): Allow(),
+        Input(tool="MCP:cc-notes:note_add", tool_input={"title": "x"}): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
         Input(command="cc-notes note list"): Allow(),
     },
@@ -226,10 +228,50 @@ def record_touched_entities(evt: PostToolUseEvent) -> HookResult | None:
     return None
 
 
+class PendingCompactRestore(BaseModel):
+    entities: list[str] = Field(default_factory=list)
+    answers: list[str] = Field(default_factory=list)
+
+
 class CompactResume(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
         return isinstance(evt, SessionStartEvent) and evt.source == "compact"
+
+
+class PendingCompactEntities(CustomCondition):
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        return agent_key(evt) in evt.ctx.s.load(PendingCompactRestore).entities
+
+
+class PendingCompactAnswers(CustomCondition):
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        return agent_key(evt) in evt.ctx.s.load(PendingCompactRestore).answers
+
+
+def clear_pending_compact(evt: BaseHookEvent, *, entities: bool = False, answers: bool = False) -> None:
+    agent = agent_key(evt)
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        if entities and agent in pending.entities:
+            pending.entities.remove(agent)
+        if answers and agent in pending.answers:
+            pending.answers.remove(agent)
+
+
+@on(
+    Event.PreCompact,
+    tests={Input(): Allow()},
+)
+def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
+    agent = agent_key(evt)
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        if agent not in pending.entities:
+            pending.entities.append(agent)
+        if agent not in pending.answers:
+            pending.answers.append(agent)
+    return None
 
 
 DIGEST_HEADER = "Context was just compacted. cc-notes records you touched this session:"
@@ -250,6 +292,14 @@ def _digest(entries: list[TouchedEntity]) -> list[str]:
     return [DIGEST_HEADER, *kept, _digest_pointer(len(entries) - len(kept))]
 
 
+def _restore_entities_digest(evt: BaseHookEvent) -> HookResult | None:
+    clear_pending_compact(evt, entities=True)
+    agent = agent_key(evt)
+    if not (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
+        return None
+    return evt.warn(*_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+
+
 @on(
     Event.SessionStart,
     only_if=[CompactResume()],
@@ -259,7 +309,13 @@ def _digest(entries: list[TouchedEntity]) -> list[str]:
     },
 )
 def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
-    agent = agent_key(evt)
-    if not (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
-        return None
-    return evt.warn(*_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+    return _restore_entities_digest(evt)
+
+
+@on(
+    Event.UserPromptSubmit,
+    only_if=[PendingCompactEntities()],
+    tests={Input(prompt="continue"): Allow()},
+)
+def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
+    return _restore_entities_digest(evt)

@@ -1,0 +1,28 @@
+{
+  "name": "cc-notes",
+  "owner": {
+    "name": "yasyf"
+  },
+  "metadata": {
+    "description": "Git-native notes and tasks layer for AI agents — durable, synced work items, design decisions, handoff docs, journals, runbooks, investigations, approved plans, and a sprint/project grouping layer stored as objects in the git ODB on refs/cc-notes/*.",
+    "version": "0.76.30"
+  },
+  "plugins": [
+    {
+      "name": "cc-notes",
+      "source": "plugin",
+      "description": "Git-native notes, docs, logs, and tasks layer for AI agents — durable, synced work items, design decisions, append-only journals, runbooks, investigations, approved plans recorded verbatim, and a sprint/project grouping layer stored as objects in the git ODB on refs/cc-notes/*.",
+      "category": "development",
+      "tags": [
+        "git",
+        "tasks",
+        "notes",
+        "agents",
+        "crdt"
+      ],
+      "author": {
+        "name": "yasyf"
+      }
+    }
+  ]
+}

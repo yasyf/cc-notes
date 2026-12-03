@@ -32,6 +32,8 @@ from .common import (
     CcNotesAvailable,
     LLM_INPUT_CAP,
     MCP_TOOL_PREFIX,
+    CcNotesMcpTool,
+    cc_notes_mcp_tool,
     RECORD_KINDS,
     clamp_title,
     ids_match,
@@ -146,7 +148,7 @@ def durable_kind(evt: PostToolUseEvent) -> str | None:
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("Write|Edit|MultiEdit"), DurableInternalWrite(), CcNotesAvailable()],
+    only_if=[Tool("Write|Edit|MultiEdit|StrReplace"), DurableInternalWrite(), CcNotesAvailable()],
     max_fires=1,
     tests={
         Input(
@@ -297,7 +299,7 @@ class EvidenceArchive(CustomCondition):
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("Bash|Write|Edit|MultiEdit"), EvidenceArchive(), CcNotesAvailable()],
+    only_if=[Tool("Bash|Shell|Write|Edit|MultiEdit|StrReplace"), EvidenceArchive(), CcNotesAvailable()],
     max_fires=1,
     tests={
         Input(
@@ -376,14 +378,14 @@ def mcp_ephemeral_refs(evt: PostToolUseEvent) -> list[str]:
 class EphemeralRecordReference(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
-        if evt.tool_name in MCP_RECORD_WRITE_NAMES:
+        if cc_notes_mcp_tool(evt.tool_name) in MCP_RECORD_WRITE_TOOLS:
             return bool(mcp_ephemeral_refs(evt))
         return any(ephemeral_refs(call) for call in evt.cmd.calls() if call.name in CC_NOTES_EXECUTABLES)
 
 
 @on(
     Event.PostToolUse,
-    only_if=[Tool("Bash", *MCP_RECORD_WRITE_NAMES), EphemeralRecordReference(), CcNotesAvailable()],
+    only_if=[Or(Tool("Bash", "Shell"), CcNotesMcpTool(*MCP_RECORD_WRITE_TOOLS)), EphemeralRecordReference(), CcNotesAvailable()],
     max_fires=1,
     tests={
         Input(command='cc-notes doc add "Handoff — full detail in session scratchpad steering-handoff.md" --when w'): Warn(pattern="purge-bound"),
@@ -535,9 +537,8 @@ def _cli_investigation(evt: BaseHookEvent) -> tuple[str, str | None] | None:
 
 
 def _investigation_verb(evt: BaseHookEvent) -> str | None:
-    name = evt.tool_name or ""
-    if name.startswith(INVESTIGATION_MCP_PREFIX):
-        return name[len(INVESTIGATION_MCP_PREFIX) :]
+    if (mcp_tool := cc_notes_mcp_tool(evt.tool_name)) is not None and mcp_tool.startswith("investigation_"):
+        return mcp_tool[len("investigation_") :]
     cli = _cli_investigation(evt)
     return cli[0] if cli else None
 
@@ -559,8 +560,7 @@ def _minted_id(evt: BaseHookEvent) -> str | None:
 def _investigation_id(evt: BaseHookEvent, verb: str) -> str | None:
     if verb in INVESTIGATION_OPEN_VERBS:
         return _minted_id(evt)
-    name = evt.tool_name or ""
-    if name.startswith(INVESTIGATION_MCP_PREFIX):
+    if (mcp_tool := cc_notes_mcp_tool(evt.tool_name)) is not None and mcp_tool.startswith("investigation_"):
         raw = evt.input.raw
         return raw["id"] if isinstance(raw.get("id"), str) and raw["id"] else None
     cli = _cli_investigation(evt)
@@ -612,7 +612,7 @@ def record_investigation_activity(evt: PostToolUseEvent) -> HookResult | None:
 
 
 TASK_CREATED = Or(
-    Tool(MCP_TOOL_PREFIX + "task_add"),
+    CcNotesMcpTool("task_add"),
     *(Runs(program, "task", "add") for program in sorted(CC_NOTES_EXECUTABLES)),
 )
 

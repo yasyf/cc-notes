@@ -26,6 +26,7 @@ func newInitCmd() *cobra.Command {
 	var hook bool
 	var ci bool
 	var noCI bool
+	var harness string
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Set up cc-notes in this repository",
@@ -33,9 +34,10 @@ func newInitCmd() *cobra.Command {
 			"push refspecs, then does everything the repo is ready for. On macOS, run\n" +
 			"`cc-notes service install` first; init provisions through that already-installed\n" +
 			"service but never installs or upgrades it.\n\n" +
-			"  - When a .claude/ directory exists (the repo uses Claude Code), registers\n" +
-			"    the cc-notes plugin in .claude/settings.json and enables the cc-notes\n" +
-			"    capt-hook pack via `capt-hook pack add`.\n" +
+			"  - With --harness=auto (the default), wires Claude Code when .claude/ exists\n" +
+			"    (.claude/settings.json + `capt-hook pack add`) and Cursor when .cursor/\n" +
+			"    exists (.cursor/mcp.json). Pass --harness claude, cursor, or both to\n" +
+			"    wire a harness explicitly without requiring its directory first.\n" +
 			"  - When a .github/ directory exists, installs a GitHub Actions workflow that\n" +
 			"    reconciles merged tasks onto the default branch on every push. Pass\n" +
 			"    --no-ci to skip it, or --ci to force it without a .github/ directory.\n" +
@@ -47,6 +49,11 @@ func newInitCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ci && noCI {
 				return &UsageError{Err: errors.New("--ci and --no-ci are mutually exclusive")}
+			}
+			switch harness {
+			case "auto", "claude", "cursor", "both":
+			default:
+				return &UsageError{Err: fmt.Errorf("invalid --harness %q: want auto, claude, cursor, or both", harness)}
 			}
 			s, err := openRawStore(cmd)
 			if err != nil {
@@ -67,12 +74,21 @@ func newInitCmd() *cobra.Command {
 			if _, err := fmt.Fprintf(out, "initialized: refs/cc-notes/* refspecs installed for %s\n", remote); err != nil {
 				return err
 			}
-			claudeExists := dirExists(filepath.Join(root, ".claude"))
-			if claudeExists {
+			wireClaude := harness == "claude" || harness == "both" || (harness == "auto" && dirExists(filepath.Join(root, ".claude")))
+			wireCursor := harness == "cursor" || harness == "both" || (harness == "auto" && dirExists(filepath.Join(root, ".cursor")))
+			if wireClaude {
 				if err := registerPlugin(repoSettingsPath(root)); err != nil {
 					return err
 				}
 				if _, err := fmt.Fprintln(out, "registered: cc-notes plugin in .claude/settings.json"); err != nil {
+					return err
+				}
+			}
+			if wireCursor {
+				if err := registerCursorPlugin(repoCursorMCPPath(root)); err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintln(out, "registered: cc-notes MCP server in .cursor/mcp.json"); err != nil {
 					return err
 				}
 			}
@@ -107,7 +123,7 @@ func newInitCmd() *cobra.Command {
 			// `pack add` registers the cc-notes pack it dispatches — without the
 			// former the pack is installed but dormant. Each step is independently
 			// best-effort, so one uvx failure never suppresses the other.
-			if claudeExists {
+			if wireClaude {
 				if err := enableCaptHook(cmd, root); err != nil {
 					return err
 				}
@@ -117,6 +133,7 @@ func newInitCmd() *cobra.Command {
 	}
 	flags := cmd.Flags()
 	bindRemote(flags, &remote, defaultRemote, "wire")
+	flags.StringVar(&harness, "harness", "auto", "agent harness to wire: auto, claude, cursor, or both")
 	flags.BoolVar(&ci, "ci", false, "force-install the reconcile GitHub Actions workflow even without a .github/ directory")
 	flags.BoolVar(&noCI, "no-ci", false, "skip the reconcile GitHub Actions workflow even when a .github/ directory exists")
 	flags.BoolVar(&hook, "hook", false, "also install a git post-merge hook running `cc-notes reconcile` (git-only; skipped by jj/rebase/server-side squash)")

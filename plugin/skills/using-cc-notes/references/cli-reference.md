@@ -724,9 +724,11 @@ never part of normal sync.
 
 ### `cc-notes viz`
 
-MCP: — (CLI-only: launches a local visualization web server)
+MCP: — (CLI-only: launches a local visualization web server or emits a JSON snapshot)
 
 Serve a live localhost web view of branch flow and note, answer, task, and doc lifecycles (`--port`, `--no-open`, `--poll`); it is a human-facing visualization, so tell the user about it or open it for them.
+
+Use `cc-notes viz snapshot --json` (`--since`, `--max-lanes`, `--build-timeout`) in headless environments or Cursor Canvas apps to emit the branch lanes, lifecycle events, entity legend, dependency DAG (`dag.nodes` / `dag.edges`), and file/directory anchors (`anchors`) as a single JSON snapshot without starting a web server.
 
 ### `cc-notes mcp [--dir <path>]`
 
@@ -738,12 +740,12 @@ command (`doc_add`, `answer_add`, `note_edit`, `task_claim`, `runbook_run_done`,
 `search` standing in for per-kind wrappers. Every command block in this reference names its tool
 on the `MCP:` line. Each tool drives the CLI in-process, so a call validates and behaves
 exactly like the command; the result carries the command's `--json` as its primary content block,
-with any stderr notices as a separate block. The Claude Code plugin launches this for you (see the
+with any stderr notices as a separate block. The Claude Code and Cursor plugins launch this for you (see the
 README's MCP-server section); run it by hand only to drive cc-notes from another MCP client.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--dir <path>` | `--repo`, else `$CCN_REPO`, else `$CLAUDE_PROJECT_DIR`, else cwd | Repository the server operates on |
+| `--dir <path>` | `--repo`, else `$CCN_REPO`, else `$CC_NOTES_PROJECT_DIR`, else `$CURSOR_PROJECT_DIR`, else `$CLAUDE_PROJECT_DIR`, else cwd | Repository the server operates on |
 
 Every tool also takes an optional `repo` property, the tool form of `--repo`. A server whose
 directory is not inside a repository, as when Claude Code starts a session in `$HOME`, still

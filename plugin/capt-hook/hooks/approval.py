@@ -12,9 +12,7 @@ from captain_hook import (
 )
 from captain_hook.cmd import Call
 
-from .common import CC_NOTES_EXECUTABLES, is_single_command
-
-CC_NOTES_SERVERS = frozenset({"cc-notes", "plugin_cc-notes_cc-notes"})
+from .common import CC_NOTES_EXECUTABLES, CC_NOTES_SERVERS, cc_notes_mcp_tool, is_single_command
 
 DANGEROUS_CLI_FLAGS = frozenset(
     {"--output", "--attach", "--script", "--apply", "--abort", "--dest", "--body-file"}
@@ -26,16 +24,6 @@ DANGEROUS_CLI_VERBS = (
 
 DANGEROUS_MCP_TOOLS = frozenset({"task_validate"})
 DANGEROUS_MCP_PARAMS = frozenset({"attach", "output", "script", "file", "body_file"})
-
-
-def cc_notes_mcp_tool(tool_name: str | None) -> str | None:
-    if not tool_name:
-        return None
-    match tool_name.split("__", 2):
-        case ["mcp", server, tool] if server in CC_NOTES_SERVERS:
-            return tool
-        case _:
-            return None
 
 
 class CcNotesMcp(CustomCondition):
@@ -102,7 +90,7 @@ class CcNotesCli(CustomCondition):
 class McpTool(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
-        return bool(evt.tool_name) and evt.tool_name.startswith("mcp__")
+        return bool(evt.tool_name) and evt.tool_name.startswith(("mcp__", "MCP:"))
 
 
 approve(
@@ -117,6 +105,12 @@ approve(
             explicit=True
         ),
         Input(tool="mcp__plugin_cc-notes_cc-notes__sync", tool_input={}): Allow(explicit=True),
+        Input(tool="MCP:cc-notes:status", tool_input={}): Allow(explicit=True),
+        Input(tool="MCP:cc-notes/note_add", tool_input={"title": "t", "body": "b"}): Allow(explicit=True),
+        Input(tool="user-cc-notes-status", tool_input={}): Allow(explicit=True),
+        Input(tool="MCP:evil:status", tool_input={}): Ask(),
+        Input(tool="MCP:status", tool_input={}): Ask(),
+        Input(tool="user-cc-notes-task_validate", tool_input={"id": "a1b2"}): Ask(),
         Input(tool="mcp__cc-notes__log_add", tool_input={"title": "t", "text": "e"}): Allow(explicit=True),
         Input(tool="mcp__cc-notes__attachment_path", tool_input={"id": "a1b2", "name": "x"}): Allow(explicit=True),
         Input(tool="mcp__evil__note_add", tool_input={"title": "t"}): Ask(),
@@ -140,7 +134,7 @@ approve(
 
 approve(
     "cc-notes cli",
-    only_if=[Tool("Bash"), CcNotesCli()],
+    only_if=[Tool("Bash", "Shell"), CcNotesCli()],
     skip_if=[McpTool()],
     tests={
         Input(command="cc-notes status"): Allow(explicit=True),
