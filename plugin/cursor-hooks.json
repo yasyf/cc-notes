@@ -4,43 +4,55 @@
     "sessionStart": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run SessionStart'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run sessionStart'"
       }
     ],
     "sessionEnd": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run SessionEnd'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run sessionEnd'"
       }
     ],
     "preToolUse": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PreToolUse'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run preToolUse'"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run beforeShellExecution'"
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "type": "command",
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run beforeMCPExecution'"
       }
     ],
     "postToolUse": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PostToolUse'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run postToolUse'"
       }
     ],
     "postToolUseFailure": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PostToolUseFailure'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run postToolUseFailure'"
       }
     ],
     "beforeSubmitPrompt": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run UserPromptSubmit'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run beforeSubmitPrompt'"
       }
     ],
     "preCompact": [
       {
         "type": "command",
-        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; CAPT_HOOK_PROVIDER=cursor exec capt-hook run PreCompact'"
+        "command": "bash -c 'command -v capt-hook >/dev/null 2>&1 || exit 0; exec capt-hook run preCompact'"
       }
     ]
   }

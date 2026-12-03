@@ -58,6 +58,7 @@ func binEnv(actor string) []string {
 	}
 	return append(
 		env,
+		"CURSOR_AGENT_SOCKET=",
 		"GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_CONFIG_SYSTEM="+os.DevNull,
 		"GIT_CONFIG_NOSYSTEM=1",

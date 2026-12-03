@@ -38,6 +38,7 @@ func ScrubEnv(t testing.TB) {
 			_ = os.Unsetenv(key)
 		}
 	}
+	t.Setenv("CURSOR_AGENT_SOCKET", "")
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")

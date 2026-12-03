@@ -50,8 +50,8 @@ type Client struct {
 // ("Name <email>") when set, otherwise git's configured author identity.
 // Each write also stamps the agent session id from CC_NOTES_SESSION_ID,
 // falling back to GROK_SESSION_ID, CLAUDE_CODE_SESSION_ID, and finally
-// CURSOR_AGENT_SOCKET (/v1/meta-data/agent/id on Cursor Cloud VMs), omitted
-// when none resolves.
+// CURSOR_AGENT_SOCKET (or /run/cursor/api.sock when present on Cursor Cloud
+// VMs), omitted when none resolves.
 func Open(dir string) (*Client, error) {
 	s, err := store.Open(dir)
 	if err != nil {

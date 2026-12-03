@@ -1154,39 +1154,53 @@ func startCursorAgentSocket(t *testing.T, status int, body string) string {
 
 func TestSessionStamp(t *testing.T) {
 	const (
-		ccSession     = "cc-session"
-		grokSession   = "grok-session"
-		claudeSession = "claude-session"
-		cursorSession = "bc-cursor-agent-123"
+		ccSession      = "cc-session"
+		grokSession    = "grok-session"
+		claudeSession  = "claude-session"
+		cursorSession  = "bc-cursor-agent-123"
+		defaultSession = "bc-cursor-default-456"
 	)
 	goodSock := startCursorAgentSocket(t, http.StatusOK, cursorSession+"\n")
+	defaultSock := startCursorAgentSocket(t, http.StatusOK, defaultSession+"\n")
 	errSock := startCursorAgentSocket(t, http.StatusNotFound, "not found")
 	missingSock := filepath.Join(t.TempDir(), "missing.sock")
 
 	tests := []struct {
-		name       string
-		setCCNotes bool
-		ccNotes    string
-		grok       string
-		claude     string
-		cursorSock string
-		want       string
+		name          string
+		setCCNotes    bool
+		ccNotes       string
+		grok          string
+		claude        string
+		setCursorSock bool
+		cursorSock    string
+		defaultSock   string
+		want          string
 	}{
-		{name: "cc-notes session", setCCNotes: true, ccNotes: ccSession, want: ccSession},
-		{name: "Grok session", grok: grokSession, want: grokSession},
-		{name: "Claude session", claude: claudeSession, want: claudeSession},
-		{name: "Cursor agent socket", cursorSock: goodSock, want: cursorSession},
-		{name: "cc-notes wins over all", setCCNotes: true, ccNotes: ccSession, grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: ccSession},
-		{name: "Grok wins over Claude and Cursor", grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: grokSession},
-		{name: "Claude wins over Cursor socket", claude: claudeSession, cursorSock: goodSock, want: claudeSession},
-		{name: "neither", want: ""},
-		{name: "empty cc-notes suppresses all fallbacks", setCCNotes: true, grok: grokSession, claude: claudeSession, cursorSock: goodSock, want: ""},
-		{name: "Cursor socket non-200 omits stamp", cursorSock: errSock, want: ""},
-		{name: "Cursor socket missing omits stamp", cursorSock: missingSock, want: ""},
+		{name: "cc-notes session", setCCNotes: true, ccNotes: ccSession, defaultSock: missingSock, want: ccSession},
+		{name: "Grok session", grok: grokSession, defaultSock: missingSock, want: grokSession},
+		{name: "Claude session", claude: claudeSession, defaultSock: missingSock, want: claudeSession},
+		{name: "Cursor agent socket", setCursorSock: true, cursorSock: goodSock, defaultSock: missingSock, want: cursorSession},
+		{name: "default Cursor socket fallback", defaultSock: defaultSock, want: defaultSession},
+		{name: "explicit Cursor socket wins over default socket", setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: cursorSession},
+		{name: "empty Cursor socket suppresses default socket", setCursorSock: true, cursorSock: "", defaultSock: defaultSock, want: ""},
+		{name: "cc-notes wins over all", setCCNotes: true, ccNotes: ccSession, grok: grokSession, claude: claudeSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ccSession},
+		{name: "Grok wins over Claude and Cursor", grok: grokSession, claude: claudeSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: grokSession},
+		{name: "Claude wins over Cursor socket", claude: claudeSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: claudeSession},
+		{name: "Claude wins over default Cursor socket", claude: claudeSession, defaultSock: defaultSock, want: claudeSession},
+		{name: "neither", defaultSock: missingSock, want: ""},
+		{name: "empty cc-notes suppresses all fallbacks", setCCNotes: true, grok: grokSession, claude: claudeSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ""},
+		{name: "empty cc-notes suppresses default socket", setCCNotes: true, defaultSock: defaultSock, want: ""},
+		{name: "Cursor socket non-200 omits stamp", setCursorSock: true, cursorSock: errSock, defaultSock: defaultSock, want: ""},
+		{name: "Cursor socket missing omits stamp", setCursorSock: true, cursorSock: missingSock, defaultSock: defaultSock, want: ""},
+		{name: "default Cursor socket non-200 omits stamp", defaultSock: errSock, want: ""},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			origDefault := defaultCursorAgentSocket
+			defaultCursorAgentSocket = tt.defaultSock
+			t.Cleanup(func() { defaultCursorAgentSocket = origDefault })
+
 			s := initStore(t)
 			if tt.setCCNotes {
 				t.Setenv(sessionEnv, tt.ccNotes)
@@ -1197,8 +1211,10 @@ func TestSessionStamp(t *testing.T) {
 			if tt.claude != "" {
 				t.Setenv(claudeSessionEnv, tt.claude)
 			}
-			if tt.cursorSock != "" {
+			if tt.setCursorSock {
 				t.Setenv(cursorAgentSocketEnv, tt.cursorSock)
+			} else {
+				_ = os.Unsetenv(cursorAgentSocketEnv)
 			}
 
 			note := create(t, s, noteOps("session stamp")).(model.Note)
