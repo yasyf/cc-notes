@@ -1,8 +1,8 @@
 # Written by 'cc-guides render' — do not edit.
 schema = 1
-version = "0.1.55"
+version = "0.1.56"
 artifacts = [".claude/settings.json", ".gitignore", ".mcp.json", ".pre-commit-config.yaml", "AGENTS.md", "CLAUDE.md", "plugin/scripts/install-binary.sh"]
 
 [sources.cc-skills]
 spec = "github:yasyf/cc-skills@main"
-commit = "0f59c6cf677fa2dd44384a1a9ae7fe891c8de50b"
+commit = "1f161754de7ee27e807d2fc59f70eda7737d11b2"
