@@ -41,9 +41,10 @@ import (
 const actorEnv = "CC_NOTES_ACTOR"
 
 // sessionEnv overrides the agent session id stamped on each write; when unset,
-// grokSessionEnv, claudeSessionEnv, and cursorAgentSocketEnv (Cursor Cloud VM
-// metadata socket) are checked in order. sessionEnv set but empty suppresses
-// stamping.
+// grokSessionEnv, claudeSessionEnv, and cursorAgentSocketEnv (or
+// defaultCursorAgentSocket on disk when cursorAgentSocketEnv is unset) are
+// checked in order. sessionEnv set but empty suppresses stamping;
+// cursorAgentSocketEnv set but empty suppresses the default socket fallback.
 const (
 	sessionEnv           = "CC_NOTES_SESSION_ID"
 	grokSessionEnv       = "GROK_SESSION_ID"
@@ -52,6 +53,8 @@ const (
 	cursorAgentIDPath    = "/v1/meta-data/agent/id"
 	cursorSocketTimeout  = 200 * time.Millisecond
 )
+
+var defaultCursorAgentSocket = "/run/cursor/api.sock"
 
 const (
 	// maxAttempts bounds the Append compare-and-swap retry loop.
@@ -179,8 +182,8 @@ type policyMemo struct {
 // a malformed value is an error, never a fallback — otherwise git's author
 // identity for the repository. Each write also stamps the agent session id
 // from CC_NOTES_SESSION_ID, falling back to GROK_SESSION_ID,
-// CLAUDE_CODE_SESSION_ID, and CURSOR_AGENT_SOCKET (/v1/meta-data/agent/id on
-// Cursor Cloud VMs), omitted when none resolves.
+// CLAUDE_CODE_SESSION_ID, and CURSOR_AGENT_SOCKET (or /run/cursor/api.sock
+// when present on Cursor Cloud VMs), omitted when none resolves.
 func Open(dir string) (*Store, error) {
 	return OpenContext(context.Background(), dir)
 }
@@ -363,8 +366,16 @@ func session(ctx context.Context) string {
 	if value := os.Getenv(claudeSessionEnv); value != "" {
 		return value
 	}
-	if sock := os.Getenv(cursorAgentSocketEnv); sock != "" {
+	if sock, ok := os.LookupEnv(cursorAgentSocketEnv); ok {
+		if sock == "" {
+			return ""
+		}
 		return cursorAgentSessionID(ctx, sock)
+	}
+	if sock := defaultCursorAgentSocket; sock != "" {
+		if _, err := os.Stat(sock); err == nil {
+			return cursorAgentSessionID(ctx, sock)
+		}
 	}
 	return ""
 }
