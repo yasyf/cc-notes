@@ -6420,18 +6420,20 @@ def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_p
 
 
 def test_compact_owner_orders_skip_a_launched_sessions_brief(monkeypatch, tmp_path) -> None:
-    entries = [
-        {"type": "user", "timestamp": "2026-12-05T16:00:00Z", "message": {"role": "user", "content": "Lane brief: never merge without review"}},
-        {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": "Starting."}},
-        {"type": "user", "timestamp": "2026-12-05T16:10:00Z", "message": {"role": "user", "content": "Merge when green"}},
-    ]
+    def entries() -> list[dict]:
+        return [
+            {"type": "user", "timestamp": "2026-12-05T16:00:00Z", "message": {"role": "user", "content": "Lane brief: never merge without review"}},
+            {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": "Starting."}},
+            {"type": "user", "timestamp": "2026-12-05T16:10:00Z", "message": {"role": "user", "content": "Merge when green"}},
+        ]
+
     for label_name, env, offered in (
         ("launched", {"CLAUDE_JOB_DIR": "/tmp/job-1"}, ["Merge when green"]),
         ("attended", {}, ["Lane brief: never merge without review", "Merge when green"]),
     ):
         overrides = reqenv.RequestOverrides(env=env, cwd=str(tmp_path), client_ppid=0, session_id=f"launch-{label_name}")
         with reqenv.use_request(overrides):
-            evt = mock_event("PreCompact", transcript=fixture_session(entries), session_dir=tmp_path / label_name)
+            evt = mock_event("PreCompact", transcript=fixture_session(entries()), session_dir=tmp_path / label_name)
             calls: list[tuple[object, list[str]]] = []
             monkeypatch.setattr(evt.ctx, "decide", _pick_all_decide(calls))
             select_compact_owner_orders(evt)
