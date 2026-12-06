@@ -23,7 +23,9 @@ jobs:
         plugin/bin
         plugin/*.go
         plugin/workflows
+        plugin/capt-hook
         go.mod
         go.sum
         :(exclude,glob)**/*_test.go
         :(exclude,glob)**/testdata/**
+        :(exclude)plugin/capt-hook/hooks/tests
