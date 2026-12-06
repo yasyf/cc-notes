@@ -455,10 +455,10 @@ def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tupl
     found: list[tuple[str, datetime]] = []
     new_uuids: list[str] = []
     for event in events[start:]:
+        if (raw := queued_owner_raw(event)) is None:
+            continue
         uuid = str(event.meta.uuid)
         if uuid in seen:
-            continue
-        if (raw := queued_owner_raw(event)) is None:
             continue
         seen.add(uuid)
         new_uuids.append(uuid)
