@@ -110,7 +110,7 @@ re-weighed later. The session-start float is deterministic orientation, not a fi
 | Bash `cp`/`mv`/`rsync` landing run output in a durable tree, or a `Write`/`Edit` of an evidence-suffixed file (`.log`, `.panic`, `.dump`, …) anywhere in it, `docs/**` included (PostToolUse) | the transfer the static `EvidenceArchive` gate flags — temp/scratchpad, `testdata/` fixtures, `.git` internals, and relative in-repo bulk copies stay exempt | (static, no model) a log entry carrying the artifacts as `--attach` git-lfs attachments; only `cc-notes sync` uploads their content (plain `git push` moves refs without it), and a >1MB payload strengthens the wording |
 | Bash `cc-notes note`/`doc`/`log` `add`/`edit`/`append` (or `cc-notes papercut`), or the matching MCP record writer, whose title or body text names a purge-bound path (`/tmp`, `/var`, a session scratchpad) the static `EphemeralRecordReference` gate flags — an `--attach` value is exempt (PostToolUse) | the record command the gate flags | (static, no model) carry the content in the record itself — `--body -` (or `--checkout` file mode) for text, `--attach <file>` for artifacts, whose bytes land in the ODB and sync with the repo |
 | `ExitPlanMode` (PostToolUse) | the approved plan's text (`planFilePath`, else inline) | (static, no model) the plan text is recorded verbatim as an approved `cc-notes plan`, or edited into the plan this session already holds for that file when the title is unchanged |
-| `UserPromptSubmit` (and queued human messages scanned from the transcript since the last prompt) | owner chat messages, excluding secrets, `<channel>`, `<cross-session-message>`, `<task-notification>`, `<system-reminder>`, `Stop hook feedback:`, slash-command expansions (`<command-name>`/`<command-message>`), background-job/agent launch prompts, and `<pasted_content>` | `evt.decide` binary check for whether the message orders, permits, or forbids something; matching messages record verbatim with local time and zone as a `from:owner`, `source:chat`, `scope:durable` cc-notes answer (repeats within 10 minutes edit the same answer in place) and enter `SessionAnswers` |
+| `UserPromptSubmit` — foreground staging (`stage_chat_orders`) + background classify/record (`record_chat_orders`, `async_=True`, including queued human messages scanned from the transcript since `scanned_count`) | owner chat messages: prompts containing `<channel>`, `<cross-session-message>`, `<task-notification>`, `<teammate-message>`, or `<agent-message>` anywhere are rejected whole; `<system-reminder>` and `<pasted_content>` blocks are stripped; secrets, `Stop hook feedback:`, slash-command expansions (`<command-name>`/`<command-message>`), background-job/agent launch prompts, subagents, and headless sessions are excluded | foreground stages surviving candidates in session state without calling a model, `cc-notes`, or the transcript; the background pass serializes under `ChatOrderLock`, runs `evt.decide` to check whether each candidate orders, permits, or forbids something, records matches verbatim with local time and zone as `from:owner`, `source:chat`, `scope:durable` cc-notes answers (repeats within 10 minutes edit in place) into `SessionAnswers`, removes each candidate only after handling it, and stages the notice through `deferred.defer` for `float_deferred_notices` |
 
 The internal-write, evidence-archive, and purge-bound-path nudges each speak at most once per
 agent; the plan capture fires
@@ -332,15 +332,22 @@ repo-relative files the session touched as path anchors. The refinement is best-
 fails or never runs, the heuristic scope and the branch anchor stand. An answer or note that
 looks like a secret never records, because the refs sync to the remote.
 
-A companion `UserPromptSubmit` pass (`record_chat_orders`) also records owner orders, permissions,
-and prohibitions typed in chat (or queued while the agent was busy, scanned from `queued_command`
-human attachments and `prompt_source="queued"` user events since the last prompt). It strips
-`<pasted_content>` and structurally excludes `<channel>`, `<cross-session-message>`,
-`<task-notification>`, `<system-reminder>`, `Stop hook feedback:`, slash-command expansions,
-background-job or agent launch prompts, subagents, headless sessions, and messages containing
-secrets before classifying via `evt.decide`. Matching orders record verbatim with local time and
-zone under `from:owner`, `source:chat`, `scope:durable`, enter `SessionAnswers`, and edit the
-same answer in place if repeated within 10 minutes.
+A companion two-pass `UserPromptSubmit` pair also records owner orders, permissions, and
+prohibitions typed in chat or queued while the agent was busy. The foreground pass
+(`stage_chat_orders`) skips the model, `cc-notes`, and the transcript: it rejects any prompt
+containing `<channel>`, `<cross-session-message>`, `<task-notification>`, `<teammate-message>`,
+or `<agent-message>` whole, strips `<system-reminder>` and `<pasted_content>` blocks, excludes
+`Stop hook feedback:`, slash-command expansions, background-job or agent launch prompts,
+subagents, headless sessions, and secrets, and appends each surviving candidate's text and time to
+a durable stage in session state. The `async_=True` background pass (`record_chat_orders`) holds
+a session-scoped lock (`ChatOrderLock`) so overlapping runs never double-record, drains staged
+candidates and scans queued human messages (`queued_command` attachments and
+`prompt_source="queued"` user events from `scanned_count`), classifies each via `evt.decide`,
+records matches verbatim with local time and zone under `from:owner`, `source:chat`,
+`scope:durable` into `SessionAnswers` (editing repeats within 10 minutes in place), removes each
+candidate from the stage only after handling it so a dropped background run leaves its candidates
+for the next prompt, and stages the recorded/updated notice through `deferred.defer` for
+`float_deferred_notices`.
 
 **The compact tracker.** Compaction wipes the window; the entities and owner orders the session
 touched should not vanish with it. Every cc-notes entity call — an MCP tool or a `cc-notes`/`ccn`
