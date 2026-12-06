@@ -6419,6 +6419,33 @@ def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_p
     check("compact orders: clears pending after SessionStart", not check_condition(PendingCompactEntities(), mock_event("UserPromptSubmit", session_dir=tmp_path)))
 
 
+def test_compact_owner_orders_skip_a_launched_sessions_brief(monkeypatch, tmp_path) -> None:
+    entries = [
+        {"type": "user", "timestamp": "2026-12-05T16:00:00Z", "message": {"role": "user", "content": "Lane brief: never merge without review"}},
+        {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": "Starting."}},
+        {"type": "user", "timestamp": "2026-12-05T16:10:00Z", "message": {"role": "user", "content": "Merge when green"}},
+    ]
+    for label_name, env, offered in (
+        ("launched", {"CLAUDE_JOB_DIR": "/tmp/job-1"}, ["Merge when green"]),
+        ("attended", {}, ["Lane brief: never merge without review", "Merge when green"]),
+    ):
+        overrides = reqenv.RequestOverrides(env=env, cwd=str(tmp_path), client_ppid=0, session_id=f"launch-{label_name}")
+        with reqenv.use_request(overrides):
+            evt = mock_event("PreCompact", transcript=fixture_session(entries), session_dir=tmp_path / label_name)
+            calls: list[tuple[object, list[str]]] = []
+            monkeypatch.setattr(evt.ctx, "decide", _pick_all_decide(calls))
+            select_compact_owner_orders(evt)
+            state = str(calls[0][0]) if calls else ""
+            check(
+                f"compact orders {label_name}: offers exactly the owner's own prompts",
+                len(calls) == 1
+                and len(calls[0][1]) == len(offered)
+                and all(text in state for text in offered)
+                and (label_name == "attended" or "Lane brief" not in state),
+                repr(calls),
+            )
+
+
 def test_compact_owner_orders_supersession_and_completed(monkeypatch, tmp_path) -> None:
     t0 = "2026-12-05T10:00:00Z"
     t1 = "2026-12-05T10:10:00Z"

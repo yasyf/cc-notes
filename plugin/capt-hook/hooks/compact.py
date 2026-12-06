@@ -23,11 +23,13 @@ from captain_hook import (
     on,
 )
 from captain_hook.cmd import Call
+from captain_hook.util import reqenv
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer
 
 from .common import (
+    is_agent_launched,
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
     COMPACT_OWNER_ORDERS_BUDGET,
@@ -411,7 +413,7 @@ def _ask_question_picks(block: ToolResultBlock, use: ToolUseBlock | None) -> lis
     return picks
 
 
-def _extract_owner_turns(events: Sequence[Any]) -> list[_OwnerTurn]:
+def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) -> list[_OwnerTurn]:
     tool_uses: dict[str, ToolUseBlock] = {}
     turns: list[list[Any]] = []
     by_norm: dict[str, int] = {}
@@ -442,7 +444,9 @@ def _extract_owner_turns(events: Sequence[Any]) -> list[_OwnerTurn]:
                         continue
                     candidates.extend(_ask_question_picks(block, use))
             elif _is_owner_prompt_event(event):
-                if (cleaned := extract_owner_text(event.text)) and not SECRET_RE.search(cleaned):
+                if skip_launch:
+                    skip_launch = False
+                elif (cleaned := extract_owner_text(event.text)) and not SECRET_RE.search(cleaned):
                     candidates.append(cleaned)
         for text in candidates:
             norm = normalize_owner_text(text)
@@ -649,12 +653,12 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     },
 )
 def select_compact_owner_orders(evt: PreCompactEvent) -> None:
-    if evt.is_subagent:
+    if evt.is_subagent or reqenv.is_headless():
         return
     agent = agent_key(evt)
     current = evt.ctx.s.load(PendingCompactRestore).owner_orders.get(agent)
     gen = current.generation if current is not None else 0
-    picks = _select_in_force_orders(evt, _extract_owner_turns(evt.ctx.t.events))
+    picks = _select_in_force_orders(evt, _extract_owner_turns(evt.ctx.t.events, skip_launch=is_agent_launched(evt)))
     with evt.ctx.s[PendingCompactRestore].mutate() as pending:
         slot = pending.owner_orders.get(agent)
         if slot is not None and slot.generation > gen:

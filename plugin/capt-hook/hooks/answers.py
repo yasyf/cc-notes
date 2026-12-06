@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
 
 from .common import (
+    is_agent_launched,
     LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
     SECRET_RE,
@@ -70,7 +71,6 @@ CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
-AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_LONG_RUNNING_LANE")
 
 NO_ANSWER = "none"
 OPTION_DESCRIPTION_CAP = 400
@@ -449,17 +449,6 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
 
 
-def _is_agent_launched(evt: BaseHookEvent) -> bool:
-    if evt.ctx.root_transcript is not None:
-        return True
-    if any(reqenv.getenv(var) for var in AGENT_LAUNCH_ENV_VARS):
-        return True
-    if reqenv.getenv("CLAUDE_CODE_SESSION_ATTENDED") == "0":
-        return True
-    entrypoint = reqenv.getenv("CLAUDE_CODE_ENTRYPOINT") or ""
-    return bool(entrypoint) and entrypoint != "cli"
-
-
 def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime]], list[str]]:
     start = state.scanned_count if state.scanned_count <= len(events) else 0
     seen = set(state.seen_uuids)
@@ -662,7 +651,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
     if evt.is_subagent or reqenv.is_headless():
         return
     with evt.ctx.s[ChatOrderState].mutate() as state:
-        is_launch = (not state.seen_prompt) and _is_agent_launched(evt)
+        is_launch = (not state.seen_prompt) and is_agent_launched(evt)
         state.seen_prompt = True
         if is_launch:
             return

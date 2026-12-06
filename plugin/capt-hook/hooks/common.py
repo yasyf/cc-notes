@@ -31,6 +31,7 @@ RECENT_PROMPT_LIMIT = 20
 SHINGLE_WORDS = 4
 TEMPLATE_SHARE = 0.5
 ANSWERS_SCOPE = "answers"
+AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_LONG_RUNNING_LANE")
 ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "Time: ")
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
@@ -620,6 +621,17 @@ def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
             current.pop(head["id"], None)
             current[head["id"]] = head
     return list(current.values())
+
+
+def is_agent_launched(evt: BaseHookEvent) -> bool:
+    if evt.ctx.root_transcript is not None:
+        return True
+    if any(reqenv.getenv(var) for var in AGENT_LAUNCH_ENV_VARS):
+        return True
+    if reqenv.getenv("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+        return True
+    entrypoint = reqenv.getenv("CLAUDE_CODE_ENTRYPOINT") or ""
+    return bool(entrypoint) and entrypoint != "cli"
 
 
 def current_branch(evt: BaseHookEvent) -> str:
