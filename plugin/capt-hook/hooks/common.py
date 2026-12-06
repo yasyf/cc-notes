@@ -4,12 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from captain_hook.session import state_root
 from captain_hook.state import SeenKeys
 from captain_hook.util import reqenv
 from captain_hook.util.paths import resolve_project_dir
+from cc_transcript.models import AttachmentEvent, QueuedCommand, ToolResultBlock, UserEvent
 from pydantic import BaseModel, Field
 
 SESSION_TASK_CAP = 7
@@ -32,11 +35,38 @@ ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
 COMPACT_DIGEST_BUDGET = 1200
+COMPACT_OWNER_ORDERS_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
 AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
 STORAGE_KEY = "storage"
+
+EXCLUDED_PROMPT_PREFIX_RE = re.compile(
+    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:)",
+    re.IGNORECASE,
+)
+HARNESS_INJECTED_TAG_RE = re.compile(
+    r"<(?:channel|cross-session-message|task-notification|teammate-message|agent-message)(?=[\s>/]|\Z)",
+    re.IGNORECASE,
+)
+STRIPPED_PROMPT_BLOCK_RE = re.compile(
+    r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
+    re.DOTALL | re.IGNORECASE,
+)
+EXCLUDED_BLOCK_PREFIX_RE = re.compile(
+    r"\A\s*<(?:pasted_content|system-reminder)\b",
+    re.IGNORECASE,
+)
+SECRET_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}"
+    r"|(?i:\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{8,})"
+)
 
 MAX_TITLE_BYTES = 256
 
@@ -471,13 +501,88 @@ def answer_question(answer: dict[str, Any]) -> str:
     return answer.get("title", "")
 
 
-def answer_text(answer: dict[str, Any]) -> str:
+def answer_body_text(answer: dict[str, Any]) -> str:
     chosen: list[str] = []
-    for line in answer.get("body", "").split("\n"):
+    for line in (answer.get("body") or "").split("\n"):
         if line.startswith(ANSWER_METADATA_PREFIXES):
             break
         chosen.append(line)
-    return " / ".join(chosen)
+    return "\n".join(chosen)
+
+
+def answer_notes(answer: dict[str, Any]) -> str:
+    for line in (answer.get("body") or "").split("\n")[1:]:
+        if line.startswith("Notes: "):
+            return line.removeprefix("Notes: ").strip()
+    return ""
+
+
+def answer_text(answer: dict[str, Any]) -> str:
+    return " / ".join(answer_body_text(answer).split("\n"))
+
+
+def extract_owner_text(raw: str) -> str:
+    if not raw or EXCLUDED_PROMPT_PREFIX_RE.match(raw):
+        return ""
+    cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
+    if (
+        not cleaned
+        or HARNESS_INJECTED_TAG_RE.search(cleaned)
+        or EXCLUDED_PROMPT_PREFIX_RE.match(cleaned)
+        or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned)
+    ):
+        return ""
+    return cleaned
+
+
+def local_timestamp(at: datetime) -> str:
+    local = at.astimezone()
+    zone = local.strftime("%Z") or local.strftime("%z")
+    return f"{local:%Y-%m-%d %H:%M} {zone}"
+
+
+def normalize_owner_text(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def normalize_question_answer(raw_answer: object, options: Sequence[Mapping[str, Any]]) -> str | None:
+    by_id = {str(o["id"]): str(o["label"]) for o in options if o.get("id") and o.get("label")}
+    labels = {str(o["label"]) for o in options if o.get("label")}
+    if isinstance(raw_answer, str):
+        return by_id[raw_answer] if raw_answer in by_id and raw_answer not in labels else raw_answer
+    if isinstance(raw_answer, list):
+        parts = [
+            by_id[item] if item in by_id and item not in labels else item
+            for item in raw_answer
+            if isinstance(item, str) and item
+        ]
+        return ", ".join(parts) if parts else None
+    return None
+
+
+def queued_owner_raw(event: Any) -> str | None:
+    if (
+        isinstance(event, AttachmentEvent)
+        and not event.meta.is_sidechain
+        and isinstance(event.detail, QueuedCommand)
+        and event.detail.origin == "human"
+        and event.detail.command_mode in (None, "prompt")
+    ):
+        return event.detail.prompt or ""
+    if (
+        isinstance(event, UserEvent)
+        and event.prompt_source == "queued"
+        and not event.meta.is_meta
+        and not event.meta.is_sidechain
+        and not event.meta.is_compact_summary
+        and not event.interrupted
+        and not event.is_agent_injected
+        and event.source_tool_use_id is None
+        and not event.mcp_meta
+        and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
+    ):
+        return event.text
+    return None
 
 
 def answer_line(answer: dict[str, Any]) -> str:
