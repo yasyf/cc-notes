@@ -16,7 +16,6 @@ from captain_hook import (
     Input,
     PostToolUseEvent,
     Prompt,
-    SessionStartEvent,
     Tool,
     UserPromptSubmitEvent,
     Warn,
@@ -28,7 +27,6 @@ from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
 
 from .common import (
-    COMPACT_ANSWER_BUDGET,
     LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
     CcNotesAvailable,
@@ -55,13 +53,11 @@ from .common import (
     unseen_answers,
     utf8_len,
 )
-from .compact import CompactResume, PendingCompactAnswers, clear_pending_compact
 
 MAX_ANSWER_PATHS = 10
 RECENT_ANSWER_LIMIT = 100
 DEDUP_WINDOW = timedelta(hours=24)
 PROMPT_ANSWERS_HEADER = "Durable answers bear on this prompt; honor them. `cc-notes answer show <id>` reads one:"
-RESTORE_ANSWERS_HEADER = "Durable answers from this session; honor them:"
 CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
 CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
@@ -751,70 +747,3 @@ def record_chat_orders(evt: UserPromptSubmitEvent) -> HookResult | None:
     if not added and not updated_ids:
         return None
     return evt.warn(_chat_order_notice(added, updated_ids))
-
-
-def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
-    rows = {a["id"]: a for a in parse_answers(run_cc_notes(evt, "answer", "list", "--json", "--include-superseded"))}
-
-    def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
-        if answer_id in visited or (row := rows.get(answer_id)) is None:
-            return []
-        visited.add(answer_id)
-        if replacements := row.get("superseded_by"):
-            return [head for by in replacements for head in heads(by, visited)]
-        return [] if row.get("stale_at") else [row]
-
-    current: dict[str, dict[str, Any]] = {}
-    for answer_id in ids:
-        for head in heads(answer_id, set()):
-            current.pop(head["id"], None)
-            current[head["id"]] = head
-    return list(current.values())
-
-
-def is_durable(answer: dict[str, Any]) -> bool:
-    return "scope:durable" in (answer.get("tags") or [])
-
-
-def restore_pointer(hidden: int) -> str:
-    more = f"+{hidden} more. " if hidden else ""
-    return f"{more}`cc-notes answer list --label scope:durable` lists them with their answers."
-
-
-def restore_digest(answers: list[dict[str, Any]]) -> list[str]:
-    durable = sorted(filter(is_durable, answers), key=lambda a: a.get("updated_at", ""), reverse=True)
-    if not durable:
-        return []
-    reserved = utf8_len(RESTORE_ANSWERS_HEADER) + utf8_len(restore_pointer(len(durable))) + 2
-    kept = fit_lines([title_line(a) for a in durable], COMPACT_ANSWER_BUDGET - reserved)
-    return [RESTORE_ANSWERS_HEADER, *kept, restore_pointer(len(durable) - len(kept))]
-
-
-def _restore_answers_digest(evt: BaseHookEvent) -> HookResult | None:
-    clear_pending_compact(evt, answers=True)
-    state = evt.ctx.s.load(SessionAnswers)
-    ids = [aid for aid in state.lines if state.owners.get(aid, "main") == agent_key(evt)]
-    if not ids or not (lines := restore_digest(current_answers(evt, ids))):
-        return None
-    return evt.warn(*lines)
-
-
-@on(
-    Event.SessionStart,
-    only_if=[CompactResume(), CcNotesAvailable()],
-    tests={
-        Input(source="startup"): Allow(),
-        Input(source="compact"): Allow(),
-    },
-)
-def restore_answers_after_compact(evt: SessionStartEvent) -> HookResult | None:
-    return _restore_answers_digest(evt)
-
-
-@on(
-    Event.UserPromptSubmit,
-    only_if=[PendingCompactAnswers(), CcNotesAvailable()],
-    tests={Input(prompt="continue"): Allow()},
-)
-def restore_answers_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
-    return _restore_answers_digest(evt)

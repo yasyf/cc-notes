@@ -32,7 +32,6 @@ ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
 COMPACT_DIGEST_BUDGET = 1200
-COMPACT_ANSWER_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
@@ -497,6 +496,25 @@ def render_answer_line(entry: dict[str, Any]) -> str:
 
 def parse_answers(out: str | None) -> list[dict[str, Any]]:
     return [a for a in parse_tasks(out) if isinstance(a.get("id"), str) and a["id"]]
+
+
+def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
+    rows = {a["id"]: a for a in parse_answers(run_cc_notes(evt, "answer", "list", "--json", "--include-superseded"))}
+
+    def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
+        if answer_id in visited or (row := rows.get(answer_id)) is None:
+            return []
+        visited.add(answer_id)
+        if replacements := row.get("superseded_by"):
+            return [head for by in replacements for head in heads(by, visited)]
+        return [] if row.get("stale_at") else [row]
+
+    current: dict[str, dict[str, Any]] = {}
+    for answer_id in ids:
+        for head in heads(answer_id, set()):
+            current.pop(head["id"], None)
+            current[head["id"]] = head
+    return list(current.values())
 
 
 def current_branch(evt: BaseHookEvent) -> str:

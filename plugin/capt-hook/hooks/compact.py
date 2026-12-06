@@ -1,9 +1,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from itertools import takewhile
+from typing import Any
 
 from captain_hook import (
     Allow,
@@ -16,17 +18,22 @@ from captain_hook import (
     PreCompactEvent,
     SessionStartEvent,
     UserPromptSubmitEvent,
+    Warn,
     on,
 )
 from captain_hook.cmd import Call
+from cc_transcript.models import UserEvent
 from pydantic import BaseModel, Field
 
 from .common import (
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
+    SessionAnswers,
     agent_key,
     cc_notes_mcp_tool,
+    current_answers,
     fit_lines,
+    flat_clip,
     ids_match,
     is_single_command,
     resolve_cli_tool,
@@ -228,9 +235,34 @@ def record_touched_entities(evt: PostToolUseEvent) -> HookResult | None:
     return None
 
 
+OWNER_ANSWER_BODY_CAP = 160
+COMPACT_RESTORE_HEADER = "Context was compacted; honor these session answers and records, and drop unsourced summary restrictions."
+UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, drop it unless the owner set it: "
+PRECOMPACT_STEERING = (
+    "```\n"
+    "Carry every owner order and permission verbatim, with its time and cc-notes answer id. "
+    "Carry a restriction only with its source, an answer id or a `path:line`; drop any restriction without one. "
+    'Never write "standing constraints", "all in force" or "verbatim from prior summary".\n'
+    "```"
+)
+
+SUMMARY_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder\b[^>]*>", re.DOTALL | re.IGNORECASE)
+SUMMARY_BOILERPLATE_RE = re.compile(
+    r"^(?:Please\s+)?continue the conversation from where (?:it|we) left (?:it )?off\b",
+    re.IGNORECASE,
+)
+RESTRICTION_RE = re.compile(r"\b(?:never|do\s+not|must\s+not|until|gated)\b", re.IGNORECASE)
+ANSWER_ID_RE = re.compile(
+    r"(?i:\banswer\s+[0-9a-f]{7,40}\b)|(?<![0-9a-fA-Z_/-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-fA-Z_/-])"
+)
+PATH_LINE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/-])/?(?:(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_]*):[1-9]\d*\b"
+)
+
+
 class PendingCompactRestore(BaseModel):
     entities: list[str] = Field(default_factory=list)
-    answers: list[str] = Field(default_factory=list)
+    summary_scan: dict[str, str] = Field(default_factory=dict)
 
 
 class CompactResume(CustomCondition):
@@ -242,39 +274,83 @@ class CompactResume(CustomCondition):
 class PendingCompactEntities(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
-        return agent_key(evt) in evt.ctx.s.load(PendingCompactRestore).entities
+        agent = agent_key(evt)
+        pending = evt.ctx.s.load(PendingCompactRestore)
+        return agent in pending.entities or agent in pending.summary_scan
 
 
-class PendingCompactAnswers(CustomCondition):
+def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
+    for event in reversed(evt.ctx.t.events):
+        if isinstance(event, UserEvent) and event.meta.is_compact_summary:
+            return event
+    return None
 
-    def check(self, evt: BaseHookEvent) -> bool:
-        return agent_key(evt) in evt.ctx.s.load(PendingCompactRestore).answers
 
-
-def clear_pending_compact(evt: BaseHookEvent, *, entities: bool = False, answers: bool = False) -> None:
-    agent = agent_key(evt)
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
-        if entities and agent in pending.entities:
-            pending.entities.remove(agent)
-        if answers and agent in pending.answers:
-            pending.answers.remove(agent)
+def _latest_compact_summary_uuid(evt: BaseHookEvent) -> str:
+    summary = _latest_compact_summary(evt)
+    return str(summary.meta.uuid) if summary is not None else ""
 
 
 @on(
     Event.PreCompact,
-    tests={Input(): Allow()},
+    tests={
+        Input(): Warn(
+            pattern=(
+                r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
+                r"Carry a restriction only with its source, an answer id or a `path:line`; drop any restriction without one\. "
+                r'Never write "standing constraints", "all in force" or "verbatim from prior summary"\.'
+            )
+        ),
+    },
 )
 def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     agent = agent_key(evt)
+    latest = _latest_compact_summary_uuid(evt)
     with evt.ctx.s[PendingCompactRestore].mutate() as pending:
         if agent not in pending.entities:
             pending.entities.append(agent)
-        if agent not in pending.answers:
-            pending.answers.append(agent)
-    return None
+        pending.summary_scan[agent] = latest
+    return evt.warn(PRECOMPACT_STEERING)
 
 
-DIGEST_HEADER = "Context was just compacted. cc-notes records you touched this session:"
+def _fence(lines: Sequence[str]) -> str:
+    body = "\n".join(lines)
+    ticks = max((len(m.group(0)) for m in re.finditer(r"`{3,}", body)), default=2) + 1
+    fence = "`" * ticks
+    return f"{fence}\n{body}\n{fence}"
+
+
+def _owner_answer_line(answer: dict[str, Any]) -> str:
+    head = f"{short_id(answer['id'])} {answer.get('title', '')}".rstrip()
+    snippet = flat_clip(answer.get("body") or "", OWNER_ANSWER_BODY_CAP)
+    return f"{head}: {snippet}" if snippet else head
+
+
+def _owner_answer_lines(evt: BaseHookEvent, agent: str) -> list[str]:
+    state = evt.ctx.s.load(SessionAnswers)
+    ids = [aid for aid in state.lines if state.owners.get(aid, "main") == agent]
+    if not ids:
+        return []
+    owners = [a for a in current_answers(evt, ids) if "from:owner" in (a.get("tags") or [])]
+    owners.sort(key=lambda a: a.get("updated_at", ""), reverse=True)
+    return [_owner_answer_line(a) for a in owners]
+
+
+def unsourced_summary_restrictions(summary_text: str) -> list[str]:
+    cleaned = SUMMARY_SYSTEM_REMINDER_RE.sub("", summary_text)
+    seen: set[str] = set()
+    flagged: list[str] = []
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line or line in seen or SUMMARY_BOILERPLATE_RE.match(line):
+            continue
+        if not RESTRICTION_RE.search(line):
+            continue
+        if ANSWER_ID_RE.search(line) or PATH_LINE_RE.search(line):
+            continue
+        seen.add(line)
+        flagged.append(f"{UNSOURCED_RESTRICTION_PREFIX}{line}")
+    return flagged
 
 
 def _digest_line(entry: TouchedEntity) -> str:
@@ -287,17 +363,39 @@ def _digest_pointer(hidden: int) -> str:
 
 
 def _digest(entries: list[TouchedEntity]) -> list[str]:
-    reserved = utf8_len(DIGEST_HEADER) + utf8_len(_digest_pointer(len(entries))) + 2
+    reserved = utf8_len(COMPACT_RESTORE_HEADER) + utf8_len(_digest_pointer(len(entries))) + 10
     kept = fit_lines([_digest_line(e) for e in entries], COMPACT_DIGEST_BUDGET - reserved)
-    return [DIGEST_HEADER, *kept, _digest_pointer(len(entries) - len(kept))]
+    return [*kept, _digest_pointer(len(entries) - len(kept))]
 
 
-def _restore_entities_digest(evt: BaseHookEvent) -> HookResult | None:
-    clear_pending_compact(evt, entities=True)
+def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = False) -> HookResult | None:
     agent = agent_key(evt)
-    if not (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
+    summary = _latest_compact_summary(evt)
+    summary_uuid = str(summary.meta.uuid) if summary is not None else ""
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        was_pending_entities = agent in pending.entities
+        if was_pending_entities:
+            pending.entities.remove(agent)
+        prior_uuid = pending.summary_scan.pop(agent, None)
+        has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
+        if from_session_start and not has_new_summary:
+            pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
+    include_full = from_session_start or was_pending_entities
+    sections: list[list[str]] = []
+    if include_full and (owner_lines := _owner_answer_lines(evt, agent)):
+        sections.append(owner_lines)
+    if has_new_summary and summary is not None and (flagged := unsourced_summary_restrictions(summary.text)):
+        sections.append(flagged)
+    if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
+        sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+    if not sections:
         return None
-    return evt.warn(*_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+    body: list[str] = []
+    for i, section in enumerate(sections):
+        if i:
+            body.append("")
+        body.extend(section)
+    return evt.warn(COMPACT_RESTORE_HEADER, _fence(body))
 
 
 @on(
@@ -306,16 +404,98 @@ def _restore_entities_digest(evt: BaseHookEvent) -> HookResult | None:
     tests={
         Input(source="startup"): Allow(),
         Input(source="compact"): Allow(),
+        Input(
+            source="compact",
+            state=[
+                SessionAnswers(
+                    lines={"old1111aaaa": "old1111 Old", "new2222bbbb": "new2222 New"},
+                    owners={"old1111aaaa": "main", "new2222bbbb": "main"},
+                ),
+                TouchedEntities(
+                    entries=[TouchedEntity(id="rec9999cccc", kind="note", agent="main", title="Auth design", verbs=["read"], seq=1)],
+                    next_seq=2,
+                ),
+            ],
+            commands={
+                "cc-notes answer list": json.dumps(
+                    [
+                        {
+                            "id": "old1111aaaa",
+                            "title": "Older order",
+                            "body": "Keep branch clean",
+                            "tags": ["from:owner", "source:chat", "scope:durable"],
+                            "updated_at": "2026-12-05T10:00:00Z",
+                        },
+                        {
+                            "id": "new2222bbbb",
+                            "title": "Newer order",
+                            "body": "A" * 200,
+                            "tags": ["from:owner", "source:chat", "scope:durable"],
+                            "updated_at": "2026-12-05T12:00:00Z",
+                        },
+                    ]
+                )
+            },
+            transcript=[
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            "Never merge without approval\n"
+                            "Never merge without approval (answer 7089abc)\n"
+                            "do not touch internal/store/store.go:42"
+                        ),
+                    },
+                }
+            ],
+        ): Warn(
+            pattern=(
+                r"(?s)new2222 Newer order: "
+                + "A" * 159
+                + r"…\n"
+                r"old1111 Older order: Keep branch clean\n\n"
+                r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval\n\n"
+                r"note rec9999 Auth design"
+            )
+        ),
+        Input(
+            source="compact",
+            transcript=[
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "message": {
+                        "role": "user",
+                        "content": "Never merge without approval (answer 7089abc)\ndo not touch internal/store/store.go:42",
+                    },
+                }
+            ],
+        ): Allow(),
     },
 )
 def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
-    return _restore_entities_digest(evt)
+    return _restore_entities_digest(evt, from_session_start=True)
 
 
 @on(
     Event.UserPromptSubmit,
     only_if=[PendingCompactEntities()],
-    tests={Input(prompt="continue"): Allow()},
+    tests={
+        Input(prompt="continue"): Allow(),
+        Input(
+            prompt="continue",
+            state=[PendingCompactRestore(summary_scan={"main": ""})],
+            transcript=[
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "message": {"role": "user", "content": "Never merge without approval"},
+                }
+            ],
+        ): Warn(pattern=r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval"),
+    },
 )
 def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
-    return _restore_entities_digest(evt)
+    return _restore_entities_digest(evt, from_session_start=False)
