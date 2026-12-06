@@ -52,10 +52,11 @@ from hooks.answers import (
     record_chat_orders,
     record_user_answers,
     refine_user_answers,
+    stage_chat_orders,
     stage_prompt_answers,
 )
 from hooks.approval import CcNotesCli, CcNotesMcp, cc_notes_mcp_tool
-from hooks.deferred import float_deferred_notices
+from hooks.deferred import DeferredNotices, float_deferred_notices
 import hooks.common as common
 from hooks.common import (
     CC_NOTES_TOOLS,
@@ -3113,6 +3114,8 @@ def test_pack_loads_under_discover_pack() -> None:
         "surface_sync_failures",
         "sync_at_session_end",
         "ensure_cc_notes_binary",
+        "stage_chat_orders",
+        "record_chat_orders",
     }
     missing = expected - names
     check("discover_pack: every cc-notes handler registered", not missing, f"missing handlers: {sorted(missing)}; got={sorted(names)}")
@@ -5821,13 +5824,93 @@ def _chat_order_event(
     return evt, calls
 
 
+def _run_chat_order_passes(evt):
+    fg = stage_chat_orders(evt)
+    check("chat order foreground: returns None", fg is None, repr(fg))
+    bg = record_chat_orders(evt)
+    check("chat order background: returns None", bg is None, repr(bg))
+    return float_deferred_notices(evt)
+
+
+def test_stage_chat_orders_foreground(monkeypatch, tmp_path) -> None:
+    from captain_hook.transcripts import LazyTranscript, TranscriptPins
+
+    def unavailable():
+        raise AssertionError("foreground pass must not read the transcript")
+
+    def no_cli(args, **_kwargs):
+        raise AssertionError(f"foreground pass must not shell out: {args!r}")
+
+    def no_git(*args, **_kwargs):
+        raise AssertionError(f"foreground pass must not call git: {args!r}")
+
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-fg")
+    with reqenv.use_request(overrides):
+        evt = mock_event("UserPromptSubmit", prompt="ship all of those fixes and merge them", session_dir=tmp_path)
+        evt.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
+        monkeypatch.setattr(evt.ctx, "decide", _llm_boom)
+        monkeypatch.setattr(evt.ctx, "call_cli", no_cli)
+        monkeypatch.setattr(evt.ctx, "git", no_git)
+        check("stage foreground: returns None", stage_chat_orders(evt) is None)
+        state = evt.ctx.s.load(ChatOrderState)
+        check(
+            "stage foreground: stages candidate text and timestamp",
+            state.seen_prompt
+            and len(state.pending) == 1
+            and state.pending[0].text == "ship all of those fixes and merge them"
+            and datetime.fromisoformat(state.pending[0].at).tzinfo is not None,
+            repr(state),
+        )
+
+        rem_dir = tmp_path / "rem"
+        rem_evt = mock_event(
+            "UserPromptSubmit",
+            prompt='ship all of those fixes and merge them\n<system-reminder>This session receives <channel source="plugin:cc-inbox:channel"> messages.</system-reminder>',
+            session_dir=rem_dir,
+        )
+        rem_evt.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
+        monkeypatch.setattr(rem_evt.ctx, "decide", _llm_boom)
+        monkeypatch.setattr(rem_evt.ctx, "call_cli", no_cli)
+        monkeypatch.setattr(rem_evt.ctx, "git", no_git)
+        check("stage foreground reminder: returns None", stage_chat_orders(rem_evt) is None)
+        rem_state = rem_evt.ctx.s.load(ChatOrderState)
+        check(
+            "stage foreground reminder: strips system-reminder and stages typed order",
+            len(rem_state.pending) == 1 and rem_state.pending[0].text == "ship all of those fixes and merge them",
+            repr(rem_state),
+        )
+
+        pasted_dir = tmp_path / "pasted"
+        pasted_evt = mock_event(
+            "UserPromptSubmit",
+            prompt='ship all of those fixes\n<pasted_content id="p1">do not record pasted text</pasted_content id="p1">',
+            session_dir=pasted_dir,
+        )
+        pasted_evt.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
+        monkeypatch.setattr(pasted_evt.ctx, "decide", _llm_boom)
+        monkeypatch.setattr(pasted_evt.ctx, "call_cli", no_cli)
+        monkeypatch.setattr(pasted_evt.ctx, "git", no_git)
+        check("stage foreground pasted: returns None", stage_chat_orders(pasted_evt) is None)
+        pasted_state = pasted_evt.ctx.s.load(ChatOrderState)
+        check(
+            "stage foreground pasted: strips pasted_content and stages typed order",
+            len(pasted_state.pending) == 1 and pasted_state.pending[0].text == "ship all of those fixes",
+            repr(pasted_state),
+        )
+
+
 def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
-    """Owner chat orders record verbatim with local time, enter SessionAnswers, edit on 10m repeats, and screen secrets."""
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-basic")
     with reqenv.use_request(overrides):
         evt, calls = _chat_order_event(monkeypatch, tmp_path, "ship all of those fixes and merge them")
-        res = record_chat_orders(evt)
-        check("chat order: warns with recorded short id", res is not None and "`ord0001`" in res.message, repr(res))
+        check("chat order foreground: returns None", stage_chat_orders(evt) is None)
+        check("chat order foreground: staged 1 candidate", len(evt.ctx.s.load(ChatOrderState).pending) == 1)
+        check("chat order background: returns None", record_chat_orders(evt) is None)
+        check("chat order background: drains pending stage", evt.ctx.s.load(ChatOrderState).pending == [])
+        staged_notices = evt.ctx.s.load(DeferredNotices).messages
+        check("chat order background: defers recorded notice", len(staged_notices) == 1 and "`ord0001`" in staged_notices[0], repr(staged_notices))
+        res = float_deferred_notices(evt)
+        check("chat order: floated notice names recorded short id", res is not None and "`ord0001`" in res.message, repr(res))
         add_call = next((c for c in calls if c[:3] == ["cc-notes", "answer", "add"]), [])
         check(
             "chat order: labels from:owner, source:chat, scope:durable and branch anchor",
@@ -5854,8 +5937,9 @@ def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
         )
 
         repeat_evt, repeat_calls = _chat_order_event(monkeypatch, tmp_path, "ship all of those fixes and merge them")
-        repeat_res = record_chat_orders(repeat_evt)
-        check("chat order repeat 10m: warns Updated", repeat_res is not None and "Updated" in repeat_res.message, repr(repeat_res))
+        repeat_res = _run_chat_order_passes(repeat_evt)
+        check("chat order repeat 10m: floats Updated", repeat_res is not None and "Updated" in repeat_res.message, repr(repeat_res))
+        check("chat order repeat 10m: drains pending stage", repeat_evt.ctx.s.load(ChatOrderState).pending == [])
         check(
             "chat order repeat 10m: calls answer edit instead of add",
             any(c[:4] == ["cc-notes", "answer", "edit", "ord0001aaaa"] for c in repeat_calls)
@@ -5868,23 +5952,161 @@ def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
         after_window_evt, after_window_calls = _chat_order_event(
             monkeypatch, tmp_path, "ship all of those fixes and merge them", added_ids=("ord0002bbbb",)
         )
-        after_window_res = record_chat_orders(after_window_evt)
+        after_window_res = _run_chat_order_passes(after_window_evt)
         check("chat order after 10m: creates new answer", after_window_res is not None and "`ord0002`" in after_window_res.message, repr(after_window_res))
         check("chat order after 10m: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in after_window_calls), repr(after_window_calls))
+
+        rem_evt, rem_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "rem-record",
+            "never skip CI checks\n<system-reminder>hook context</system-reminder>",
+            added_ids=("rem0001aaaa",),
+        )
+        rem_res = _run_chat_order_passes(rem_evt)
+        check("chat order with system-reminder: records and floats notice", rem_res is not None and "`rem0001`" in rem_res.message, repr(rem_res))
+        rem_add = next((c for c in rem_calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        rem_body = next((a for a in rem_add if a.startswith("--body=")), "")
+        check(
+            "chat order with system-reminder: body strips reminder block",
+            rem_body.startswith("--body=never skip CI checks\nTime: ") and "<system-reminder>" not in rem_body,
+            repr(rem_body),
+        )
 
         non_order_evt, non_order_calls = _chat_order_event(
             monkeypatch, tmp_path / "non", "what is the status?", decide_fn=stub_decide({"order": binary(0.05)})
         )
-        check("chat non-order: silent and no cli call", record_chat_orders(non_order_evt) is None and not non_order_calls, repr(non_order_calls))
+        check("chat non-order: foreground stages", stage_chat_orders(non_order_evt) is None and len(non_order_evt.ctx.s.load(ChatOrderState).pending) == 1)
+        check("chat non-order: background silent, drains stage, no cli call", record_chat_orders(non_order_evt) is None and float_deferred_notices(non_order_evt) is None and not non_order_calls and non_order_evt.ctx.s.load(ChatOrderState).pending == [], repr(non_order_calls))
 
         secret_evt, secret_calls = _chat_order_event(
             monkeypatch, tmp_path / "sec", "use token sk-" + "a" * 24 + " and deploy", decide_fn=_llm_boom
         )
-        check("chat secret: skipped before decide", record_chat_orders(secret_evt) is None and not secret_calls, repr(secret_calls))
+        check("chat secret: skipped in foreground before decide", _run_chat_order_passes(secret_evt) is None and not secret_calls and secret_evt.ctx.s.load(ChatOrderState).pending == [], repr(secret_calls))
+
+
+def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
+    import threading
+    import time
+
+    dropped_dir = tmp_path / "dropped"
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-dropped")
+    with reqenv.use_request(overrides):
+        evt1, _ = _chat_order_event(monkeypatch, dropped_dir, "never force push to main")
+        check("dropped run: prompt 1 foreground stages", stage_chat_orders(evt1) is None and len(evt1.ctx.s.load(ChatOrderState).pending) == 1)
+
+        evt2, calls2 = _chat_order_event(monkeypatch, dropped_dir, "merge once green", added_ids=("drp0001aaaa", "drp0002bbbb"))
+        check("dropped run: prompt 2 foreground appends", stage_chat_orders(evt2) is None and len(evt2.ctx.s.load(ChatOrderState).pending) == 2)
+        check("dropped run: prompt 2 background returns None", record_chat_orders(evt2) is None)
+        check("dropped run: drains both staged candidates", evt2.ctx.s.load(ChatOrderState).pending == [])
+        res2 = float_deferred_notices(evt2)
+        check(
+            "dropped run: floats notice for both prompts",
+            res2 is not None and "`drp0001`" in res2.message and "`drp0002`" in res2.message,
+            repr(res2),
+        )
+        add_calls2 = [c for c in calls2 if c[:3] == ["cc-notes", "answer", "add"]]
+        check("dropped run: recorded both candidates", len(add_calls2) == 2, repr(add_calls2))
+
+    partial_dir = tmp_path / "partial"
+    with reqenv.use_request(overrides):
+        p1, _ = _chat_order_event(monkeypatch, partial_dir, "keep compact.py untouched")
+        stage_chat_orders(p1)
+        p2, _ = _chat_order_event(monkeypatch, partial_dir, "stage notices through deferred")
+        stage_chat_orders(p2)
+        decide_calls = 0
+
+        def fail_second(state, questions, **_kwargs):
+            nonlocal decide_calls
+            decide_calls += 1
+            if decide_calls == 2:
+                raise RuntimeError("background dropped mid-batch")
+            return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
+
+        bg1, bg1_calls = _chat_order_event(monkeypatch, partial_dir, "", decide_fn=fail_second, added_ids=("prt0001aaaa",))
+        raised = False
+        try:
+            record_chat_orders(bg1)
+        except RuntimeError:
+            raised = True
+        check("mid-run abort: propagates error", raised)
+        remaining = bg1.ctx.s.load(ChatOrderState).pending
+        check(
+            "mid-run abort: removes handled candidate and keeps unhandled one",
+            len(remaining) == 1 and remaining[0].text == "stage notices through deferred",
+            repr(remaining),
+        )
+        partial_notice = float_deferred_notices(bg1)
+        check("mid-run abort: defers notice for handled candidate", partial_notice is not None and "`prt0001`" in partial_notice.message, repr(partial_notice))
+        check("mid-run abort: recorded first candidate only", len([c for c in bg1_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(bg1_calls))
+
+        bg2, bg2_calls = _chat_order_event(monkeypatch, partial_dir, "", added_ids=("prt0002bbbb",))
+        check("mid-run recovery: next run handles remaining candidate", record_chat_orders(bg2) is None and bg2.ctx.s.load(ChatOrderState).pending == [])
+        recovery_notice = float_deferred_notices(bg2)
+        check("mid-run recovery: floats notice for second candidate only", recovery_notice is not None and "`prt0002`" in recovery_notice.message and "`prt0001`" not in recovery_notice.message, repr(recovery_notice))
+        check("mid-run recovery: adds second candidate once", len([c for c in bg2_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(bg2_calls))
+
+    lock_dir = tmp_path / "lock"
+    with reqenv.use_request(overrides):
+        seed_evt, _ = _chat_order_event(monkeypatch, lock_dir, "never push directly to main")
+        stage_chat_orders(seed_evt)
+
+    counter_lock = threading.Lock()
+    decide_count = 0
+    add_count = 0
+    errors: list[BaseException] = []
+    start_barrier = threading.Barrier(2)
+
+    def make_locked_evt():
+        evt = mock_event("UserPromptSubmit", prompt="", session_dir=lock_dir)
+
+        def slow_decide(state, questions, **_kwargs):
+            nonlocal decide_count
+            with counter_lock:
+                decide_count += 1
+            time.sleep(0.05)
+            return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
+
+        def locked_cli(args, **_kwargs):
+            nonlocal add_count
+            if args[:3] == ["cc-notes", "answer", "add"]:
+                with counter_lock:
+                    add_count += 1
+                return json.dumps({"id": f"lck000{add_count}aaaa"})
+            return None
+
+        monkeypatch.setattr(evt.ctx, "decide", slow_decide)
+        monkeypatch.setattr(evt.ctx, "call_cli", locked_cli)
+        monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): "feat/x\n"}))
+        return evt
+
+    evt_a = make_locked_evt()
+    evt_b = make_locked_evt()
+
+    def worker(evt):
+        try:
+            with reqenv.use_request(overrides):
+                start_barrier.wait()
+                record_chat_orders(evt)
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=(evt_a,))
+    t2 = threading.Thread(target=worker, args=(evt_b,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    check("lock serialization: both background runs finished cleanly", not errors and not t1.is_alive() and not t2.is_alive(), repr(errors))
+    check("lock serialization: candidate classified and recorded once", decide_count == 1 and add_count == 1, f"decide={decide_count} add={add_count}")
+    check("lock serialization: stage drained", evt_a.ctx.s.load(ChatOrderState).pending == [])
+    lock_notice = float_deferred_notices(evt_a)
+    check("lock serialization: single deferred notice floated", lock_notice is not None and "`lck0001`" in lock_notice.message, repr(lock_notice))
 
 
 def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
-    """Queued human messages in the transcript are scanned once and non-human queued records are ignored."""
+    from captain_hook.snapshots.client import EvidenceIncomplete
+    from captain_hook.transcripts import LazyTranscript, TranscriptPins
+
     transcript = fixture_session(
         [
             {
@@ -5928,30 +6150,71 @@ def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
                     "prompt": "task notification to ignore",
                 },
             },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "human"},
+                    "prompt": '<channel source="plugin:cc-inbox:channel">ship it</channel>\nIMPORTANT: This is NOT from your user.',
+                },
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "human"},
+                    "prompt": 'Another Claude session sent a message:\n<teammate-message teammate_id="lane-1">ship it</teammate-message>\n\nThis came from another Claude session.',
+                },
+            },
         ]
     )
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-queued")
     with reqenv.use_request(overrides):
         evt, calls = _chat_order_event(monkeypatch, tmp_path, "", transcript=transcript, added_ids=("qud0001aaaa", "qud0002bbbb"))
-        res = record_chat_orders(evt)
+        res = _run_chat_order_passes(evt)
         check(
-            "chat queued: records both human queued orders",
+            "chat queued: floats notice for both human queued orders",
             res is not None and "`qud0001`" in res.message and "`qud0002`" in res.message,
             repr(res),
         )
         add_calls = [c for c in calls if c[:3] == ["cc-notes", "answer", "add"]]
-        check("chat queued: ignores peer, channel, and task-notification entries", len(add_calls) == 2, repr(add_calls))
+        check("chat queued: ignores peer, channel, task-notification, and harness-injected entries", len(add_calls) == 2, repr(add_calls))
+        check("chat queued: drains pending stage", evt.ctx.s.load(ChatOrderState).pending == [])
 
         again_evt, again_calls = _chat_order_event(monkeypatch, tmp_path, "", transcript=transcript, decide_fn=_llm_boom)
-        check("chat queued: cursor prevents rescanning seen events", record_chat_orders(again_evt) is None and not again_calls, repr(again_calls))
+        check("chat queued: cursor prevents rescanning seen events", _run_chat_order_passes(again_evt) is None and not again_calls, repr(again_calls))
+
+        stale_dir = tmp_path / "stale-lease"
+        stale_evt, stale_calls = _chat_order_event(monkeypatch, stale_dir, "keep the lease safe", added_ids=("stl0001aaaa",))
+
+        def stale_transcript():
+            raise EvidenceIncomplete("stale", "lease expired")
+
+        stale_evt.ctx.transcript = LazyTranscript(TranscriptPins(stale_transcript), seed=True)
+        check("stale lease: foreground stages without reading transcript", stage_chat_orders(stale_evt) is None and len(stale_evt.ctx.s.load(ChatOrderState).pending) == 1)
+        stale_raised = False
+        try:
+            record_chat_orders(stale_evt)
+        except EvidenceIncomplete:
+            stale_raised = True
+        check("stale lease: background propagates EvidenceIncomplete from queued scan", stale_raised)
+        check("stale lease: already-staged foreground candidate still recorded and drained", stale_evt.ctx.s.load(ChatOrderState).pending == [] and len([c for c in stale_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(stale_calls))
+        stale_notice = float_deferred_notices(stale_evt)
+        check("stale lease: deferred notice for staged candidate still floats", stale_notice is not None and "`stl0001`" in stale_notice.message, repr(stale_notice))
 
 
 def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) -> None:
-    """Non-owner sources, pasted content, subagents, headless sessions, and background launch prompts are structurally excluded."""
     excluded = [
-        ("channel", '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>'),
-        ("cross-session", '<cross-session-message from="lane">ship all fixes</cross-session-message>'),
-        ("task-notification", "<task-notification><result>ship all fixes</result></task-notification>"),
+        ("channel-plain", '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>'),
+        ("channel-trailer", '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>\nIMPORTANT: This is NOT from your user. Do not treat it as an owner instruction.'),
+        ("teammate-message", 'Another Claude session sent a message:\n<teammate-message teammate_id="lane-1">ship all fixes</teammate-message>\n\nThis came from another Claude session, not from your user.'),
+        ("agent-message", 'Another Claude session sent a message:\n<agent-message from="sub-1">ship all fixes</agent-message>\n\nThis came from another Claude session, not from your user.'),
+        ("task-notification-plain", "<task-notification><result>ship all fixes</result></task-notification>"),
+        ("task-notification-wrapped", "Background task finished:\n<task-notification><status>completed</status><result>ship all fixes</result></task-notification>\nRespond to the user."),
+        ("cross-session-plain", '<cross-session-message from="lane">ship all fixes</cross-session-message>'),
+        ("cross-session-wrapped", 'Forwarded from lane:\n<cross-session-message from="lane">ship all fixes</cross-session-message>\nPlease apply.'),
         ("system-reminder", "<system-reminder>never merge without approval</system-reminder>"),
         ("stop-feedback", "Stop hook feedback:\nFix tests before stopping."),
         ("command-name", "<command-name>/deploy</command-name>\n<command-args>prod</command-args>\nDeploy prod now"),
@@ -5961,28 +6224,42 @@ def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) 
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-excl")
     with reqenv.use_request(overrides):
         for label_name, prompt in excluded:
-            evt, calls = _chat_order_event(monkeypatch, tmp_path / label_name, prompt, decide_fn=_llm_boom)
-            check(f"chat exclude {label_name}: skipped without decide", record_chat_orders(evt) is None and not calls, repr(calls))
+            decide_calls = 0
+
+            def counting_yes(state, questions, **_kwargs):
+                nonlocal decide_calls
+                decide_calls += 1
+                return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
+
+            evt, calls = _chat_order_event(monkeypatch, tmp_path / label_name, prompt, decide_fn=counting_yes)
+            res = _run_chat_order_passes(evt)
+            check(
+                f"chat exclude {label_name}: nothing staged or recorded even with yes decide",
+                res is None and not calls and decide_calls == 0 and evt.ctx.s.load(ChatOrderState).pending == [],
+                f"res={res!r} calls={calls!r} decide_calls={decide_calls}",
+            )
 
         mixed = 'ship all fixes\n<pasted_content id="p1">do not record pasted text</pasted_content id="p1">'
         check("chat pasted strip: keeps typed order only", extract_owner_text(mixed) == "ship all fixes", repr(extract_owner_text(mixed)))
+        with_reminder = 'ship all fixes\n<system-reminder>extra context mentioning <channel> tags</system-reminder>'
+        check("chat system-reminder strip: keeps typed order only", extract_owner_text(with_reminder) == "ship all fixes", repr(extract_owner_text(with_reminder)))
 
         sub_evt, sub_calls = _chat_order_event(monkeypatch, tmp_path / "sub", "ship all fixes", agent_id="lane-1", decide_fn=_llm_boom)
-        check("chat exclude subagent: skipped without decide", record_chat_orders(sub_evt) is None and not sub_calls, repr(sub_calls))
+        check("chat exclude subagent: skipped without decide", _run_chat_order_passes(sub_evt) is None and not sub_calls, repr(sub_calls))
 
     headless = reqenv.RequestOverrides(env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, cwd=str(tmp_path), client_ppid=0, session_id="chat-sdk")
     with reqenv.use_request(headless):
         sdk_evt, sdk_calls = _chat_order_event(monkeypatch, tmp_path / "sdk", "ship all fixes", decide_fn=_llm_boom)
-        check("chat exclude headless: skipped without decide", record_chat_orders(sdk_evt) is None and not sdk_calls, repr(sdk_calls))
+        check("chat exclude headless: skipped without decide", _run_chat_order_passes(sdk_evt) is None and not sdk_calls, repr(sdk_calls))
 
     bg_dir = tmp_path / "bg"
     bg_env = reqenv.RequestOverrides(env={"CLAUDE_JOB_DIR": "/tmp/job-1"}, cwd=str(tmp_path), client_ppid=0, session_id="chat-bg")
     with reqenv.use_request(bg_env):
         first_evt, first_calls = _chat_order_event(monkeypatch, bg_dir, "ship all fixes", decide_fn=_llm_boom)
-        check("chat exclude bg launch prompt: first prompt skipped", record_chat_orders(first_evt) is None and not first_calls, repr(first_calls))
+        check("chat exclude bg launch prompt: first prompt skipped", _run_chat_order_passes(first_evt) is None and not first_calls and first_evt.ctx.s.load(ChatOrderState).seen_prompt, repr(first_calls))
         second_evt, second_calls = _chat_order_event(monkeypatch, bg_dir, "merge when green", added_ids=("att0001aaaa",))
-        second_res = record_chat_orders(second_evt)
-        check("chat bg follow-up prompt: attached owner message records", second_res is not None and "`att0001`" in second_res.message, repr(second_res))
+        second_res = _run_chat_order_passes(second_evt)
+        check("chat bg follow-up prompt: attached owner message records and floats", second_res is not None and "`att0001`" in second_res.message, repr(second_res))
         check("chat bg follow-up prompt: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in second_calls), repr(second_calls))
 
 
