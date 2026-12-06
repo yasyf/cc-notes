@@ -22,13 +22,14 @@ from captain_hook import (
     on,
 )
 from captain_hook.util import reqenv
-from cc_transcript.models import AttachmentEvent, QueuedCommand, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
 
 from .common import (
+    is_agent_launched,
     LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
+    SECRET_RE,
     CcNotesAvailable,
     SessionAnswers,
     agent_key,
@@ -40,10 +41,15 @@ from .common import (
     clamp_title,
     current_branch,
     durable_answers,
+    extract_owner_text,
     fit_lines,
     flat_clip,
     json_field,
+    local_timestamp,
+    normalize_owner_text,
+    normalize_question_answer,
     parse_answers,
+    queued_owner_raw,
     remember_answer_lines,
     remember_answers,
     repeats_recent_prompts,
@@ -65,34 +71,6 @@ CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
-
-EXCLUDED_PROMPT_PREFIX_RE = re.compile(
-    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:)",
-    re.IGNORECASE,
-)
-HARNESS_INJECTED_TAG_RE = re.compile(
-    r"<(?:channel|cross-session-message|task-notification|teammate-message|agent-message)(?=[\s>/]|\Z)",
-    re.IGNORECASE,
-)
-STRIPPED_PROMPT_BLOCK_RE = re.compile(
-    r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
-    re.DOTALL | re.IGNORECASE,
-)
-EXCLUDED_BLOCK_PREFIX_RE = re.compile(
-    r"\A\s*<(?:pasted_content|system-reminder)\b",
-    re.IGNORECASE,
-)
-AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_LONG_RUNNING_LANE")
-
-SECRET_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,}"
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"
-    r"|\bAKIA[0-9A-Z]{16}\b"
-    r"|\bAIza[0-9A-Za-z_-]{35}"
-    r"|(?i:\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S{8,})"
-)
 
 NO_ANSWER = "none"
 OPTION_DESCRIPTION_CAP = 400
@@ -196,21 +174,6 @@ class ChatOrderState(BaseModel):
     recent: list[RecordedChatOrder] = Field(default_factory=list)
 
 
-def _normalize_answer(raw_answer: object, options: list[dict[str, Any]]) -> str | None:
-    by_id = {str(o["id"]): str(o["label"]) for o in options if o.get("id") and o.get("label")}
-    labels = {str(o["label"]) for o in options if o.get("label")}
-    if isinstance(raw_answer, str):
-        return by_id[raw_answer] if raw_answer in by_id and raw_answer not in labels else raw_answer
-    if isinstance(raw_answer, list):
-        parts = [
-            by_id[item] if item in by_id and item not in labels else item
-            for item in raw_answer
-            if isinstance(item, str) and item
-        ]
-        return ", ".join(parts) if parts else None
-    return None
-
-
 def answered_questions(evt: PostToolUseEvent) -> list[AnsweredQuestion]:
     response = evt.tool_response
     if isinstance(response, str):
@@ -226,7 +189,7 @@ def answered_questions(evt: PostToolUseEvent) -> list[AnsweredQuestion]:
         q_id = q.get("id")
         raw_answer = answers.get(question) if question in answers else (answers.get(q_id) if isinstance(q_id, str) else None)
         options = q.get("options", [])
-        answer = _normalize_answer(raw_answer, options)
+        answer = normalize_question_answer(raw_answer, options)
         if not isinstance(answer, str) or SECRET_RE.search(answer):
             continue
         annotation = annotations.get(question) or (annotations.get(q_id) if isinstance(q_id, str) else None) or {}
@@ -486,31 +449,6 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
 
 
-def extract_owner_text(raw: str) -> str:
-    if not raw or EXCLUDED_PROMPT_PREFIX_RE.match(raw):
-        return ""
-    cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
-    if (
-        not cleaned
-        or HARNESS_INJECTED_TAG_RE.search(cleaned)
-        or EXCLUDED_PROMPT_PREFIX_RE.match(cleaned)
-        or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned)
-    ):
-        return ""
-    return cleaned
-
-
-def _is_agent_launched(evt: BaseHookEvent) -> bool:
-    if evt.ctx.root_transcript is not None:
-        return True
-    if any(reqenv.getenv(var) for var in AGENT_LAUNCH_ENV_VARS):
-        return True
-    if reqenv.getenv("CLAUDE_CODE_SESSION_ATTENDED") == "0":
-        return True
-    entrypoint = reqenv.getenv("CLAUDE_CODE_ENTRYPOINT") or ""
-    return bool(entrypoint) and entrypoint != "cli"
-
-
 def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime]], list[str]]:
     start = state.scanned_count if state.scanned_count <= len(events) else 0
     seen = set(state.seen_uuids)
@@ -520,27 +458,7 @@ def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tupl
         uuid = str(event.meta.uuid)
         if uuid in seen:
             continue
-        raw = ""
-        if (
-            isinstance(event, AttachmentEvent)
-            and not event.meta.is_sidechain
-            and isinstance(event.detail, QueuedCommand)
-            and event.detail.origin == "human"
-            and event.detail.command_mode in (None, "prompt")
-        ):
-            raw = event.detail.prompt or ""
-        elif (
-            isinstance(event, UserEvent)
-            and event.prompt_source == "queued"
-            and not event.meta.is_meta
-            and not event.meta.is_sidechain
-            and not event.meta.is_compact_summary
-            and not event.is_agent_injected
-            and event.source_tool_use_id is None
-            and not event.mcp_meta
-        ):
-            raw = event.text
-        else:
+        if (raw := queued_owner_raw(event)) is None:
             continue
         seen.add(uuid)
         new_uuids.append(uuid)
@@ -556,22 +474,12 @@ def is_chat_order(evt: BaseHookEvent, text: str) -> bool:
     return False
 
 
-def _local_timestamp(at: datetime) -> str:
-    local = at.astimezone()
-    zone = local.strftime("%Z") or local.strftime("%z")
-    return f"{local:%Y-%m-%d %H:%M} {zone}"
-
-
 def chat_order_body(text: str, at: datetime) -> str:
-    return f"{text}\nTime: {_local_timestamp(at)}"
+    return f"{text}\nTime: {local_timestamp(at)}"
 
 
 def chat_order_title(text: str, at: datetime) -> str:
-    return clamp_title(f"{_local_timestamp(at)}, chat: {' '.join(text.split())}")
-
-
-def _normalize_chat_order(text: str) -> str:
-    return " ".join(text.lower().split())
+    return clamp_title(f"{local_timestamp(at)}, chat: {' '.join(text.split())}")
 
 
 def _chat_order_notice(added: list[str], updated: list[str]) -> str:
@@ -593,7 +501,7 @@ def _record_chat_order(
     at: datetime,
     anchors: list[str] | None,
 ) -> tuple[str, bool, list[str] | None] | None:
-    normalized = _normalize_chat_order(text)
+    normalized = normalize_owner_text(text)
     cutoff = at - CHAT_ORDER_DEDUP_WINDOW
     with evt.ctx.s[ChatOrderState].mutate() as state:
         state.recent = [r for r in state.recent if datetime.fromisoformat(r.recorded_at) >= cutoff]
@@ -640,7 +548,7 @@ def _stage_queued_chat_orders(evt: BaseHookEvent) -> list[StagedChatOrder]:
         return []
     deduped: dict[str, tuple[str, datetime]] = {}
     for text, at in queued:
-        deduped[_normalize_chat_order(text)] = (text, at)
+        deduped[normalize_owner_text(text)] = (text, at)
     staged = [StagedChatOrder(text=text, at=at.astimezone(UTC).isoformat()) for text, at in deduped.values()]
     with evt.ctx.s[ChatOrderState].mutate() as updated:
         updated.scanned_count = len(events)
@@ -743,7 +651,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
     if evt.is_subagent or reqenv.is_headless():
         return
     with evt.ctx.s[ChatOrderState].mutate() as state:
-        is_launch = (not state.seen_prompt) and _is_agent_launched(evt)
+        is_launch = (not state.seen_prompt) and is_agent_launched(evt)
         state.seen_prompt = True
         if is_launch:
             return

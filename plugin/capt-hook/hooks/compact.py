@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from itertools import takewhile
-from typing import Any
+from typing import Any, NamedTuple
 
 from captain_hook import (
     Allow,
@@ -22,20 +23,34 @@ from captain_hook import (
     on,
 )
 from captain_hook.cmd import Call
-from cc_transcript.models import UserEvent
+from captain_hook.util import reqenv
+from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
 from pydantic import BaseModel, Field
+from spawnllm import Binary, BinaryAnswer
 
 from .common import (
+    is_agent_launched,
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
+    COMPACT_OWNER_ORDERS_BUDGET,
+    LLM_INPUT_CAP,
+    SECRET_RE,
     SessionAnswers,
     agent_key,
+    answer_body_text,
+    answer_notes,
+    answer_question,
     cc_notes_mcp_tool,
     current_answers,
+    extract_owner_text,
     fit_lines,
     flat_clip,
     ids_match,
     is_single_command,
+    local_timestamp,
+    normalize_owner_text,
+    normalize_question_answer,
+    queued_owner_raw,
     resolve_cli_tool,
     short_id,
     tool_output,
@@ -260,9 +275,35 @@ PATH_LINE_RE = re.compile(
 )
 
 
+ASK_QUESTION_TOOLS = frozenset({"AskUserQuestion", "AskQuestion"})
+COMPACT_ORDER_FLOOR = 0.5
+COMPACT_DECIDE_TIMEOUT = 10.0
+MAX_COMPACT_CANDIDATES = 25
+ASSISTANT_AFTER_CAP = 400
+
+
+class PickedOwnerOrder(BaseModel):
+    text: str
+    at: str
+
+
+class OwnerOrderRestore(BaseModel):
+    generation: int = 0
+    done: bool = False
+    picks: list[PickedOwnerOrder] = Field(default_factory=list)
+    pending: bool = False
+
+
 class PendingCompactRestore(BaseModel):
     entities: list[str] = Field(default_factory=list)
     summary_scan: dict[str, str] = Field(default_factory=dict)
+    owner_orders: dict[str, OwnerOrderRestore] = Field(default_factory=dict)
+
+
+class _OwnerTurn(NamedTuple):
+    text: str
+    at: datetime
+    assistant_after: str
 
 
 class CompactResume(CustomCondition):
@@ -276,7 +317,8 @@ class PendingCompactEntities(CustomCondition):
     def check(self, evt: BaseHookEvent) -> bool:
         agent = agent_key(evt)
         pending = evt.ctx.s.load(PendingCompactRestore)
-        return agent in pending.entities or agent in pending.summary_scan
+        orders = pending.owner_orders.get(agent)
+        return agent in pending.entities or agent in pending.summary_scan or (orders is not None and orders.pending)
 
 
 def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
@@ -289,6 +331,192 @@ def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
 def _latest_compact_summary_uuid(evt: BaseHookEvent) -> str:
     summary = _latest_compact_summary(evt)
     return str(summary.meta.uuid) if summary is not None else ""
+
+
+def _is_owner_prompt_event(event: UserEvent) -> bool:
+    return (
+        not event.meta.is_meta
+        and not event.meta.is_sidechain
+        and not event.meta.is_compact_summary
+        and not event.interrupted
+        and not event.is_agent_injected
+        and event.source_tool_use_id is None
+        and not event.mcp_meta
+        and event.prompt_source in (None, "typed", "queued")
+        and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
+    )
+
+
+def _format_ask_pick(
+    question: str,
+    raw_answer: object,
+    options: Sequence[Mapping[str, Any]],
+    annotation: object,
+) -> str:
+    if not question or SECRET_RE.search(question):
+        return ""
+    answer = normalize_question_answer(raw_answer, options)
+    if not answer or not (cleaned_answer := extract_owner_text(answer)) or SECRET_RE.search(cleaned_answer):
+        return ""
+    raw_notes = annotation.get("notes") if isinstance(annotation, Mapping) and isinstance(annotation.get("notes"), str) else ""
+    notes = "" if SECRET_RE.search(raw_notes) else extract_owner_text(raw_notes)
+    text = f"{question} → {cleaned_answer}"
+    return f"{text} (Notes: {notes})" if notes else text
+
+
+def _ask_question_picks(block: ToolResultBlock, use: ToolUseBlock | None) -> list[str]:
+    if block.is_error:
+        return []
+    payload = block.tool_use_result
+    if isinstance(payload, str):
+        if use is None:
+            return []
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(payload, Mapping) or not isinstance(answers := payload.get("answers"), Mapping):
+        return []
+    raw_questions = (
+        use.input.get("questions")
+        if use is not None and isinstance(use.input, Mapping) and isinstance(use.input.get("questions"), (list, tuple))
+        else payload.get("questions")
+    )
+    if use is None and not isinstance(raw_questions, (list, tuple)):
+        return []
+    annotations = payload.get("annotations")
+    ann_map = annotations if isinstance(annotations, Mapping) else {}
+    picks: list[str] = []
+    if isinstance(raw_questions, (list, tuple)) and raw_questions:
+        for q in raw_questions:
+            if not isinstance(q, Mapping):
+                continue
+            question = q.get("question") or q.get("prompt") or ""
+            if not isinstance(question, str) or not question:
+                continue
+            q_id = q.get("id")
+            raw_answer = (
+                answers.get(question)
+                if question in answers
+                else (answers.get(q_id) if isinstance(q_id, str) else None)
+            )
+            options = q.get("options") if isinstance(q.get("options"), (list, tuple)) else ()
+            ann = ann_map.get(question) or (ann_map.get(q_id) if isinstance(q_id, str) else None)
+            if pick := _format_ask_pick(question, raw_answer, options, ann):
+                picks.append(pick)
+        return picks
+    for question, raw_answer in answers.items():
+        if not isinstance(question, str):
+            continue
+        if pick := _format_ask_pick(question, raw_answer, (), ann_map.get(question)):
+            picks.append(pick)
+    return picks
+
+
+def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) -> list[_OwnerTurn]:
+    tool_uses: dict[str, ToolUseBlock] = {}
+    turns: list[list[Any]] = []
+    by_norm: dict[str, int] = {}
+    for event in events:
+        if isinstance(event, AssistantEvent) and not event.meta.is_sidechain:
+            for block in event.blocks:
+                if isinstance(block, ToolUseBlock):
+                    tool_uses[str(block.id)] = block
+            if turns and (reply := " ".join(event.text.split())):
+                prev = turns[-1][2]
+                combined = f"{prev} {reply}" if prev else reply
+                if len(combined) > ASSISTANT_AFTER_CAP:
+                    combined = "…" + combined[-(ASSISTANT_AFTER_CAP - 1) :]
+                turns[-1][2] = combined
+            continue
+        candidates: list[str] = []
+        if (raw := queued_owner_raw(event)) is not None:
+            if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
+                candidates.append(cleaned)
+        elif isinstance(event, UserEvent) and not (
+            event.meta.is_meta or event.meta.is_sidechain or event.meta.is_compact_summary
+        ):
+            tool_results = [b for b in event.blocks if isinstance(b, ToolResultBlock)]
+            if tool_results:
+                for block in tool_results:
+                    use = tool_uses.get(str(block.tool_use_id))
+                    if use is not None and use.name not in ASK_QUESTION_TOOLS:
+                        continue
+                    candidates.extend(_ask_question_picks(block, use))
+            elif _is_owner_prompt_event(event):
+                if skip_launch:
+                    skip_launch = False
+                elif (cleaned := extract_owner_text(event.text)) and not SECRET_RE.search(cleaned):
+                    candidates.append(cleaned)
+        for text in candidates:
+            norm = normalize_owner_text(text)
+            if (old := by_norm.get(norm)) is not None:
+                turns[old] = []
+            by_norm[norm] = len(turns)
+            turns.append([text, event.meta.timestamp, ""])
+    return [_OwnerTurn(row[0], row[1], row[2]) for row in turns if row]
+
+
+def _format_turn_block(cid: str, turn: _OwnerTurn, *, text_cap: int | None = None, include_assistant: bool = True) -> str:
+    owner_text = turn.text if text_cap is None else turn.text[:text_cap]
+    lines = [f"[{cid}] {local_timestamp(turn.at)}", f"owner: {owner_text}"]
+    if include_assistant and turn.assistant_after:
+        lines.append(f"assistant: {turn.assistant_after}")
+    return "\n".join(lines)
+
+
+def _build_jev_input(turns: Sequence[_OwnerTurn]) -> tuple[str, list[_OwnerTurn]]:
+    recent = list(turns[-MAX_COMPACT_CANDIDATES:])
+    if not recent:
+        return "", []
+    selected_rev: list[_OwnerTurn] = []
+    used = 0
+    for turn in reversed(recent):
+        probe = _format_turn_block(f"c{len(recent)}", turn)
+        need = len(probe) + (2 if selected_rev else 0)
+        if used + need > LLM_INPUT_CAP:
+            break
+        selected_rev.append(turn)
+        used += need
+    if not selected_rev:
+        newest = recent[-1]
+        prefix = f"[c0] {local_timestamp(newest.at)}\nowner: "
+        room = max(LLM_INPUT_CAP - len(prefix), 0)
+        block = _format_turn_block("c0", newest, text_cap=room, include_assistant=False)[:LLM_INPUT_CAP]
+        return block, [newest]
+    kept = list(reversed(selected_rev))
+    state = "\n\n".join(_format_turn_block(f"c{i}", turn) for i, turn in enumerate(kept))
+    return state, kept
+
+
+def _compact_order_question(cid: str) -> Binary:
+    return Binary(
+        f"Is owner message [{cid}] a standing order, ruling, correction, permission, or constraint that is still in force after the rest of the transcript?",
+        yes=(
+            f"[{cid}] directs, rules on, corrects, permits, or constrains ongoing or future work, "
+            "and is neither visibly completed later nor superseded or reversed by a later owner message."
+        ),
+        no=(
+            f"[{cid}] is a question already answered, plain info or chatter, a one-off task visibly completed "
+            "in the assistant replies that follow, or an order superseded by a later owner message."
+        ),
+    )
+
+
+def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> list[PickedOwnerOrder]:
+    state, kept = _build_jev_input(turns)
+    if not kept:
+        return []
+    questions = {f"c{i}": _compact_order_question(f"c{i}") for i in range(len(kept))}
+    decision = evt.decide(state, questions, timeout=COMPACT_DECIDE_TIMEOUT)
+    if decision is None:
+        return []
+    picked: list[PickedOwnerOrder] = []
+    for i, turn in enumerate(kept):
+        match decision.answers.get(f"c{i}"):
+            case BinaryAnswer(p_yes=p_yes) if p_yes >= COMPACT_ORDER_FLOOR:
+                picked.append(PickedOwnerOrder(text=turn.text, at=turn.at.astimezone(UTC).isoformat()))
+    return picked
 
 
 @on(
@@ -310,7 +538,137 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
         if agent not in pending.entities:
             pending.entities.append(agent)
         pending.summary_scan[agent] = latest
+        if not evt.is_subagent:
+            current = pending.owner_orders.get(agent)
+            gen = (current.generation + 1) if current is not None else 1
+            pending.owner_orders[agent] = OwnerOrderRestore(generation=gen, done=False, picks=[], pending=True)
     return evt.warn(PRECOMPACT_STEERING)
+
+
+@on(
+    Event.PreCompact,
+    async_=True,
+    tests={
+        Input(
+            transcript=[
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-05T18:30:00Z",
+                    "message": {"role": "user", "content": "never force push to main"},
+                }
+            ],
+            decide={"c0": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+        ): Allow(),
+        Input(
+            transcript=[
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-05T18:00:00Z",
+                    "message": {"role": "user", "content": "always squash pull requests"},
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-05T18:30:00Z",
+                    "message": {"role": "user", "content": "actually rebase instead of squashing"},
+                },
+            ],
+            decide={
+                "c0": BinaryAnswer(p_yes=0.05, confidence=0.95),
+                "c1": BinaryAnswer(p_yes=0.95, confidence=0.95),
+            },
+        ): Allow(),
+        Input(
+            transcript=[
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": '<pasted_content id="p1">never merge without approval</pasted_content id="p1">'},
+                },
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>'},
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": 'Another Claude session sent a message:\n<teammate-message teammate_id="lane-1">ship all fixes</teammate-message>',
+                    },
+                },
+            ],
+            decide={"error": AssertionError("non-owner text reached decide")},
+        ): Allow(),
+        Input(
+            transcript=[
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "tu_ask",
+                                "name": "AskUserQuestion",
+                                "input": {
+                                    "questions": [
+                                        {
+                                            "question": "Merge strategy?",
+                                            "header": "Merge",
+                                            "multiSelect": False,
+                                            "options": [{"label": "Squash"}, {"label": "Rebase"}],
+                                        }
+                                    ]
+                                },
+                            }
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-05T18:35:00Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "tu_ask", "content": '"Merge strategy?"="Squash"'}],
+                    },
+                    "toolUseResult": {
+                        "questions": [
+                            {
+                                "question": "Merge strategy?",
+                                "header": "Merge",
+                                "multiSelect": False,
+                                "options": [{"label": "Squash"}, {"label": "Rebase"}],
+                            }
+                        ],
+                        "answers": {"Merge strategy?": "Squash"},
+                        "annotations": {},
+                    },
+                },
+            ],
+            decide={"c0": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+        ): Allow(),
+        Input(
+            transcript=[{"type": "user", "message": {"role": "user", "content": "never force push to main"}}],
+            agent_id="lane-1",
+            decide={"error": AssertionError("subagent reached decide")},
+        ): Allow(),
+    },
+)
+def select_compact_owner_orders(evt: PreCompactEvent) -> None:
+    if evt.is_subagent or reqenv.is_headless():
+        return
+    agent = agent_key(evt)
+    current = evt.ctx.s.load(PendingCompactRestore).owner_orders.get(agent)
+    gen = current.generation if current is not None else 0
+    picks = _select_in_force_orders(evt, _extract_owner_turns(evt.ctx.t.events, skip_launch=is_agent_launched(evt)))
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        slot = pending.owner_orders.get(agent)
+        if slot is not None and slot.generation > gen:
+            return
+        pending.owner_orders[agent] = OwnerOrderRestore(
+            generation=gen,
+            done=True,
+            picks=picks,
+            pending=bool(picks),
+        )
 
 
 def _fence(lines: Sequence[str]) -> str:
@@ -326,14 +684,54 @@ def _owner_answer_line(answer: dict[str, Any]) -> str:
     return f"{head}: {snippet}" if snippet else head
 
 
-def _owner_answer_lines(evt: BaseHookEvent, agent: str) -> list[str]:
+def _recorded_owner_answers(evt: BaseHookEvent, agent: str) -> list[dict[str, Any]]:
     state = evt.ctx.s.load(SessionAnswers)
     ids = [aid for aid in state.lines if state.owners.get(aid, "main") == agent]
     if not ids:
         return []
     owners = [a for a in current_answers(evt, ids) if "from:owner" in (a.get("tags") or [])]
     owners.sort(key=lambda a: a.get("updated_at", ""), reverse=True)
-    return [_owner_answer_line(a) for a in owners]
+    return owners
+
+
+def _recorded_answer_norms(answers: Sequence[dict[str, Any]]) -> set[str]:
+    norms: set[str] = set()
+    for answer in answers:
+        body = answer_body_text(answer)
+        if norm := normalize_owner_text(body):
+            norms.add(norm)
+        question = answer_question(answer)
+        if question and body:
+            norms.add(normalize_owner_text(f"{question} → {body}"))
+            if notes := answer_notes(answer):
+                norms.add(normalize_owner_text(f"{question} → {body} (Notes: {notes})"))
+    return norms
+
+
+def _owner_order_line(pick: PickedOwnerOrder) -> str:
+    text = " ".join(pick.text.splitlines())
+    return f"{local_timestamp(datetime.fromisoformat(pick.at))} {text}"
+
+
+def _owner_order_lines(picks: Sequence[PickedOwnerOrder], recorded_norms: set[str]) -> list[str]:
+    ordered = sorted(reversed(picks), key=lambda p: datetime.fromisoformat(p.at), reverse=True)
+    seen = set(recorded_norms)
+    lines: list[str] = []
+    for pick in ordered:
+        norm = normalize_owner_text(pick.text)
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        lines.append(_owner_order_line(pick))
+    if not lines:
+        return []
+    budget = COMPACT_OWNER_ORDERS_BUDGET - (utf8_len(COMPACT_RESTORE_HEADER) + 10)
+    if utf8_len("\n".join(lines)) <= budget:
+        return lines
+    reserved = utf8_len(f"+{len(lines)} more") + 1
+    kept = fit_lines(lines, budget - reserved)
+    hidden = len(lines) - len(kept)
+    return [*kept, f"+{hidden} more"] if hidden else kept
 
 
 def unsourced_summary_restrictions(summary_text: str) -> list[str]:
@@ -380,10 +778,22 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
         if from_session_start and not has_new_summary:
             pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
+        order_slot = pending.owner_orders.get(agent)
+        picked_orders: list[PickedOwnerOrder] = []
+        if order_slot is not None:
+            if order_slot.done:
+                picked_orders = list(order_slot.picks)
+                order_slot.picks = []
+                order_slot.pending = False
+            elif not from_session_start:
+                order_slot.pending = False
     include_full = from_session_start or was_pending_entities
+    recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders) else []
     sections: list[list[str]] = []
-    if include_full and (owner_lines := _owner_answer_lines(evt, agent)):
-        sections.append(owner_lines)
+    if include_full and recorded_owners:
+        sections.append([_owner_answer_line(a) for a in recorded_owners])
+    if picked_orders and (order_lines := _owner_order_lines(picked_orders, _recorded_answer_norms(recorded_owners))):
+        sections.append(order_lines)
     if has_new_summary and summary is not None and (flagged := unsourced_summary_restrictions(summary.text)):
         sections.append(flagged)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
@@ -403,13 +813,27 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     only_if=[CompactResume()],
     tests={
         Input(source="startup"): Allow(),
-        Input(source="compact"): Allow(),
+        Input(source="compact", decide={"error": AssertionError("SessionStart restore must not decide")}): Allow(),
         Input(
             source="compact",
+            decide={"error": AssertionError("SessionStart restore must not decide")},
             state=[
                 SessionAnswers(
                     lines={"old1111aaaa": "old1111 Old", "new2222bbbb": "new2222 New"},
                     owners={"old1111aaaa": "main", "new2222bbbb": "main"},
+                ),
+                PendingCompactRestore(
+                    owner_orders={
+                        "main": OwnerOrderRestore(
+                            generation=1,
+                            done=True,
+                            picks=[
+                                PickedOwnerOrder(text="Keep branch clean", at="2026-12-05T10:00:00+00:00"),
+                                PickedOwnerOrder(text="Never force push to main", at="2026-12-05T11:00:00+00:00"),
+                            ],
+                            pending=True,
+                        )
+                    }
                 ),
                 TouchedEntities(
                     entries=[TouchedEntity(id="rec9999cccc", kind="note", agent="main", title="Auth design", verbs=["read"], seq=1)],
@@ -422,7 +846,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                         {
                             "id": "old1111aaaa",
                             "title": "Older order",
-                            "body": "Keep branch clean",
+                            "body": "Keep branch clean\nTime: 2026-12-05 10:00 UTC",
                             "tags": ["from:owner", "source:chat", "scope:durable"],
                             "updated_at": "2026-12-05T10:00:00Z",
                         },
@@ -455,13 +879,15 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                 r"(?s)new2222 Newer order: "
                 + "A" * 159
                 + r"…\n"
-                r"old1111 Older order: Keep branch clean\n\n"
+                r"old1111 Older order: Keep branch clean Time: 2026-12-05 10:00 UTC\n\n"
+                r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ Never force push to main\n\n"
                 r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval\n\n"
                 r"note rec9999 Auth design"
             )
         ),
         Input(
             source="compact",
+            decide={"error": AssertionError("SessionStart restore must not decide")},
             transcript=[
                 {
                     "type": "user",
@@ -483,9 +909,10 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
     Event.UserPromptSubmit,
     only_if=[PendingCompactEntities()],
     tests={
-        Input(prompt="continue"): Allow(),
+        Input(prompt="continue", decide={"error": AssertionError("UserPromptSubmit restore must not decide")}): Allow(),
         Input(
             prompt="continue",
+            decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
             state=[PendingCompactRestore(summary_scan={"main": ""})],
             transcript=[
                 {
@@ -495,6 +922,22 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
                 }
             ],
         ): Warn(pattern=r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval"),
+        Input(
+            prompt="continue",
+            decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
+            state=[
+                PendingCompactRestore(
+                    owner_orders={
+                        "main": OwnerOrderRestore(
+                            generation=1,
+                            done=True,
+                            picks=[PickedOwnerOrder(text="Never force push to main", at="2026-12-05T11:00:00+00:00")],
+                            pending=True,
+                        )
+                    }
+                )
+            ],
+        ): Warn(pattern=r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ Never force push to main"),
     },
 )
 def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:

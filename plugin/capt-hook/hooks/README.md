@@ -93,8 +93,8 @@ where the action is fixed.
 | Session start, first `UserPromptSubmit` (once) | the most recently updated live `scope:durable` answers anchored to the current branch, not yet captured or surfaced this session, plus the answers `cc-notes answer match` ranks for the prompt; no branch answers on a detached HEAD or on the trunk (`origin/HEAD`, else `main` or `master`), and no matched answers when the prompt is a template: at least half of its four-word runs appear in one of the 20 newest other sessions' first prompts, which the hook keeps as hashes under the captain-hook state dir | the one matched answer the prompt bears on, by the same pick as the row below, made before the prompt runs; branch answers are not judged. Rendered as `<short id> <question> → <answer>`, the pick first, capped at eight with a `+K more` → `cc-notes answer list --label scope:durable --branch <branch>` |
 | Every `UserPromptSubmit`, in the background | the unseen live `scope:durable` answers anchored to the current branch and those `cc-notes answer match` ranks for the prompt (no model call when there are none, on a template prompt, or with no branch answers on a detached HEAD or the trunk) | the one answer, judged from its question and chosen answer, that the prompt clearly bears on or would violate; a shared topic word is not enough. The pick is staged in session state and floats on the first prompt after it lands, so the prompt itself never waits on the model. The float contains only `<short id> <title>` lines under a header, within 600 bytes total. Only lines that fit are marked seen, keyed by answer id; unfit picks stay candidates and a floated id never floats again this session. An answer another trigger surfaced meanwhile drops out of the float, and a failed pick stages nothing and records a captain-hook fault |
 | `Agent` dispatch or `SendMessage` string (PreToolUse), synchronous | the live `scope:durable` answers `cc-notes answer match` ranks for the outgoing text, seen or not; a structured message, such as a shutdown reply, is never judged | the one answer the text bears on, by the same pick as the row above. The call is refused once with `<short id> <question> → <answer>` in a fenced block, and the answer is marked seen. A hash of each text is kept in session state, so the same text sent again passes without a second match or model call; a changed text is judged afresh. No match, a failed pick or `none` lets the call through |
-| Compaction (`SessionStart`, source `compact`, and pending `UserPromptSubmit`) | this agent's `from:owner` answers from `SessionAnswers` (resolved to current heads), the compaction summary (`UserEvent` with `isCompactSummary`), and the cc-notes entities this agent created, edited or explicitly showed | nothing; emits one fenced block in order: (1) every `from:owner` answer newest first as `<id> <title>: <first 160 chars of body>`, (2) every compaction-summary line containing `never`, `do not`, `must not`, `until`, or `gated` with no cc-notes answer id or `path:line` flagged as an unsourced restriction (deferred to the next `UserPromptSubmit` when Claude Code flushes the summary after `SessionStart`), and (3) the touched-records digest within 1200 bytes total ending with "`cc-notes show <id>` re-opens one." |
-| `PreCompact` | none | nothing; marks pending compact restore state (including the last seen summary UUID) and writes plain-stdout instructions telling the compactor to carry owner orders/permissions verbatim with time and answer id, keep only sourced restrictions, and avoid boilerplate constraint claims |
+| Compaction (`SessionStart`, source `compact`, and pending `UserPromptSubmit`) | this agent's `from:owner` answers from `SessionAnswers` (resolved to current heads), any in-force transcript owner orders selected by the async `PreCompact` pass, the compaction summary (`UserEvent` with `isCompactSummary`), and the cc-notes entities this agent created, edited or explicitly showed | nothing synchronously — never calls a model; emits one fenced block in order: (1) every `from:owner` answer newest first as `<id> <title>: <first 160 chars of body>`, (2) selected in-force owner orders from the session transcript newest first as `<local time with zone> <message verbatim>` within 1200 bytes (`+N more` on overflow, skipping any pick whose normalized text matches a recorded `from:owner` answer's body; deferred to the next `UserPromptSubmit` if the async pass had not finished by `SessionStart`), (3) every compaction-summary line containing `never`, `do not`, `must not`, `until`, or `gated` with no cc-notes answer id or `path:line` flagged as an unsourced restriction (deferred to the next `UserPromptSubmit` when Claude Code flushes the summary after `SessionStart`), and (4) the touched-records digest within 1200 bytes total ending with "`cc-notes show <id>` re-opens one." |
+| `PreCompact` — synchronous (`mark_pending_compact_restore`) + background (`select_compact_owner_orders`, `async_=True`) | this session's owner messages from the transcript (`evt.ctx.t`): typed prompts, human queued messages, and `AskUserQuestion` / `AskQuestion` picks, filtered by the same rules as `stage_chat_orders` (excluding pasted content, `<channel>`, `<teammate-message>`, `<agent-message>`, `<task-notification>`, `<cross-session-message>`, `Stop hook feedback:`, slash-command expansions, tool output, and secrets), plus surrounding assistant text bounded to 6000 chars keeping the newest | synchronous pass marks pending compact restore state (including the last seen summary UUID and a per-compaction generation) and writes plain-stdout instructions telling the compactor to carry owner orders/permissions verbatim with time and answer id, keep only sourced restrictions, and avoid boilerplate constraint claims; background pass asks TypeSafe Jev (`evt.decide`) which owner messages remain in force (standing orders, rulings, corrections, permissions, and constraints not already answered, visibly completed, or superseded by a later message) and stages the verbatim picks with their timestamps in session state for the synchronous restore |
 
 Each record surfaces at most once per session per trigger: a Read floats it as context once,
 an edit asks about its staleness once, tracked in two separate per-session sets. The
@@ -357,18 +357,31 @@ carries the touching agent; entries dedup by id within each agent, with short an
 merged. A `rm` drops every agent's entry for that id, and a 30-entry cap per agent evicts the oldest
 pure-reads first.
 
-On `PreCompact`, `mark_pending_compact_restore` records pending restore state and the latest
-compact-summary UUID, and writes plain-stdout steering instructions telling the compactor to carry
-every owner order and permission verbatim with its time and answer id, keep restrictions only with
-an answer id or `path:line`, and drop boilerplate constraint claims.
+On `PreCompact`, `mark_pending_compact_restore` records pending restore state (including a
+per-compaction generation and the latest compact-summary UUID) and writes plain-stdout steering
+instructions telling the compactor to carry every owner order and permission verbatim with its time
+and answer id, keep restrictions only with an answer id or `path:line`, and drop boilerplate
+constraint claims. A companion `async_=True` `PreCompact` pass (`select_compact_owner_orders`) runs
+while compaction executes so no synchronous hook ever waits on a model: it scans this session's
+transcript through `cc_transcript` (`evt.ctx.t`) for the owner's typed prompts, human queued
+messages, and `AskUserQuestion`/`AskQuestion` picks — applying the same `extract_owner_text`,
+`SECRET_RE`, and queued-message filters as `stage_chat_orders` so pasted content, harness tags,
+Stop-hook feedback, slash-command expansions, and tool output never reach the model — pairs them
+with surrounding assistant replies within 6000 characters (keeping the newest on overflow), asks
+TypeSafe Jev (`evt.decide`) which ones remain in force rather than answered, visibly completed, or
+superseded by a later message, and stages the verbatim picks with their timestamps in session state.
 
 When `SessionStart` fires with source `compact` (or on the next `UserPromptSubmit` when a harness
-omits `SessionStart` or flushes the compact summary after `SessionStart`), one ordered restore
-emits a fenced block containing: (1) every `from:owner` answer recorded in `SessionAnswers` for
-that agent, resolved to live heads and sorted newest first as `<id> <title>: <first 160 chars of
-body>`, (2) every unsourced restriction line from the compaction summary (containing `never`,
-`do not`, `must not`, `until`, or `gated` without a cc-notes answer id or `path:line`), and (3)
-the touched-records digest unchanged. An agent with no entries restores nothing.
+omits `SessionStart`, flushes the compact summary after `SessionStart`, or `SessionStart` fires
+before the async `PreCompact` selection finishes), one ordered synchronous restore emits a fenced
+block containing: (1) every `from:owner` answer recorded in `SessionAnswers` for that agent,
+resolved to live heads and sorted newest first as `<id> <title>: <first 160 chars of body>`, (2)
+selected in-force owner orders from the transcript newest first as `<local time with zone> <message
+verbatim>` within 1200 bytes (with `+N more` on overflow and skipping any pick whose normalized
+text matches a recorded `from:owner` answer's body text), (3) every unsourced restriction line from
+the compaction summary (containing `never`, `do not`, `must not`, `until`, or `gated` without a
+cc-notes answer id or `path:line`), and (4) the touched-records digest unchanged. Neither
+synchronous restore calls a model, and an agent with no entries restores nothing.
 
 Claude Code 2.1.289 omits `agent_id` from `SessionStart` and supplies the parent session's
 `transcript_path` even for subagent compactions. Those events resolve to `main`, so a

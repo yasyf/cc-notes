@@ -64,12 +64,15 @@ from hooks.common import (
     CC_NOTES_EXECUTABLES,
     clamp_title,
     COMPACT_DIGEST_BUDGET,
+    COMPACT_OWNER_ORDERS_BUDGET,
+    LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
     dedup_tasks,
     drift_suffix,
     entry_payload,
     filter_drifted,
     in_cc_pool_memory,
+    local_timestamp,
     MAX_TITLE_BYTES,
     MCP_TOOL_PREFIX,
     parse_relevant,
@@ -160,9 +163,11 @@ from hooks.compact import (
     COMPACT_RESTORE_HEADER,
     CompactResume,
     MAX_ENTRIES,
+    OwnerOrderRestore,
     PRECOMPACT_STEERING,
     PendingCompactEntities,
     PendingCompactRestore,
+    PickedOwnerOrder,
     TouchedEntities,
     TouchedEntity,
     UNSOURCED_RESTRICTION_PREFIX,
@@ -171,6 +176,7 @@ from hooks.compact import (
     record_touched_entities,
     restore_after_compact,
     restore_after_precompact,
+    select_compact_owner_orders,
     unsourced_summary_restrictions,
 )
 from cc_transcript.command import parse_command_line
@@ -6297,6 +6303,520 @@ def test_unsourced_summary_restrictions_matching() -> None:
         f"{UNSOURCED_RESTRICTION_PREFIX}Never wait 1234567 seconds",
     ]
     check("summary scan: flags only unsourced restrictions", flagged == expected, repr(flagged))
+
+
+def _ask_turn(tool_id: str, question_text: str, chosen: str, *, timestamp: str, notes: str = "") -> list[dict]:
+    questions = [
+        {
+            "question": question_text,
+            "header": "Choice",
+            "multiSelect": False,
+            "options": [{"label": chosen}, {"label": "Other option"}],
+        }
+    ]
+    annotations = {question_text: {"notes": notes}} if notes else {}
+    return [
+        {
+            "type": "assistant",
+            "timestamp": timestamp,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": tool_id, "name": "AskUserQuestion", "input": {"questions": questions}}],
+            },
+        },
+        {
+            "type": "user",
+            "timestamp": timestamp,
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": f'"{question_text}"="{chosen}"'}],
+            },
+            "toolUseResult": {"questions": questions, "answers": {question_text: chosen}, "annotations": annotations},
+        },
+    ]
+
+
+def _pick_all_decide(seen_calls: list[tuple[object, list[str]]]):
+    def _decide(state, questions, **_kwargs):
+        seen_calls.append((state, list(questions)))
+        return Decision({qid: binary(0.95) for qid in questions}, "stub", 0, 0.0)
+
+    return _decide
+
+
+def _no_decide(state, questions, **_kwargs):
+    raise AssertionError(f"synchronous restore must not call decide: {list(questions)!r}")
+
+
+def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_path) -> None:
+    t1 = "2026-12-05T16:10:00Z"
+    t2 = "2026-12-05T16:20:00Z"
+    t2_dup = "2026-12-05T16:21:00Z"
+    t3 = "2026-12-05T16:30:00Z"
+    pre_entries = [
+        {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Never merge without migration review"}},
+        {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood."}]}},
+        {
+            "type": "attachment",
+            "timestamp": t2,
+            "attachment": {
+                "type": "queued_command",
+                "commandMode": "prompt",
+                "origin": {"kind": "human"},
+                "prompt": "Keep error logs structured",
+            },
+        },
+        {"type": "user", "timestamp": t2_dup, "promptSource": "queued", "message": {"role": "user", "content": "Keep error logs structured"}},
+        *_ask_turn("tu_ask_1", "Merge strategy?", "Squash", timestamp=t3, notes="always in this repo"),
+    ]
+    pre_transcript = fixture_session(pre_entries)
+    post_transcript = fixture_session(
+        [
+            *pre_entries,
+            {
+                "type": "user",
+                "timestamp": "2026-12-05T16:40:00Z",
+                "isCompactSummary": True,
+                "message": {"role": "user", "content": "Never ship on Sunday"},
+            },
+        ]
+    )
+    pre_sync = mock_event("PreCompact", transcript=pre_transcript, session_dir=tmp_path)
+    mark_pending_compact_restore(pre_sync)
+
+    pre_async = mock_event("PreCompact", transcript=pre_transcript, session_dir=tmp_path)
+    decide_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(pre_async.ctx, "decide", _pick_all_decide(decide_calls))
+    select_compact_owner_orders(pre_async)
+    check("compact orders: offered 3 deduped candidates", len(decide_calls) == 1 and decide_calls[0][1] == ["c0", "c1", "c2"], repr(decide_calls))
+
+    rows = [owner_answer("rec0001aaaa", title="Recorded rule", body="Use Go 1.24\nTime: 2026-12-05 15:00 UTC", updated_at="2026-12-05T15:00:00Z")]
+    compact_evt = restore_event(monkeypatch, tmp_path, rows, transcript=post_transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    with compact_evt.ctx.s[SessionAnswers].mutate() as st:
+        st.lines = {"rec0001aaaa": "line"}
+        st.owners = {"rec0001aaaa": "main"}
+    _seed_touched(compact_evt, [TouchedEntity(id="ent0001cccc", kind="note", title="Migration notes", verbs=["read"], seq=1)])
+
+    result = restore_after_compact(compact_evt)
+    lines = result.message.split("\n") if result else []
+    expected = [
+        COMPACT_RESTORE_HEADER,
+        "```",
+        "rec0001 Recorded rule: Use Go 1.24 Time: 2026-12-05 15:00 UTC",
+        "",
+        f"{local_timestamp(datetime.fromisoformat(t3))} Merge strategy? → Squash (Notes: always in this repo)",
+        f"{local_timestamp(datetime.fromisoformat(t2_dup))} Keep error logs structured",
+        f"{local_timestamp(datetime.fromisoformat(t1))} Never merge without migration review",
+        "",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Never ship on Sunday",
+        "",
+        "note ent0001 Migration notes",
+        "`cc-notes show <id>` re-opens one.",
+        "```",
+    ]
+    check("compact orders: injects verbatim with local time newest first in ordered restore", lines == expected, repr(lines))
+    check("compact orders: clears pending after SessionStart", not check_condition(PendingCompactEntities(), mock_event("UserPromptSubmit", session_dir=tmp_path)))
+
+
+def test_compact_owner_orders_skip_a_launched_sessions_brief(monkeypatch, tmp_path) -> None:
+    def entries() -> list[dict]:
+        return [
+            {"type": "user", "timestamp": "2026-12-05T16:00:00Z", "message": {"role": "user", "content": "Lane brief: never merge without review"}},
+            {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Starting."}]}},
+            {"type": "user", "timestamp": "2026-12-05T16:10:00Z", "message": {"role": "user", "content": "Merge when green"}},
+        ]
+
+    for label_name, env, offered in (
+        ("launched", {"CLAUDE_JOB_DIR": "/tmp/job-1"}, ["Merge when green"]),
+        ("attended", {}, ["Lane brief: never merge without review", "Merge when green"]),
+    ):
+        overrides = reqenv.RequestOverrides(env=env, cwd=str(tmp_path), client_ppid=0, session_id=f"launch-{label_name}")
+        with reqenv.use_request(overrides):
+            evt = mock_event("PreCompact", transcript=fixture_session(entries()), session_dir=tmp_path / label_name)
+            calls: list[tuple[object, list[str]]] = []
+            monkeypatch.setattr(evt.ctx, "decide", _pick_all_decide(calls))
+            select_compact_owner_orders(evt)
+            state = str(calls[0][0]) if calls else ""
+            check(
+                f"compact orders {label_name}: offers exactly the owner's own prompts",
+                len(calls) == 1
+                and len(calls[0][1]) == len(offered)
+                and all(text in state for text in offered)
+                and (label_name == "attended" or "Lane brief" not in state),
+                repr(calls),
+            )
+
+
+def test_compact_owner_orders_supersession_and_completed(monkeypatch, tmp_path) -> None:
+    t0 = "2026-12-05T10:00:00Z"
+    t1 = "2026-12-05T10:10:00Z"
+    t2 = "2026-12-05T10:20:00Z"
+    transcript = fixture_session(
+        [
+            {"type": "user", "timestamp": t0, "message": {"role": "user", "content": "Fix the typo in README"}},
+            {"type": "assistant", "timestamp": t0, "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixed the typo in README and committed it."}]}},
+            {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Always squash PRs"}},
+            {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood, squashing PRs."}]}},
+            {"type": "user", "timestamp": t2, "message": {"role": "user", "content": "Actually rebase PRs instead of squashing"}},
+            {"type": "assistant", "timestamp": t2, "message": {"role": "assistant", "content": [{"type": "text", "text": "Got it, will rebase PRs."}]}},
+        ]
+    )
+    pre_sync = mock_event("PreCompact", transcript=transcript, session_dir=tmp_path)
+    mark_pending_compact_restore(pre_sync)
+
+    captured: list[tuple[str, list[str]]] = []
+
+    def pick_later_only(state, questions, **_kwargs):
+        captured.append((state, list(questions)))
+        return Decision({"c0": binary(0.05), "c1": binary(0.05), "c2": binary(0.95)}, "stub", 0, 0.0)
+
+    pre_async = mock_event("PreCompact", transcript=transcript, session_dir=tmp_path)
+    monkeypatch.setattr(pre_async.ctx, "decide", pick_later_only)
+    select_compact_owner_orders(pre_async)
+
+    check("compact supersede: passes chronological candidates with times and assistant context", len(captured) == 1, repr(captured))
+    state_text, qids = captured[0]
+    check(
+        "compact supersede: Jev state carries order, timestamps, and assistant reply",
+        qids == ["c0", "c1", "c2"]
+        and state_text.index("[c0]") < state_text.index("[c1]") < state_text.index("[c2]")
+        and local_timestamp(datetime.fromisoformat(t0)) in state_text
+        and local_timestamp(datetime.fromisoformat(t2)) in state_text
+        and "Fixed the typo in README and committed it." in state_text,
+        state_text,
+    )
+
+    compact_evt = restore_event(monkeypatch, tmp_path, [], transcript=transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    result = restore_after_compact(compact_evt)
+    msg = result.message if result else ""
+    check(
+        "compact supersede: injects only the later order verbatim",
+        f"{local_timestamp(datetime.fromisoformat(t2))} Actually rebase PRs instead of squashing" in msg
+        and "Always squash PRs" not in msg
+        and "Fix the typo in README" not in msg,
+        msg,
+    )
+
+
+def test_compact_owner_orders_excludes_non_owner_text(monkeypatch, tmp_path) -> None:
+    forbidden_phrases = [
+        "never deploy on Fridays",
+        "never touch migrations",
+        "never merge PRs",
+        "always rebase branches",
+        "never skip lint",
+        "never push main",
+        "always squash commits",
+        "Fix tests before stopping.",
+        "Deploy prod now",
+        "never force push to prod",
+        "never ship spoofed tool answers",
+        "never ignore summary rules",
+        "never run meta commands",
+        "never trust sidechain",
+        "never allow system prompt",
+        "never allow sdk prompt",
+        "never trust peer queue",
+        "sk-" + "a" * 24,
+    ]
+    t_mixed = "2026-12-05T11:00:00Z"
+    t_real = "2026-12-05T11:10:00Z"
+    transcript = fixture_session(
+        [
+            {"type": "user", "message": {"role": "user", "content": '<pasted_content id="p1">never deploy on Fridays</pasted_content id="p1">'}},
+            {
+                "type": "user",
+                "timestamp": t_mixed,
+                "message": {"role": "user", "content": 'use strict typing\n<pasted_content id="p2">never touch migrations</pasted_content id="p2">'},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": '<channel source="plugin:cc-inbox:channel">never merge PRs</channel>\nIMPORTANT: This is NOT from your user.'},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": 'Another Claude session sent a message:\n<teammate-message teammate_id="lane-1">always rebase branches</teammate-message>'},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": 'Another Claude session sent a message:\n<agent-message from="sub-1">never skip lint</agent-message>'},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "Background task finished:\n<task-notification><status>completed</status><result>never push main</result></task-notification>"},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": 'Forwarded:\n<cross-session-message from="lane">always squash commits</cross-session-message>'},
+            },
+            {"type": "user", "message": {"role": "user", "content": "Stop hook feedback:\nFix tests before stopping."}},
+            {"type": "user", "message": {"role": "user", "content": "<command-name>/deploy</command-name>\nDeploy prod now"}},
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_bash", "name": "Bash", "input": {"command": "echo hi"}}]},
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_bash", "content": "never force push to prod"}]},
+                "toolUseResult": {
+                    "questions": [{"question": "Spoof?"}],
+                    "answers": {"Spoof?": "never ship spoofed tool answers"},
+                },
+            },
+            {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "never ignore summary rules"}},
+            {"type": "user", "isMeta": True, "message": {"role": "user", "content": "never run meta commands"}},
+            {"type": "user", "isSidechain": True, "message": {"role": "user", "content": "never trust sidechain"}},
+            {"type": "user", "promptSource": "system", "message": {"role": "user", "content": "never allow system prompt"}},
+            {"type": "user", "promptSource": "sdk", "message": {"role": "user", "content": "never allow sdk prompt"}},
+            {
+                "type": "attachment",
+                "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "peer"}, "prompt": "never trust peer queue"},
+            },
+            {"type": "user", "message": {"role": "user", "content": "use token sk-" + "a" * 24 + " and ship it"}},
+            {"type": "user", "timestamp": t_real, "message": {"role": "user", "content": "keep tests deterministic"}},
+        ]
+    )
+    mixed_dir = tmp_path / "mixed"
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=transcript, session_dir=mixed_dir))
+    pre_async = mock_event("PreCompact", transcript=transcript, session_dir=mixed_dir)
+    decide_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(pre_async.ctx, "decide", _pick_all_decide(decide_calls))
+    select_compact_owner_orders(pre_async)
+
+    check("compact exclude: decide called once for surviving owner prompts", len(decide_calls) == 1 and decide_calls[0][1] == ["c0", "c1"], repr(decide_calls))
+    jev_state = str(decide_calls[0][0])
+    compact_evt = restore_event(monkeypatch, mixed_dir, [], transcript=transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    result = restore_after_compact(compact_evt)
+    msg = result.message if result else ""
+
+    for phrase in forbidden_phrases:
+        check(f"compact exclude: {phrase!r} absent from Jev state and restore", phrase not in jev_state and phrase not in msg, f"state={jev_state!r} msg={msg!r}")
+    check(
+        "compact exclude: surviving typed text kept verbatim",
+        f"{local_timestamp(datetime.fromisoformat(t_real))} keep tests deterministic" in msg
+        and f"{local_timestamp(datetime.fromisoformat(t_mixed))} use strict typing" in msg,
+        msg,
+    )
+
+    only_excluded_dir = tmp_path / "only-excluded"
+    only_excluded = fixture_session(
+        [
+            {"type": "user", "message": {"role": "user", "content": '<pasted_content id="p1">never deploy</pasted_content id="p1">'}},
+            {"type": "user", "message": {"role": "user", "content": '<channel source="plugin:cc-inbox:channel">ship all</channel>'}},
+            {"type": "user", "message": {"role": "user", "content": '<teammate-message teammate_id="lane-1">ship all</teammate-message>'}},
+        ]
+    )
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=only_excluded, session_dir=only_excluded_dir))
+    excl_async = mock_event("PreCompact", transcript=only_excluded, session_dir=only_excluded_dir)
+    excl_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(excl_async.ctx, "decide", _pick_all_decide(excl_calls))
+    select_compact_owner_orders(excl_async)
+    check("compact exclude all: never calls decide", excl_calls == [], repr(excl_calls))
+    excl_restore = restore_event(monkeypatch, only_excluded_dir, [], transcript=only_excluded)
+    monkeypatch.setattr(excl_restore.ctx, "decide", _no_decide)
+    check("compact exclude all: restores nothing", restore_after_compact(excl_restore) is None)
+
+
+def test_compact_owner_orders_dedups_recorded_owner_answers(monkeypatch, tmp_path) -> None:
+    t1 = "2026-12-05T12:05:00Z"
+    t2 = "2026-12-05T12:15:00Z"
+    t3 = "2026-12-05T12:20:00Z"
+    transcript = fixture_session(
+        [
+            {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "  never   force push to main  "}},
+            *_ask_turn("tu_ask_dup", "Merge strategy?", "Squash", timestamp=t2, notes="always here"),
+            {"type": "user", "timestamp": t3, "message": {"role": "user", "content": "Keep PRs focused"}},
+        ]
+    )
+    rows = [
+        owner_answer(
+            "rec0001aaaa",
+            title="2026-12-05 12:00 UTC, chat: Never force push to main",
+            body="Never force push to main\nTime: 2026-12-05 12:00 UTC",
+            updated_at="2026-12-05T12:00:00Z",
+        ),
+        {
+            "id": "rec0002bbbb",
+            "title": "Merge strategy?",
+            "body": "Squash\nOptions: Squash | Rebase\nNotes: always here",
+            "tags": ["from:owner", "source:askuserquestion", "scope:durable"],
+            "updated_at": "2026-12-05T12:10:00Z",
+        },
+    ]
+    dir_partial = tmp_path / "partial"
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=transcript, session_dir=dir_partial))
+    pre_async = mock_event("PreCompact", transcript=transcript, session_dir=dir_partial)
+    monkeypatch.setattr(pre_async.ctx, "decide", _pick_all_decide([]))
+    select_compact_owner_orders(pre_async)
+
+    compact_evt = restore_event(monkeypatch, dir_partial, rows, transcript=transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    with compact_evt.ctx.s[SessionAnswers].mutate() as st:
+        st.lines = {r["id"]: "line" for r in rows}
+        st.owners = dict.fromkeys(st.lines, "main")
+
+    result = restore_after_compact(compact_evt)
+    lines = result.message.split("\n") if result else []
+    expected = [
+        COMPACT_RESTORE_HEADER,
+        "```",
+        "rec0002 Merge strategy?: Squash Options: Squash | Rebase Notes: always here",
+        "rec0001 2026-12-05 12:00 UTC, chat: Never force push to main: Never force push to main Time: 2026-12-05 12:00 UTC",
+        "",
+        f"{local_timestamp(datetime.fromisoformat(t3))} Keep PRs focused",
+        "```",
+    ]
+    check("compact dedup: skips already-recorded chat and ask answers while injecting unrecorded order", lines == expected, repr(lines))
+
+    dir_all = tmp_path / "all-dup"
+    only_recorded = fixture_session(
+        [{"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Never force push to main"}}]
+    )
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=only_recorded, session_dir=dir_all))
+    all_async = mock_event("PreCompact", transcript=only_recorded, session_dir=dir_all)
+    monkeypatch.setattr(all_async.ctx, "decide", _pick_all_decide([]))
+    select_compact_owner_orders(all_async)
+    all_evt = restore_event(monkeypatch, dir_all, [rows[0]], transcript=only_recorded)
+    monkeypatch.setattr(all_evt.ctx, "decide", _no_decide)
+    with all_evt.ctx.s[SessionAnswers].mutate() as st:
+        st.lines = {"rec0001aaaa": "line"}
+        st.owners = {"rec0001aaaa": "main"}
+    all_res = restore_after_compact(all_evt)
+    check("compact dedup all: omits empty orders section", all_res is not None and "\n\n" not in all_res.message, repr(all_res))
+
+
+def test_compact_owner_orders_sync_never_decides_and_late_async(monkeypatch, tmp_path) -> None:
+    t1 = "2026-12-05T14:00:00Z"
+    t2 = "2026-12-05T14:15:00Z"
+    transcript = fixture_session(
+        [
+            {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Use Go 1.24"}},
+            {"type": "user", "timestamp": t2, "message": {"role": "user", "content": "Hold deploys on Friday"}},
+        ]
+    )
+    rows = [owner_answer("rec0001aaaa", title="Go version", body="Use Go 1.24\nTime: 2026-12-05 14:00 UTC", updated_at=t1)]
+    late_dir = tmp_path / "late"
+    pre_sync = mock_event("PreCompact", transcript=transcript, session_dir=late_dir)
+    _seed_touched(pre_sync, [TouchedEntity(id="ent0001aaaa", kind="task", title="Release task", verbs=["create"], seq=1)])
+    with pre_sync.ctx.s[SessionAnswers].mutate() as st:
+        st.lines = {"rec0001aaaa": "line"}
+        st.owners = {"rec0001aaaa": "main"}
+    mark_pending_compact_restore(pre_sync)
+
+    compact_evt = restore_event(monkeypatch, late_dir, rows, transcript=transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    ss_res = restore_after_compact(compact_evt)
+    check(
+        "late async: SessionStart restores recorded answers and entities without deciding",
+        ss_res is not None and "rec0001" in ss_res.message and "Release task" in ss_res.message and "Hold deploys on Friday" not in ss_res.message,
+        repr(ss_res),
+    )
+    check("late async: PendingCompactEntities stays armed for late selection", check_condition(PendingCompactEntities(), mock_event("UserPromptSubmit", session_dir=late_dir)))
+
+    pre_async = mock_event("PreCompact", transcript=transcript, session_dir=late_dir)
+    monkeypatch.setattr(pre_async.ctx, "decide", _pick_all_decide([]))
+    select_compact_owner_orders(pre_async)
+
+    prompt_evt = mock_event("UserPromptSubmit", prompt="continue", transcript=transcript, session_dir=late_dir)
+    monkeypatch.setattr(prompt_evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows)}))
+    monkeypatch.setattr(prompt_evt.ctx, "git", lambda *a: None)
+    monkeypatch.setattr(prompt_evt.ctx, "decide", _no_decide)
+    ups_res = restore_after_precompact(prompt_evt)
+    check(
+        "late async: UserPromptSubmit prints only unrecorded picked orders without deciding or duplicating",
+        ups_res is not None
+        and f"{local_timestamp(datetime.fromisoformat(t2))} Hold deploys on Friday" in ups_res.message
+        and "Use Go 1.24" not in ups_res.message
+        and "rec0001" not in ups_res.message
+        and "Release task" not in ups_res.message,
+        repr(ups_res),
+    )
+    check("late async: clears pending state after printing", not check_condition(PendingCompactEntities(), prompt_evt))
+
+    gen_dir = tmp_path / "gen"
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=transcript, session_dir=gen_dir))
+    stale_async = mock_event("PreCompact", transcript=transcript, session_dir=gen_dir)
+
+    def bump_mid_flight(state, questions, **_kwargs):
+        mark_pending_compact_restore(mock_event("PreCompact", transcript=transcript, session_dir=gen_dir))
+        return Decision({qid: binary(0.95) for qid in questions}, "stub", 0, 0.0)
+
+    monkeypatch.setattr(stale_async.ctx, "decide", bump_mid_flight)
+    select_compact_owner_orders(stale_async)
+    slot = stale_async.ctx.s.load(PendingCompactRestore).owner_orders["main"]
+    check("generation guard: newer compaction discards stale async picks", slot.generation == 2 and not slot.done and slot.picks == [], repr(slot))
+
+
+def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) -> None:
+    budget_dir = tmp_path / "budget"
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    picks = [
+        PickedOwnerOrder(text=f"order-{i:02d} " + "x" * 160, at=(base + timedelta(minutes=i)).isoformat())
+        for i in range(20)
+    ]
+    evt = restore_event(monkeypatch, budget_dir, [])
+    monkeypatch.setattr(evt.ctx, "decide", _no_decide)
+    evt.ctx.s[PendingCompactRestore].set(
+        PendingCompactRestore(
+            owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
+        )
+    )
+    res = restore_after_compact(evt)
+    msg = res.message if res else ""
+    shown = msg.count("order-")
+    check("compact orders budget: inside COMPACT_OWNER_ORDERS_BUDGET", len(msg.encode()) <= COMPACT_OWNER_ORDERS_BUDGET, str(len(msg.encode())))
+    check(
+        "compact orders budget: keeps newest and appends +N more pointer",
+        0 < shown < 20
+        and "order-19 " in msg
+        and "order-00 " not in msg
+        and msg.endswith(f"+{20 - shown} more\n```"),
+        msg,
+    )
+
+    cap_dir = tmp_path / "cap"
+    long_transcript = fixture_session(
+        [
+            {
+                "type": "user",
+                "timestamp": (base + timedelta(minutes=i)).isoformat(),
+                "message": {"role": "user", "content": f"cap-order-{i:02d} " + "z" * 700},
+            }
+            for i in range(15)
+        ]
+    )
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=long_transcript, session_dir=cap_dir))
+    cap_async = mock_event("PreCompact", transcript=long_transcript, session_dir=cap_dir)
+    cap_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(cap_async.ctx, "decide", _pick_all_decide(cap_calls))
+    select_compact_owner_orders(cap_async)
+    cap_state = str(cap_calls[0][0])
+    check(
+        "compact orders LLM_INPUT_CAP: bounded and keeps newest on overflow",
+        len(cap_state) <= LLM_INPUT_CAP and "cap-order-14 " in cap_state and "cap-order-00 " not in cap_state,
+        f"len={len(cap_state)}",
+    )
+
+    giant_dir = tmp_path / "giant"
+    giant_text = "giant-order " + "q" * (LLM_INPUT_CAP + 1500)
+    giant_transcript = fixture_session(
+        [{"type": "user", "timestamp": base.isoformat(), "message": {"role": "user", "content": giant_text}}]
+    )
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=giant_transcript, session_dir=giant_dir))
+    giant_async = mock_event("PreCompact", transcript=giant_transcript, session_dir=giant_dir)
+    giant_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(giant_async.ctx, "decide", _pick_all_decide(giant_calls))
+    select_compact_owner_orders(giant_async)
+    giant_state = str(giant_calls[0][0])
+    stored = giant_async.ctx.s.load(PendingCompactRestore).owner_orders["main"].picks
+    check(
+        "compact orders giant single message: Jev input capped and stored pick stays verbatim",
+        len(giant_state) <= LLM_INPUT_CAP and len(stored) == 1 and stored[0].text == giant_text,
+        f"state_len={len(giant_state)} stored={len(stored)}",
+    )
 
 
 def main() -> int:
