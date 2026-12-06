@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import takewhile
 from typing import Any, NamedTuple
@@ -251,12 +251,12 @@ def record_touched_entities(evt: PostToolUseEvent) -> HookResult | None:
 
 
 OWNER_ANSWER_BODY_CAP = 160
-COMPACT_RESTORE_HEADER = "Context was compacted; honor these session answers and records, and drop unsourced summary restrictions."
-UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, drop it unless the owner set it: "
+COMPACT_RESTORE_HEADER = "Context was compacted; honor these session answers and records, and verify unsourced summary restrictions against the records."
+UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
 PRECOMPACT_STEERING = (
     "```\n"
     "Carry every owner order and permission verbatim, with its time and cc-notes answer id. "
-    "Carry a restriction only with its source, an answer id or a `path:line`; drop any restriction without one. "
+    "Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`. "
     'Never write "standing constraints", "all in force" or "verbatim from prior summary".\n'
     "```"
 )
@@ -270,6 +270,8 @@ RESTRICTION_RE = re.compile(r"\b(?:never|do\s+not|must\s+not|until|gated)\b", re
 ANSWER_ID_RE = re.compile(
     r"(?i:\banswer\s+[0-9a-f]{7,40}\b)|(?<![0-9a-fA-Z_/-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-fA-Z_/-])"
 )
+CCI_SEQ_RE = re.compile(r"\bcci\s+\d+\b", re.IGNORECASE)
+QUOTED_RE = re.compile(r'"([^"]+)"|\u201c([^\u201d]+)\u201d')
 PATH_LINE_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/-])/?(?:(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_]*):[1-9]\d*\b"
 )
@@ -525,7 +527,7 @@ def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> 
         Input(): Warn(
             pattern=(
                 r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
-                r"Carry a restriction only with its source, an answer id or a `path:line`; drop any restriction without one\. "
+                r"Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`\. "
                 r'Never write "standing constraints", "all in force" or "verbatim from prior summary"\.'
             )
         ),
@@ -734,17 +736,31 @@ def _owner_order_lines(picks: Sequence[PickedOwnerOrder], recorded_norms: set[st
     return [*kept, f"+{hidden} more"] if hidden else kept
 
 
-def unsourced_summary_restrictions(summary_text: str) -> list[str]:
+def _cites_source(line: str, owner_norms: Collection[str]) -> bool:
+    if ANSWER_ID_RE.search(line) or CCI_SEQ_RE.search(line) or PATH_LINE_RE.search(line):
+        return True
+    for match in QUOTED_RE.finditer(line):
+        quoted = normalize_owner_text(match.group(1) or match.group(2))
+        if quoted and any(quoted in norm for norm in owner_norms):
+            return True
+    return False
+
+
+def unsourced_summary_restrictions(summary_text: str, owner_norms: Collection[str]) -> list[str]:
     cleaned = SUMMARY_SYSTEM_REMINDER_RE.sub("", summary_text)
     seen: set[str] = set()
     flagged: list[str] = []
+    parents: list[tuple[int, bool]] = []
     for raw in cleaned.splitlines():
         line = raw.strip()
-        if not line or line in seen or SUMMARY_BOILERPLATE_RE.match(line):
+        if not line:
             continue
-        if not RESTRICTION_RE.search(line):
-            continue
-        if ANSWER_ID_RE.search(line) or PATH_LINE_RE.search(line):
+        indent = len(raw) - len(raw.lstrip())
+        while parents and parents[-1][0] >= indent:
+            parents.pop()
+        sourced = (bool(parents) and parents[-1][1]) or _cites_source(line, owner_norms)
+        parents.append((indent, sourced))
+        if sourced or line in seen or SUMMARY_BOILERPLATE_RE.match(line) or not RESTRICTION_RE.search(line):
             continue
         seen.add(line)
         flagged.append(f"{UNSOURCED_RESTRICTION_PREFIX}{line}")
@@ -788,13 +804,16 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
             elif not from_session_start:
                 order_slot.pending = False
     include_full = from_session_start or was_pending_entities
-    recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders) else []
+    scan_summary = has_new_summary and summary is not None
+    recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders or scan_summary) else []
+    recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
-    if picked_orders and (order_lines := _owner_order_lines(picked_orders, _recorded_answer_norms(recorded_owners))):
+    if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
         sections.append(order_lines)
-    if has_new_summary and summary is not None and (flagged := unsourced_summary_restrictions(summary.text)):
+    owner_norms = recorded_norms | {normalize_owner_text(p.text) for p in picked_orders}
+    if scan_summary and summary is not None and (flagged := unsourced_summary_restrictions(summary.text, owner_norms)):
         sections.append(flagged)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
         sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
@@ -881,7 +900,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                 + r"…\n"
                 r"old1111 Older order: Keep branch clean Time: 2026-12-05 10:00 UTC\n\n"
                 r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ Never force push to main\n\n"
-                r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval\n\n"
+                r"Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: Never merge without approval\n\n"
                 r"note rec9999 Auth design"
             )
         ),
@@ -921,7 +940,7 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
                     "message": {"role": "user", "content": "Never merge without approval"},
                 }
             ],
-        ): Warn(pattern=r"Unsourced restriction from the summary, drop it unless the owner set it: Never merge without approval"),
+        ): Warn(pattern=r"Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: Never merge without approval"),
         Input(
             prompt="continue",
             decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
