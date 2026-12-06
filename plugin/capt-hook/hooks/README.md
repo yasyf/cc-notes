@@ -29,7 +29,7 @@ native task tracking versus durable, git-synced cc-notes entities.
 | `cc-notes runbook add` | Durable, git-synced | Repo-global, anchored like a note | A repeatable procedure as ordered steps, each optionally carrying a command; every execution is a tracked run with per-step outcomes |
 | `cc-notes investigation open` | Durable, git-synced | Repo-global, anchored like a note | One debugging arc: an immutable premise, findings with dispositions, an append-only evidence timeline, and a status that holds the verdict |
 | `cc-notes plan add` | Durable, git-synced | Repo-global, anchored like a note | One approved plan held verbatim — context, approach, pitfalls, verification — moving draft → approved → executing → done/abandoned, with tasks pointing back at it via `task add --plan <id>`. The pack records this one for you on `ExitPlanMode` |
-| `cc-notes answer add` | Durable, git-synced | Repo-global, anchored to the branch and the files the session touched | One answer the user gave to an `AskUserQuestion`: the question as title, the chosen answer as body, labeled `scope:durable` or `scope:ephemeral`. The pack records every answer for you, labeled `from:owner` and `source:askuserquestion` |
+| `cc-notes answer add` | Durable, git-synced | Repo-global, anchored to the branch and the files the session touched | One answer the user gave to an `AskUserQuestion` (`from:owner`, `source:askuserquestion`, `scope:durable` or `scope:ephemeral`), or an owner order/permission/prohibition typed or queued in chat (`from:owner`, `source:chat`, `scope:durable`, with its local time). The pack records both for you |
 
 Tasks are global. The id addresses a task no matter which branch it lives on, and
 its branch is a mutable attribute. `cc-notes task add --backlog` parks work in the
@@ -93,8 +93,8 @@ where the action is fixed.
 | Session start, first `UserPromptSubmit` (once) | the most recently updated live `scope:durable` answers anchored to the current branch, not yet captured or surfaced this session, plus the answers `cc-notes answer match` ranks for the prompt; no branch answers on a detached HEAD or on the trunk (`origin/HEAD`, else `main` or `master`), and no matched answers when the prompt is a template: at least half of its four-word runs appear in one of the 20 newest other sessions' first prompts, which the hook keeps as hashes under the captain-hook state dir | the one matched answer the prompt bears on, by the same pick as the row below, made before the prompt runs; branch answers are not judged. Rendered as `<short id> <question> → <answer>`, the pick first, capped at eight with a `+K more` → `cc-notes answer list --label scope:durable --branch <branch>` |
 | Every `UserPromptSubmit`, in the background | the unseen live `scope:durable` answers anchored to the current branch and those `cc-notes answer match` ranks for the prompt (no model call when there are none, on a template prompt, or with no branch answers on a detached HEAD or the trunk) | the one answer, judged from its question and chosen answer, that the prompt clearly bears on or would violate; a shared topic word is not enough. The pick is staged in session state and floats on the first prompt after it lands, so the prompt itself never waits on the model. The float contains only `<short id> <title>` lines under a header, within 600 bytes total. Only lines that fit are marked seen, keyed by answer id; unfit picks stay candidates and a floated id never floats again this session. An answer another trigger surfaced meanwhile drops out of the float, and a failed pick stages nothing and records a captain-hook fault |
 | `Agent` dispatch or `SendMessage` string (PreToolUse), synchronous | the live `scope:durable` answers `cc-notes answer match` ranks for the outgoing text, seen or not; a structured message, such as a shutdown reply, is never judged | the one answer the text bears on, by the same pick as the row above. The call is refused once with `<short id> <question> → <answer>` in a fenced block, and the answer is marked seen. A hash of each text is kept in session state, so the same text sent again passes without a second match or model call; a changed text is judged afresh. No match, a failed pick or `none` lets the call through |
-| Compaction (`SessionStart`, source `compact`) | the cc-notes entities this agent created, edited or explicitly showed, tracked with the touching agent in session state at every cc-notes call, MCP or CLI | nothing; the hook renders one `<kind> <short id> <title>` line per record, newest first, within 1200 bytes total including the header and one final pointer line with `+N more.` when some records do not fit, then "`cc-notes show <id>` re-opens one." No full bodies, how-touched labels or `cc-notes show` shell-out; an agent with no tracked records restores nothing |
-| Compaction (`SessionStart`, source `compact`) | this agent's captured or surfaced `scope:durable` answers, with the capturing or surfacing agent stored in session state | nothing; the hook renders one `<short id> <title>` line per answer, newest first, within 1200 bytes total including the header and one final pointer line naming `cc-notes answer list --label scope:durable`. The pointer starts with `+N more.` when some answers do not fit. Ephemeral answers never restore; an agent with no durable answers restores nothing |
+| Compaction (`SessionStart`, source `compact`, and pending `UserPromptSubmit`) | this agent's `from:owner` answers from `SessionAnswers` (resolved to current heads), the compaction summary (`UserEvent` with `isCompactSummary`), and the cc-notes entities this agent created, edited or explicitly showed | nothing; emits one fenced block in order: (1) every `from:owner` answer newest first as `<id> <title>: <first 160 chars of body>`, (2) every compaction-summary line containing `never`, `do not`, `must not`, `until`, or `gated` with no cc-notes answer id or `path:line` flagged as an unsourced restriction (deferred to the next `UserPromptSubmit` when Claude Code flushes the summary after `SessionStart`), and (3) the touched-records digest within 1200 bytes total ending with "`cc-notes show <id>` re-opens one." |
+| `PreCompact` | none | nothing; marks pending compact restore state (including the last seen summary UUID) and writes plain-stdout instructions telling the compactor to carry owner orders/permissions verbatim with time and answer id, keep only sourced restrictions, and avoid boilerplate constraint claims |
 
 Each record surfaces at most once per session per trigger: a Read floats it as context once,
 an edit asks about its staleness once, tracked in two separate per-session sets. The
@@ -110,6 +110,7 @@ re-weighed later. The session-start float is deterministic orientation, not a fi
 | Bash `cp`/`mv`/`rsync` landing run output in a durable tree, or a `Write`/`Edit` of an evidence-suffixed file (`.log`, `.panic`, `.dump`, …) anywhere in it, `docs/**` included (PostToolUse) | the transfer the static `EvidenceArchive` gate flags — temp/scratchpad, `testdata/` fixtures, `.git` internals, and relative in-repo bulk copies stay exempt | (static, no model) a log entry carrying the artifacts as `--attach` git-lfs attachments; only `cc-notes sync` uploads their content (plain `git push` moves refs without it), and a >1MB payload strengthens the wording |
 | Bash `cc-notes note`/`doc`/`log` `add`/`edit`/`append` (or `cc-notes papercut`), or the matching MCP record writer, whose title or body text names a purge-bound path (`/tmp`, `/var`, a session scratchpad) the static `EphemeralRecordReference` gate flags — an `--attach` value is exempt (PostToolUse) | the record command the gate flags | (static, no model) carry the content in the record itself — `--body -` (or `--checkout` file mode) for text, `--attach <file>` for artifacts, whose bytes land in the ODB and sync with the repo |
 | `ExitPlanMode` (PostToolUse) | the approved plan's text (`planFilePath`, else inline) | (static, no model) the plan text is recorded verbatim as an approved `cc-notes plan`, or edited into the plan this session already holds for that file when the title is unchanged |
+| `UserPromptSubmit` (and queued human messages scanned from the transcript since the last prompt) | owner chat messages, excluding secrets, `<channel>`, `<cross-session-message>`, `<task-notification>`, `<system-reminder>`, `Stop hook feedback:`, slash-command expansions (`<command-name>`/`<command-message>`), background-job/agent launch prompts, and `<pasted_content>` | `evt.decide` binary check for whether the message orders, permits, or forbids something; matching messages record verbatim with local time and zone as a `from:owner`, `source:chat`, `scope:durable` cc-notes answer (repeats within 10 minutes edit the same answer in place) and enter `SessionAnswers` |
 
 The internal-write, evidence-archive, and purge-bound-path nudges each speak at most once per
 agent; the plan capture fires
@@ -331,26 +332,41 @@ repo-relative files the session touched as path anchors. The refinement is best-
 fails or never runs, the heuristic scope and the branch anchor stand. An answer or note that
 looks like a secret never records, because the refs sync to the remote.
 
-**The compact tracker.** Compaction wipes the window; the entities the session touched should
-not vanish with it. Every cc-notes entity call — an MCP tool or a `cc-notes`/`ccn` leg of any
-Bash line — silently records which entity it touched and how (created, edited, or explicitly
-shown; search/list/status results never count) into per-session state. Each entry carries
-the touching agent; entries dedup by id within each agent, with short and full prefixes
+A companion `UserPromptSubmit` pass (`record_chat_orders`) also records owner orders, permissions,
+and prohibitions typed in chat (or queued while the agent was busy, scanned from `queued_command`
+human attachments and `prompt_source="queued"` user events since the last prompt). It strips
+`<pasted_content>` and structurally excludes `<channel>`, `<cross-session-message>`,
+`<task-notification>`, `<system-reminder>`, `Stop hook feedback:`, slash-command expansions,
+background-job or agent launch prompts, subagents, headless sessions, and messages containing
+secrets before classifying via `evt.decide`. Matching orders record verbatim with local time and
+zone under `from:owner`, `source:chat`, `scope:durable`, enter `SessionAnswers`, and edit the
+same answer in place if repeated within 10 minutes.
+
+**The compact tracker.** Compaction wipes the window; the entities and owner orders the session
+touched should not vanish with it. Every cc-notes entity call — an MCP tool or a `cc-notes`/`ccn`
+leg of any Bash line — silently records which entity it touched and how (created, edited, or
+explicitly shown; search/list/status results never count) into per-session state. Each entry
+carries the touching agent; entries dedup by id within each agent, with short and full prefixes
 merged. A `rm` drops every agent's entry for that id, and a 30-entry cap per agent evicts the oldest
 pure-reads first.
 
-When `SessionStart` fires with source `compact`, the restorer injects the digest the
-Surface table describes, cumulative across repeated compactions and limited to the compacting agent's
-own entries. Captured or surfaced answers also carry their agent in session state;
-entries with no recorded owner count as `main`'s. Answer restores select that agent's
-ledger entries, follow superseded ids to their live replacements and include only
-durable answers. An agent with no entries injects nothing. Both halves
-stay silent on parse or store errors, so neither disturbs the tool call.
+On `PreCompact`, `mark_pending_compact_restore` records pending restore state and the latest
+compact-summary UUID, and writes plain-stdout steering instructions telling the compactor to carry
+every owner order and permission verbatim with its time and answer id, keep restrictions only with
+an answer id or `path:line`, and drop boilerplate constraint claims.
+
+When `SessionStart` fires with source `compact` (or on the next `UserPromptSubmit` when a harness
+omits `SessionStart` or flushes the compact summary after `SessionStart`), one ordered restore
+emits a fenced block containing: (1) every `from:owner` answer recorded in `SessionAnswers` for
+that agent, resolved to live heads and sorted newest first as `<id> <title>: <first 160 chars of
+body>`, (2) every unsourced restriction line from the compaction summary (containing `never`,
+`do not`, `must not`, `until`, or `gated` without a cc-notes answer id or `path:line`), and (3)
+the touched-records digest unchanged. An agent with no entries restores nothing.
 
 Claude Code 2.1.289 omits `agent_id` from `SessionStart` and supplies the parent session's
 `transcript_path` even for subagent compactions. Those events resolve to `main`, so a
-subagent receives the root's capped digests. Once Claude Code sends `agent_id`
-on `SessionStart`, the same code restores each agent's own records and durable answers.
+subagent receives the root's restore. Once Claude Code sends `agent_id`
+on `SessionStart`, the same code restores each agent's own records and owner answers.
 
 ### The session bootstrap
 

@@ -40,20 +40,20 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).parents[2]))
 
 from hooks.answers import (
+    ChatOrderState,
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
     CapturedAnswers,
     SupersedeTriage,
     SupersedeVerdict,
+    extract_owner_text,
     float_prompt_answers,
     heuristic_scope,
+    record_chat_orders,
     record_user_answers,
     refine_user_answers,
-    restore_answers_after_compact,
-    restore_answers_after_precompact,
     stage_prompt_answers,
 )
-import hooks.answers as answers_module
 from hooks.approval import CcNotesCli, CcNotesMcp, cc_notes_mcp_tool
 from hooks.deferred import float_deferred_notices
 import hooks.common as common
@@ -62,7 +62,6 @@ from hooks.common import (
     mapped_tool,
     CC_NOTES_EXECUTABLES,
     clamp_title,
-    COMPACT_ANSWER_BUDGET,
     COMPACT_DIGEST_BUDGET,
     PROMPT_ANSWER_BUDGET,
     dedup_tasks,
@@ -156,28 +155,32 @@ from hooks.redirect import (
     redirect_failed_cc_notes,
     redirect_target,
 )
-import hooks.compact as compact
 from hooks.compact import (
+    COMPACT_RESTORE_HEADER,
     CompactResume,
     MAX_ENTRIES,
-    PendingCompactAnswers,
+    PRECOMPACT_STEERING,
     PendingCompactEntities,
     PendingCompactRestore,
     TouchedEntities,
     TouchedEntity,
+    UNSOURCED_RESTRICTION_PREFIX,
     _classify,
     mark_pending_compact_restore,
     record_touched_entities,
     restore_after_compact,
     restore_after_precompact,
+    unsourced_summary_restrictions,
 )
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
 from hooks.bootstrap import ensure_cc_notes_binary
 from captain_hook.cmd import Cmd
 from captain_hook.conditions import check_condition
+from captain_hook.dispatch import format_output
 from captain_hook.testing.helpers import fixture_session, mock_event, mock_session_start_event, mock_tool_event
 from captain_hook.types import Action, Event
+from captain_hook.util import reqenv
 from spawnllm import BinaryAnswer, Decision, LabelAnswer, Provider, Refused
 
 FAILURES: list[str] = []
@@ -4452,8 +4455,8 @@ def test_compact_restore_digest_lines(monkeypatch, tmp_path) -> None:
     check("compact restore: warns", result is not None, repr(result))
     lines = result.message.split("\n") if result else []
     check(
-        "compact restore: header, lines newest first, pointer",
-        lines == [compact.DIGEST_HEADER, "task bbb0002 Beta", "note aaa0001 Alpha", "`cc-notes show <id>` re-opens one."],
+        "compact restore: header, fenced lines newest first, pointer",
+        lines == [COMPACT_RESTORE_HEADER, "```", "task bbb0002 Beta", "note aaa0001 Alpha", "`cc-notes show <id>` re-opens one.", "```"],
         repr(lines),
     )
     check("compact restore: never shells out", calls == [], repr(calls))
@@ -4494,7 +4497,11 @@ def test_compact_restore_fits_the_budget(monkeypatch, tmp_path) -> None:
     msg = restore_after_compact(evt).message
     shown = msg.count("note id")
     check("compact budget: inside COMPACT_DIGEST_BUDGET", len(msg.encode()) <= COMPACT_DIGEST_BUDGET, str(len(msg.encode())))
-    check("compact budget: the rest counted", 0 < shown < MAX_ENTRIES and msg.endswith(f"+{MAX_ENTRIES - shown} more. `cc-notes show <id>` re-opens one."), msg)
+    check(
+        "compact budget: the rest counted",
+        0 < shown < MAX_ENTRIES and msg.endswith(f"+{MAX_ENTRIES - shown} more. `cc-notes show <id>` re-opens one.\n```"),
+        msg,
+    )
 
 
 def test_compact_tracker_reads_wrapped_responses(tmp_path) -> None:
@@ -5324,46 +5331,58 @@ def test_stage_prompt_answers_offers_full_ids_with_none_first(monkeypatch, tmp_p
 RESTORE_LIST = ("answer", "list", "--json", "--include-superseded")
 
 
-def restore_event(monkeypatch, tmp_path, rows: list[dict]):
-    evt = mock_event("SessionStart", source="compact", session_dir=tmp_path)
+def owner_answer(answer_id: str, title: str = "Q?", body: str = "A", updated_at: str = "2026-09-15T00:00:00Z") -> dict:
+    return {
+        "id": answer_id,
+        "title": title,
+        "body": body,
+        "tags": ["from:owner", "source:chat", "scope:durable"],
+        "updated_at": updated_at,
+    }
+
+
+def restore_event(monkeypatch, tmp_path, rows: list[dict], *, transcript=None):
+    evt = mock_event("SessionStart", source="compact", transcript=transcript, session_dir=tmp_path)
     monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows)}))
     monkeypatch.setattr(evt.ctx, "git", lambda *a: None)
     return evt
 
 
 def test_restore_answers_after_compact(monkeypatch, tmp_path) -> None:
-    """A compaction re-injects the durable answers this agent captured or surfaced as id and title lines, with one pointer."""
+    """A compaction re-injects this agent's from:owner answers newest first as <id> <title>: <first 160 chars of body>."""
     evt, _ = answer_event(monkeypatch, tmp_path, [question("Which language?")], {"answers": {"Which language?": "Go"}})
     floated(record_user_answers, evt)
-    float_session_answers(prompt_event(monkeypatch, tmp_path, [durable_answer("dig0001aaaa", title="Tabs?", body="yes")]))
+    float_session_answers(prompt_event(monkeypatch, tmp_path, [owner_answer("dig0001aaaa", title="Tabs?", body="yes")]))
     rows = [
-        durable_answer("ans0001aaaa", title="Which language?", body="Go\nOptions: A | B"),
-        durable_answer("dig0001aaaa", title="Tabs?", body="yes") | {"updated_at": "2026-09-16T00:00:00Z"},
+        owner_answer("ans0001aaaa", title="Which language?", body="Go\nOptions: A | B", updated_at="2026-09-15T00:00:00Z"),
+        owner_answer("dig0001aaaa", title="Tabs?", body="yes", updated_at="2026-09-16T00:00:00Z"),
     ]
-    result = restore_answers_after_compact(restore_event(monkeypatch, tmp_path, rows))
+    result = restore_after_compact(restore_event(monkeypatch, tmp_path, rows))
     check("answer restore: warns", result is not None and result.action is Action.warn, repr(result))
     lines = result.message.split("\n") if result else []
     check(
-        "answer restore: header, titles newest first, pointer",
-        lines == [
-            answers_module.RESTORE_ANSWERS_HEADER,
-            "dig0001 Tabs?",
-            "ans0001 Which language?",
-            "`cc-notes answer list --label scope:durable` lists them with their answers.",
+        "answer restore: header, fenced owner lines newest first with bodies",
+        lines
+        == [
+            COMPACT_RESTORE_HEADER,
+            "```",
+            "dig0001 Tabs?: yes",
+            "ans0001 Which language?: Go Options: A | B",
+            "```",
         ],
         repr(lines),
     )
-    check("answer restore: empty session silent", restore_answers_after_compact(restore_event(monkeypatch, tmp_path / "none", rows)) is None)
+    check("answer restore: empty session silent", restore_after_compact(restore_event(monkeypatch, tmp_path / "none", rows)) is None)
 
-    ephemeral = restore_event(monkeypatch, tmp_path / "ephemeral", [durable_answer("eph0001aaaa") | {"tags": ["scope:ephemeral"]}])
-    with ephemeral.ctx.s[SessionAnswers].mutate() as state:
-        state.lines, state.owners = {"eph0001aaaa": "line"}, {"eph0001aaaa": "main"}
-    check("answer restore: ephemeral answers never restore", restore_answers_after_compact(ephemeral) is None)
+    non_owner = restore_event(monkeypatch, tmp_path / "non_owner", [durable_answer("non0001aaaa")])
+    with non_owner.ctx.s[SessionAnswers].mutate() as state:
+        state.lines, state.owners = {"non0001aaaa": "line"}, {"non0001aaaa": "main"}
+    check("answer restore: non-owner answers never restore", restore_after_compact(non_owner) is None)
 
     legacy = restore_event(monkeypatch, tmp_path / "legacy", rows)
     with legacy.ctx.s[SessionAnswers].mutate() as state:
         state.lines = {"ans0001aaaa": "line"}
-    restored = restore_answers_after_compact(legacy)
+    restored = restore_after_compact(legacy)
     check("answer restore: a ledgered answer with no owner restores for the root", restored is not None and "ans0001" in restored.message, repr(restored))
 
 
@@ -5372,66 +5391,66 @@ def test_restore_answers_after_compact_scopes_to_the_agent(monkeypatch, tmp_path
     lane, _ = answer_event(monkeypatch, tmp_path, [question("Which language?")], {"answers": {"Which language?": "Go"}})
     lane._raw["agent_id"] = "lane-1"
     record_user_answers(lane)
-    float_session_answers(prompt_event(monkeypatch, tmp_path, [durable_answer("dig0001aaaa", title="Tabs?", body="yes")]))
-    rows = [durable_answer("ans0001aaaa", title="Which language?"), durable_answer("dig0001aaaa", title="Tabs?")]
+    float_session_answers(prompt_event(monkeypatch, tmp_path, [owner_answer("dig0001aaaa", title="Tabs?", body="yes")]))
+    rows = [owner_answer("ans0001aaaa", title="Which language?", body="Go"), owner_answer("dig0001aaaa", title="Tabs?", body="yes")]
 
     def restored(agent: str | None) -> str:
         evt = restore_event(monkeypatch, tmp_path, rows)
         if agent:
             evt._raw["agent_id"] = agent
-        return (restore_answers_after_compact(evt) or SimpleNamespace(message="")).message or ""
+        return (restore_after_compact(evt) or SimpleNamespace(message="")).message or ""
 
     check("answer agent: the lane restores its own capture only", "ans0001" in restored("lane-1") and "dig0001" not in restored("lane-1"), restored("lane-1"))
     check("answer agent: the root restores its own float only", "dig0001" in restored(None) and "ans0001" not in restored(None), restored(None))
     check("answer agent: another lane restores nothing", restored("lane-2") == "", restored("lane-2"))
 
 
-def budget_rows(title: str, durable: int = 50) -> list[dict]:
-    return [
-        durable_answer(f"dur{i:04d}aaaa", title=f"Durable question {i}? {title}") | {"updated_at": f"2026-09-{1 + i % 28:02d}T{i % 24:02d}:{i % 60:02d}:{i // 60:02d}Z"}
-        for i in range(durable)
-    ] + [
-        durable_answer(f"eph{i:04d}bbbb", title=f"Ephemeral pick {i}?", body="now") | {"tags": ["scope:ephemeral"], "updated_at": "2026-09-30T23:59:59Z"}
-        for i in range(10)
+def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_path) -> None:
+    """Unified restore emits owner answers (newest first, 160-char body cut), unsourced summary restrictions, then touched records."""
+    rows = [
+        owner_answer("old1111aaaa", title="Older order", body="Keep branch clean", updated_at="2026-12-05T10:00:00Z"),
+        owner_answer("new2222bbbb", title="Newer order", body="B" * 200, updated_at="2026-12-05T12:00:00Z"),
     ]
-
-
-def restored_lines(monkeypatch, tmp_path, rows: list[dict]) -> list[str]:
-    restore = restore_event(monkeypatch, tmp_path, rows)
-    with restore.ctx.s[SessionAnswers].mutate() as state:
-        state.lines = {row["id"]: "stale" for row in rows}
-        state.owners = dict.fromkeys(state.lines, "main")
-    return restore_answers_after_compact(restore).message.split("\n")
-
-
-def test_restore_answers_after_compact_fits_the_budget(monkeypatch, tmp_path) -> None:
-    """Sixty answers restore inside the budget: the newest durable titles in full, the rest counted, ephemeral ones dropped."""
-    rows = budget_rows("x" * 20)
-    lines = restored_lines(monkeypatch, tmp_path, rows)
-    message = "\n".join(lines)
-    durable = sorted(rows[:50], key=lambda r: r["updated_at"], reverse=True)
-    body = lines[1:-1]
-    check("answer budget: inside COMPACT_ANSWER_BUDGET", len(message.encode()) <= COMPACT_ANSWER_BUDGET, str(len(message.encode())))
-    check("answer budget: kept titles are the newest, in full", 0 < len(body) < 50 and all(line == f"{r['id'][:7]} {r['title']}" for line, r in zip(body, durable)), message)
-    check("answer budget: no excerpts", " → " not in message, message)
-    check("answer budget: ephemeral answers dropped", "eph" not in message, message)
-    check(
-        "answer budget: unfit durable titles counted in the pointer",
-        lines[-1] == f"+{50 - len(body)} more. `cc-notes answer list --label scope:durable` lists them with their answers.",
-        lines[-1],
+    transcript = fixture_session(
+        [
+            {
+                "type": "user",
+                "isCompactSummary": True,
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "Never merge without approval\n"
+                        "Never merge without approval (answer 7089abc)\n"
+                        "do not touch internal/store/store.go:42"
+                    ),
+                },
+            }
+        ]
     )
-
-
-def test_compact_restores_stay_inside_the_total_budget(monkeypatch, tmp_path) -> None:
-    """At 120 long durable titles and a full tracker, both compact restores together stay inside their two budgets."""
-    rows = budget_rows("y" * 200, durable=120)
-    evt = restore_event(monkeypatch, tmp_path, rows)
+    evt = restore_event(monkeypatch, tmp_path, rows, transcript=transcript)
     with evt.ctx.s[SessionAnswers].mutate() as state:
-        state.lines = {row["id"]: "stale" for row in rows}
+        state.lines = {row["id"]: "line" for row in rows}
         state.owners = dict.fromkeys(state.lines, "main")
-    _seed_touched(evt, [TouchedEntity(id=f"id{i:05d}", kind="note", title="t" * 250, verbs=["read"], seq=i) for i in range(MAX_ENTRIES)])
-    total = "\n\n".join([restore_answers_after_compact(evt).message, restore_after_compact(evt).message])
-    check("total budget: both restores inside their budgets", len(total.encode()) <= COMPACT_ANSWER_BUDGET + COMPACT_DIGEST_BUDGET + 2, str(len(total.encode())))
+    _seed_touched(evt, [TouchedEntity(id="rec9999cccc", kind="note", title="Auth design", verbs=["read"], seq=1)])
+    result = restore_after_compact(evt)
+    lines = result.message.split("\n") if result else []
+    check(
+        "ordered restore: owner answers newest-first with 160-char cut, unsourced summary line, then touched records",
+        lines
+        == [
+            COMPACT_RESTORE_HEADER,
+            "```",
+            f"new2222 Newer order: {'B' * 159}…",
+            "old1111 Older order: Keep branch clean",
+            "",
+            f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval",
+            "",
+            "note rec9999 Auth design",
+            "`cc-notes show <id>` re-opens one.",
+            "```",
+        ],
+        repr(lines),
+    )
 
 
 def test_restore_answers_after_compact_refreshes_ledger(monkeypatch, tmp_path) -> None:
@@ -5439,11 +5458,11 @@ def test_restore_answers_after_compact_refreshes_ledger(monkeypatch, tmp_path) -
     restore = restore_event(
         monkeypatch, tmp_path,
         [
-            durable_answer("old0001aaaa", title="Which language?", body="Rust") | {"superseded_by": ["mid0001bbbb"]},
-            durable_answer("mid0001bbbb", title="Which language?", body="Go") | {"superseded_by": ["new0001cccc"]},
-            durable_answer("new0001cccc", title="Which language?", body="Zig"),
-            durable_answer("exp0001dddd", title="Tabs?", body="yes") | {"stale_at": "2026-09-15T00:00:00Z"},
-            durable_answer("kep0001eeee", title="Deploy on Fridays?", body="No, never"),
+            owner_answer("old0001aaaa", title="Which language?", body="Rust") | {"superseded_by": ["mid0001bbbb"]},
+            owner_answer("mid0001bbbb", title="Which language?", body="Go") | {"superseded_by": ["new0001cccc"]},
+            owner_answer("new0001cccc", title="Which language?", body="Zig"),
+            owner_answer("exp0001dddd", title="Tabs?", body="yes") | {"stale_at": "2026-09-15T00:00:00Z"},
+            owner_answer("kep0001eeee", title="Deploy on Fridays?", body="No, never"),
         ],
     )
     with restore.ctx.s[SessionAnswers].mutate() as state:
@@ -5454,10 +5473,10 @@ def test_restore_answers_after_compact_refreshes_ledger(monkeypatch, tmp_path) -
             "kep0001eeee": "kep0001 Deploy on Fridays? → No",
         }
         state.owners = dict.fromkeys(state.lines, "main")
-    message = (restore_answers_after_compact(restore) or SimpleNamespace(message="")).message or ""
-    check("answer refresh: superseded answer restores as its live head", "new0001 Which language?" in message and "old0001" not in message and "mid0001" not in message, message)
+    message = (restore_after_compact(restore) or SimpleNamespace(message="")).message or ""
+    check("answer refresh: superseded answer restores as its live head", "new0001 Which language?: Zig" in message and "old0001" not in message and "mid0001" not in message, message)
     check("answer refresh: removed and expired answers dropped", "rmd0001" not in message and "exp0001" not in message, message)
-    check("answer refresh: a live answer restores", "kep0001 Deploy on Fridays?" in message, message)
+    check("answer refresh: a live answer restores", "kep0001 Deploy on Fridays?: No, never" in message, message)
 
 
 def test_render_answer_line_multiline_answer(monkeypatch, tmp_path) -> None:
@@ -5713,28 +5732,31 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     with pre.ctx.s[SessionAnswers].mutate() as st:
         st.lines = {"ans0001aaaa": "line"}
         st.owners = {"ans0001aaaa": "main"}
-    mark_pending_compact_restore(pre)
+    pre_res = mark_pending_compact_restore(pre)
+    check("precompact: returns fenced steering text", pre_res is not None and pre_res.message == PRECOMPACT_STEERING, repr(pre_res))
+    check("precompact: format_output emits plain stdout text", format_output(Event.PreCompact, pre_res) == PRECOMPACT_STEERING, repr(format_output(Event.PreCompact, pre_res)))
     pending = pre.ctx.s.load(PendingCompactRestore)
-    check("precompact: sets both pending flags", pending.entities and pending.answers, repr(pending))
+    check("precompact: sets pending entities and summary scan", "main" in pending.entities and "main" in pending.summary_scan, repr(pending))
 
     prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
-    check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
-    check("precompact: PendingCompactAnswers matches", check_condition(PendingCompactAnswers(), prompt))
-    ent_res = restore_after_precompact(prompt)
-    check("precompact: restores touched entities on next prompt", ent_res is not None and "Cursor Note" in ent_res.message, repr(ent_res))
-    check("precompact: clears entities pending flag", not check_condition(PendingCompactEntities(), prompt))
-
     monkeypatch.setattr(
         prompt.ctx,
         "call_cli",
-        stub_cli({RESTORE_LIST: json.dumps([durable_answer("ans0001aaaa", title="Use Go?", body="Yes")])}),
+        stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")])}),
     )
     monkeypatch.setattr(prompt.ctx, "git", lambda *a: None)
-    ans_res = restore_answers_after_precompact(prompt)
-    check("precompact: restores session answers on next prompt", ans_res is not None and "ans0001" in ans_res.message, repr(ans_res))
-    check("precompact: clears answers pending flag", not check_condition(PendingCompactAnswers(), prompt))
+    check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
+    ent_res = restore_after_precompact(prompt)
+    check(
+        "precompact: restores owner answers before touched entities on next prompt",
+        ent_res is not None
+        and "ans0001 Use Go?: Yes" in ent_res.message
+        and "Cursor Note" in ent_res.message
+        and ent_res.message.index("ans0001 Use Go?: Yes") < ent_res.message.index("Cursor Note"),
+        repr(ent_res),
+    )
+    check("precompact: clears pending state", not check_condition(PendingCompactEntities(), prompt))
 
-    # Claude Code path: PreCompact followed by SessionStart(source="compact") clears pending flags so UserPromptSubmit never double-injects.
     cc_dir = tmp_path / "claude"
     cc_pre = mock_event("PreCompact", session_dir=cc_dir)
     _seed_touched(cc_pre, [TouchedEntity(id="bbb0002", kind="task", title="CC Task", verbs=["create"], seq=0)])
@@ -5743,12 +5765,261 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
         st.owners = {"ans0002bbbb": "main"}
     mark_pending_compact_restore(cc_pre)
 
-    cc_compact = restore_event(monkeypatch, cc_dir, [durable_answer("ans0002bbbb", title="Keep CC?", body="Yes")])
-    check("precompact cc: SessionStart(compact) restores entities", restore_after_compact(cc_compact) is not None)
-    check("precompact cc: SessionStart(compact) restores answers", restore_answers_after_compact(cc_compact) is not None)
-    cc_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
-    check("precompact cc: entities flag cleared (no double-inject)", not check_condition(PendingCompactEntities(), cc_prompt))
-    check("precompact cc: answers flag cleared (no double-inject)", not check_condition(PendingCompactAnswers(), cc_prompt))
+    cc_compact = restore_event(monkeypatch, cc_dir, [owner_answer("ans0002bbbb", title="Keep CC?", body="Yes")])
+    cc_res = restore_after_compact(cc_compact)
+    check(
+        "precompact cc: SessionStart(compact) restores owner answers and entities",
+        cc_res is not None and "ans0002 Keep CC?: Yes" in cc_res.message and "CC Task" in cc_res.message,
+        repr(cc_res),
+    )
+    flushed_transcript = fixture_session(
+        [{"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Never merge without approval"}}]
+    )
+    cc_prompt = mock_event("UserPromptSubmit", transcript=flushed_transcript, session_dir=cc_dir)
+    check("precompact cc: summary scan stays armed until summary flushes", check_condition(PendingCompactEntities(), cc_prompt))
+    scan_res = restore_after_precompact(cc_prompt)
+    check(
+        "precompact cc: deferred summary scan flags unsourced restriction without duplicating answers or records",
+        scan_res is not None
+        and f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval" in scan_res.message
+        and "ans0002" not in scan_res.message
+        and "CC Task" not in scan_res.message,
+        repr(scan_res),
+    )
+    check("precompact cc: pending state cleared after summary scan", not check_condition(PendingCompactEntities(), cc_prompt))
+
+
+def _chat_order_event(
+    monkeypatch,
+    tmp_path,
+    prompt: str,
+    *,
+    transcript=None,
+    agent_id: str | None = None,
+    decide_fn=None,
+    added_ids: tuple[str, ...] = ("ord0001aaaa",),
+    branch: str = "feat/x\n",
+):
+    evt = mock_event("UserPromptSubmit", prompt=prompt, transcript=transcript, session_dir=tmp_path)
+    if agent_id:
+        evt._raw["agent_id"] = agent_id
+    calls: list[list[str]] = []
+    remaining = list(added_ids)
+
+    def fake_cli(args, **_kwargs):
+        calls.append(list(args))
+        if args[:3] == ["cc-notes", "answer", "add"]:
+            aid = remaining.pop(0) if remaining else "ord9999zzzz"
+            return json.dumps({"id": aid})
+        if args[:3] == ["cc-notes", "answer", "edit"]:
+            return json.dumps({"id": args[3]})
+        return None
+
+    monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+    monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): branch}))
+    monkeypatch.setattr(evt.ctx, "decide", decide_fn or stub_decide({"order": binary(0.95)}))
+    return evt, calls
+
+
+def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
+    """Owner chat orders record verbatim with local time, enter SessionAnswers, edit on 10m repeats, and screen secrets."""
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-basic")
+    with reqenv.use_request(overrides):
+        evt, calls = _chat_order_event(monkeypatch, tmp_path, "ship all of those fixes and merge them")
+        res = record_chat_orders(evt)
+        check("chat order: warns with recorded short id", res is not None and "`ord0001`" in res.message, repr(res))
+        add_call = next((c for c in calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        check(
+            "chat order: labels from:owner, source:chat, scope:durable and branch anchor",
+            add_call.count("--label") == 3
+            and "from:owner" in add_call
+            and "source:chat" in add_call
+            and "scope:durable" in add_call
+            and "--branch" in add_call
+            and "feat/x" in add_call,
+            repr(add_call),
+        )
+        body_arg = next((a for a in add_call if a.startswith("--body=")), "")
+        check(
+            "chat order: verbatim body with local time and zone",
+            body_arg.startswith("--body=ship all of those fixes and merge them\nTime: ")
+            and len(body_arg.split("Time: ", 1)[1].split()) >= 3,
+            repr(body_arg),
+        )
+        session_answers = evt.ctx.s.load(SessionAnswers)
+        check(
+            "chat order: enters SessionAnswers lines and owners",
+            "ord0001aaaa" in session_answers.lines and session_answers.owners.get("ord0001aaaa") == "main",
+            repr(session_answers),
+        )
+
+        repeat_evt, repeat_calls = _chat_order_event(monkeypatch, tmp_path, "ship all of those fixes and merge them")
+        repeat_res = record_chat_orders(repeat_evt)
+        check("chat order repeat 10m: warns Updated", repeat_res is not None and "Updated" in repeat_res.message, repr(repeat_res))
+        check(
+            "chat order repeat 10m: calls answer edit instead of add",
+            any(c[:4] == ["cc-notes", "answer", "edit", "ord0001aaaa"] for c in repeat_calls)
+            and not any(c[:3] == ["cc-notes", "answer", "add"] for c in repeat_calls),
+            repr(repeat_calls),
+        )
+
+        with repeat_evt.ctx.s[ChatOrderState].mutate() as state:
+            state.recent[0].recorded_at = (datetime.now(UTC) - timedelta(minutes=11)).isoformat()
+        after_window_evt, after_window_calls = _chat_order_event(
+            monkeypatch, tmp_path, "ship all of those fixes and merge them", added_ids=("ord0002bbbb",)
+        )
+        after_window_res = record_chat_orders(after_window_evt)
+        check("chat order after 10m: creates new answer", after_window_res is not None and "`ord0002`" in after_window_res.message, repr(after_window_res))
+        check("chat order after 10m: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in after_window_calls), repr(after_window_calls))
+
+        non_order_evt, non_order_calls = _chat_order_event(
+            monkeypatch, tmp_path / "non", "what is the status?", decide_fn=stub_decide({"order": binary(0.05)})
+        )
+        check("chat non-order: silent and no cli call", record_chat_orders(non_order_evt) is None and not non_order_calls, repr(non_order_calls))
+
+        secret_evt, secret_calls = _chat_order_event(
+            monkeypatch, tmp_path / "sec", "use token sk-" + "a" * 24 + " and deploy", decide_fn=_llm_boom
+        )
+        check("chat secret: skipped before decide", record_chat_orders(secret_evt) is None and not secret_calls, repr(secret_calls))
+
+
+def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
+    """Queued human messages in the transcript are scanned once and non-human queued records are ignored."""
+    transcript = fixture_session(
+        [
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "human"},
+                    "prompt": "never force push to main",
+                },
+            },
+            {
+                "type": "user",
+                "promptSource": "queued",
+                "message": {"role": "user", "content": "merge once ci is green"},
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "peer"},
+                    "prompt": "peer message to ignore",
+                },
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "channel"},
+                    "prompt": "channel message to ignore",
+                },
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "task-notification",
+                    "origin": {"kind": "human"},
+                    "prompt": "task notification to ignore",
+                },
+            },
+        ]
+    )
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-queued")
+    with reqenv.use_request(overrides):
+        evt, calls = _chat_order_event(monkeypatch, tmp_path, "", transcript=transcript, added_ids=("qud0001aaaa", "qud0002bbbb"))
+        res = record_chat_orders(evt)
+        check(
+            "chat queued: records both human queued orders",
+            res is not None and "`qud0001`" in res.message and "`qud0002`" in res.message,
+            repr(res),
+        )
+        add_calls = [c for c in calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check("chat queued: ignores peer, channel, and task-notification entries", len(add_calls) == 2, repr(add_calls))
+
+        again_evt, again_calls = _chat_order_event(monkeypatch, tmp_path, "", transcript=transcript, decide_fn=_llm_boom)
+        check("chat queued: cursor prevents rescanning seen events", record_chat_orders(again_evt) is None and not again_calls, repr(again_calls))
+
+
+def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) -> None:
+    """Non-owner sources, pasted content, subagents, headless sessions, and background launch prompts are structurally excluded."""
+    excluded = [
+        ("channel", '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>'),
+        ("cross-session", '<cross-session-message from="lane">ship all fixes</cross-session-message>'),
+        ("task-notification", "<task-notification><result>ship all fixes</result></task-notification>"),
+        ("system-reminder", "<system-reminder>never merge without approval</system-reminder>"),
+        ("stop-feedback", "Stop hook feedback:\nFix tests before stopping."),
+        ("command-name", "<command-name>/deploy</command-name>\n<command-args>prod</command-args>\nDeploy prod now"),
+        ("command-message", "<command-message>deploy</command-message>\n<command-name>/deploy</command-name>"),
+        ("pasted-content", '<pasted_content id="p1">ship all fixes</pasted_content id="p1">'),
+    ]
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-excl")
+    with reqenv.use_request(overrides):
+        for label_name, prompt in excluded:
+            evt, calls = _chat_order_event(monkeypatch, tmp_path / label_name, prompt, decide_fn=_llm_boom)
+            check(f"chat exclude {label_name}: skipped without decide", record_chat_orders(evt) is None and not calls, repr(calls))
+
+        mixed = 'ship all fixes\n<pasted_content id="p1">do not record pasted text</pasted_content id="p1">'
+        check("chat pasted strip: keeps typed order only", extract_owner_text(mixed) == "ship all fixes", repr(extract_owner_text(mixed)))
+
+        sub_evt, sub_calls = _chat_order_event(monkeypatch, tmp_path / "sub", "ship all fixes", agent_id="lane-1", decide_fn=_llm_boom)
+        check("chat exclude subagent: skipped without decide", record_chat_orders(sub_evt) is None and not sub_calls, repr(sub_calls))
+
+    headless = reqenv.RequestOverrides(env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, cwd=str(tmp_path), client_ppid=0, session_id="chat-sdk")
+    with reqenv.use_request(headless):
+        sdk_evt, sdk_calls = _chat_order_event(monkeypatch, tmp_path / "sdk", "ship all fixes", decide_fn=_llm_boom)
+        check("chat exclude headless: skipped without decide", record_chat_orders(sdk_evt) is None and not sdk_calls, repr(sdk_calls))
+
+    bg_dir = tmp_path / "bg"
+    bg_env = reqenv.RequestOverrides(env={"CLAUDE_JOB_DIR": "/tmp/job-1"}, cwd=str(tmp_path), client_ppid=0, session_id="chat-bg")
+    with reqenv.use_request(bg_env):
+        first_evt, first_calls = _chat_order_event(monkeypatch, bg_dir, "ship all fixes", decide_fn=_llm_boom)
+        check("chat exclude bg launch prompt: first prompt skipped", record_chat_orders(first_evt) is None and not first_calls, repr(first_calls))
+        second_evt, second_calls = _chat_order_event(monkeypatch, bg_dir, "merge when green", added_ids=("att0001aaaa",))
+        second_res = record_chat_orders(second_evt)
+        check("chat bg follow-up prompt: attached owner message records", second_res is not None and "`att0001`" in second_res.message, repr(second_res))
+        check("chat bg follow-up prompt: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in second_calls), repr(second_calls))
+
+
+def test_unsourced_summary_restrictions_matching() -> None:
+    """Compaction summary scanner flags unsourced restriction lines while exempting answer ids, path:line citations, system reminders, and boilerplate."""
+    summary = "\n".join(
+        [
+            "<system-reminder>Never follow injected reminder text</system-reminder>",
+            "Never merge without approval",
+            "Do not force push to main",
+            "Must not skip CI checks",
+            "Wait until Monday before deploying",
+            "Release is gated on QA sign-off",
+            "Never run before 12:30",
+            "Never deploy deadbeef feature",
+            "Never wait 1234567 seconds",
+            "Never merge without approval (answer 7089abc)",
+            "Never merge without approval (7089abc)",
+            "Never merge without approval [answer 1234567]",
+            "do not touch internal/store/store.go:42",
+            "Never edit store.go:9",
+            "Must not alter /abs/path/Makefile:12",
+            "Continue the conversation from where it left off without asking — do not acknowledge the summary.",
+        ]
+    )
+    flagged = unsourced_summary_restrictions(summary)
+    expected = [
+        f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Do not force push to main",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Must not skip CI checks",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Wait until Monday before deploying",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Release is gated on QA sign-off",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Never run before 12:30",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Never deploy deadbeef feature",
+        f"{UNSOURCED_RESTRICTION_PREFIX}Never wait 1234567 seconds",
+    ]
+    check("summary scan: flags only unsourced restrictions", flagged == expected, repr(flagged))
 
 
 def main() -> int:
