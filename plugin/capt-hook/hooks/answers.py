@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -18,9 +19,12 @@ from captain_hook import (
     SessionStartEvent,
     Tool,
     UserPromptSubmitEvent,
+    Warn,
     on,
 )
-from pydantic import BaseModel
+from captain_hook.util import reqenv
+from cc_transcript.models import AttachmentEvent, QueuedCommand, UserEvent
+from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
 
 from .common import (
@@ -59,8 +63,25 @@ DEDUP_WINDOW = timedelta(hours=24)
 PROMPT_ANSWERS_HEADER = "Durable answers bear on this prompt; honor them. `cc-notes answer show <id>` reads one:"
 RESTORE_ANSWERS_HEADER = "Durable answers from this session; honor them:"
 CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
+CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
+CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
+CHAT_ORDER_FLOOR = 0.5
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
+
+EXCLUDED_PROMPT_PREFIX_RE = re.compile(
+    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+|teammate-message|agent-message)\b|Stop hook feedback:)",
+    re.IGNORECASE,
+)
+STRIPPED_PROMPT_BLOCK_RE = re.compile(
+    r"<(pasted_content|channel|cross-session-message|task-notification|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
+    re.DOTALL | re.IGNORECASE,
+)
+EXCLUDED_BLOCK_PREFIX_RE = re.compile(
+    r"\A\s*<(?:pasted_content|channel|cross-session-message|task-notification|system-reminder)\b",
+    re.IGNORECASE,
+)
+AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_LONG_RUNNING_LANE")
 
 SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
@@ -79,6 +100,11 @@ ANSWER_SCOPE_QUESTION = Binary(
     "Does the user's answer set a preference, convention, or decision that should hold beyond the task at hand?",
     yes="A standing preference, convention, rule, or design decision later work must respect.",
     no="A one-off pick that only steers the current task, such as which item to do first or whether to proceed now.",
+)
+CHAT_ORDER_QUESTION = Binary(
+    "Does this message order, permit, or forbid something?",
+    yes="An instruction, directive, approval, permission, grant, prohibition, constraint, or standing rule from the owner.",
+    no="A question, status check, greeting, acknowledgement, or plain information that neither directs, permits, nor forbids action.",
 )
 ANSWER_SUPERSEDE_SYSTEM = (
     "A user just answered questions a coding agent asked. Earlier durable answers are listed as candidates. "
@@ -143,6 +169,19 @@ class PromptAnswerPicks(BaseModel):
     """The answers a prompt's background pick staged for the next prompt to float, id to rendered line."""
 
     lines: dict[str, str] = {}
+
+
+class RecordedChatOrder(BaseModel):
+    answer_id: str
+    normalized: str
+    recorded_at: str
+
+
+class ChatOrderState(BaseModel):
+    seen_prompt: bool = False
+    scanned_count: int = 0
+    seen_uuids: list[str] = Field(default_factory=list)
+    recent: list[RecordedChatOrder] = Field(default_factory=list)
 
 
 def _normalize_answer(raw_answer: object, options: list[dict[str, Any]]) -> str | None:
@@ -295,7 +334,7 @@ def session_paths(evt: PostToolUseEvent) -> list[str]:
     return paths
 
 
-def branch_args(evt: PostToolUseEvent) -> list[str]:
+def branch_args(evt: BaseHookEvent) -> list[str]:
     branch = current_branch(evt)
     return ["--branch", branch] if branch else []
 
@@ -433,6 +472,285 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     if not (lines := remember_answer_lines(evt, dict(zip(fresh, shown)))):
         return None
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
+
+
+def extract_owner_text(raw: str) -> str:
+    if not raw or EXCLUDED_PROMPT_PREFIX_RE.match(raw):
+        return ""
+    cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
+    if not cleaned or EXCLUDED_PROMPT_PREFIX_RE.match(cleaned) or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def _is_agent_launched(evt: BaseHookEvent) -> bool:
+    if evt.ctx.root_transcript is not None:
+        return True
+    if any(reqenv.getenv(var) for var in AGENT_LAUNCH_ENV_VARS):
+        return True
+    if reqenv.getenv("CLAUDE_CODE_SESSION_ATTENDED") == "0":
+        return True
+    entrypoint = reqenv.getenv("CLAUDE_CODE_ENTRYPOINT") or ""
+    return bool(entrypoint) and entrypoint != "cli"
+
+
+def _has_prior_user_turn(events: Sequence[Any]) -> bool:
+    return any(
+        isinstance(event, UserEvent)
+        and not event.meta.is_meta
+        and not event.meta.is_sidechain
+        and not event.meta.is_compact_summary
+        and not event.is_agent_injected
+        and event.source_tool_use_id is None
+        and not event.mcp_meta
+        and bool(extract_owner_text(event.text))
+        for event in events
+    )
+
+
+def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime]], list[str]]:
+    start = state.scanned_count if state.scanned_count <= len(events) else 0
+    seen = set(state.seen_uuids)
+    found: list[tuple[str, datetime]] = []
+    new_uuids: list[str] = []
+    for event in events[start:]:
+        uuid = str(event.meta.uuid)
+        if uuid in seen:
+            continue
+        raw = ""
+        if (
+            isinstance(event, AttachmentEvent)
+            and not event.meta.is_sidechain
+            and isinstance(event.detail, QueuedCommand)
+            and event.detail.origin == "human"
+            and event.detail.command_mode in (None, "prompt")
+        ):
+            raw = event.detail.prompt or ""
+        elif (
+            isinstance(event, UserEvent)
+            and event.prompt_source == "queued"
+            and not event.meta.is_meta
+            and not event.meta.is_sidechain
+            and not event.meta.is_compact_summary
+            and not event.is_agent_injected
+            and event.source_tool_use_id is None
+            and not event.mcp_meta
+        ):
+            raw = event.text
+        else:
+            continue
+        seen.add(uuid)
+        new_uuids.append(uuid)
+        if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
+            found.append((cleaned, event.meta.timestamp))
+    return found, new_uuids
+
+
+def is_chat_order(evt: BaseHookEvent, text: str) -> bool:
+    match (decision := evt.decide(text[:LLM_INPUT_CAP], {"order": CHAT_ORDER_QUESTION})) and decision.answers["order"]:
+        case BinaryAnswer(p_yes=p_yes):
+            return p_yes >= CHAT_ORDER_FLOOR
+    return False
+
+
+def _local_timestamp(at: datetime) -> str:
+    local = at.astimezone()
+    zone = local.strftime("%Z") or local.strftime("%z")
+    return f"{local:%Y-%m-%d %H:%M} {zone}"
+
+
+def chat_order_body(text: str, at: datetime) -> str:
+    return f"{text}\nTime: {_local_timestamp(at)}"
+
+
+def chat_order_title(text: str, at: datetime) -> str:
+    return clamp_title(f"{_local_timestamp(at)}, chat: {' '.join(text.split())}")
+
+
+def _normalize_chat_order(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _chat_order_notice(added: list[str], updated: list[str]) -> str:
+    def fmt(ids: list[str]) -> str:
+        return ", ".join(f"`{short_id(aid)}`" for aid in ids)
+
+    if added and updated:
+        return f"Recorded cc-notes answers {fmt(added)}; updated {fmt(updated)}."
+    if added:
+        noun = "answer" if len(added) == 1 else "answers"
+        return f"Recorded cc-notes {noun} {fmt(added)}."
+    noun = "answer" if len(updated) == 1 else "answers"
+    return f"Updated cc-notes {noun} {fmt(updated)}."
+
+
+def _record_chat_order(
+    evt: BaseHookEvent,
+    text: str,
+    at: datetime,
+    anchors: list[str] | None,
+) -> tuple[str, bool, list[str] | None] | None:
+    normalized = _normalize_chat_order(text)
+    cutoff = at - CHAT_ORDER_DEDUP_WINDOW
+    with evt.ctx.s[ChatOrderState].mutate() as state:
+        state.recent = [r for r in state.recent if datetime.fromisoformat(r.recorded_at) >= cutoff]
+        match = next(
+            (
+                r
+                for r in reversed(state.recent)
+                if r.normalized == normalized and abs(at - datetime.fromisoformat(r.recorded_at)) <= CHAT_ORDER_DEDUP_WINDOW
+            ),
+            None,
+        )
+    body = chat_order_body(text, at)
+    title = chat_order_title(text, at)
+    if match is not None:
+        if run_cc_notes(evt, "answer", "edit", match.answer_id, "--json", f"--body={body}") is None:
+            return None
+        with evt.ctx.s[ChatOrderState].mutate() as state:
+            for item in state.recent:
+                if item.answer_id == match.answer_id:
+                    item.recorded_at = at.astimezone(UTC).isoformat()
+        with evt.ctx.s[SessionAnswers].mutate() as answers_state:
+            answers_state.lines[match.answer_id] = answer_line({"id": match.answer_id, "title": title, "body": body})
+            answers_state.owners[match.answer_id] = agent_key(evt)
+        return match.answer_id, True, anchors
+    if anchors is None:
+        anchors = branch_args(evt)
+    flags = [arg for label in CHAT_CAPTURE_LABELS for arg in ("--label", label)]
+    out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, f"--body={body}", "--", title)
+    if not (answer_id := json_field(out, "id")):
+        return None
+    with evt.ctx.s[ChatOrderState].mutate() as state:
+        state.recent.append(
+            RecordedChatOrder(answer_id=answer_id, normalized=normalized, recorded_at=at.astimezone(UTC).isoformat())
+        )
+    remember_answers(evt, [{"id": answer_id, "title": title, "body": body}])
+    return answer_id, False, anchors
+
+
+@on(
+    Event.UserPromptSubmit,
+    only_if=[CcNotesAvailable()],
+    max_fires=None,
+    tests={
+        Input(
+            prompt="ship all of those fixes and merge them",
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={"cc-notes answer add": '{"id":"ord0001aaaa"}', "git rev-parse": "feat/x\n"},
+        ): Warn(pattern=r"Recorded cc-notes answer `ord0001`\."),
+        Input(
+            prompt="what is the current build status?",
+            decide={"order": BinaryAnswer(p_yes=0.05, confidence=0.95)},
+        ): Allow(),
+        Input(
+            prompt="ship all of those fixes and merge them",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    recent=[
+                        RecordedChatOrder(
+                            answer_id="ord0001aaaa",
+                            normalized="ship all of those fixes and merge them",
+                            recorded_at=datetime.now(UTC).isoformat(),
+                        )
+                    ],
+                )
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={"cc-notes answer edit": '{"id":"ord0001aaaa"}'},
+        ): Warn(pattern=r"Updated cc-notes answer `ord0001`\."),
+        Input(
+            prompt="",
+            transcript=[
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": "never force push to main",
+                    },
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={"cc-notes answer add": '{"id":"qud0001aaaa"}', "git rev-parse": "feat/x\n"},
+        ): Warn(pattern=r"Recorded cc-notes answer `qud0001`\."),
+        Input(
+            prompt="",
+            transcript=[
+                {
+                    "type": "user",
+                    "promptSource": "queued",
+                    "message": {"role": "user", "content": "merge once green"},
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={"cc-notes answer add": '{"id":"qud0002aaaa"}', "git rev-parse": "feat/x\n"},
+        ): Warn(pattern=r"Recorded cc-notes answer `qud0002`\."),
+        Input(
+            prompt="",
+            transcript=[
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "peer"},
+                        "prompt": "ship all of those fixes and merge them",
+                    },
+                }
+            ],
+        ): Allow(),
+        Input(prompt='<channel source="plugin:cc-inbox:channel">ship all of those fixes and merge them</channel>'): Allow(),
+        Input(prompt='<cross-session-message from="lane">ship all of those fixes and merge them</cross-session-message>'): Allow(),
+        Input(prompt="<task-notification><status>completed</status><result>ship all of those fixes and merge them</result></task-notification>"): Allow(),
+        Input(prompt="<system-reminder>never merge without approval</system-reminder>"): Allow(),
+        Input(prompt="Stop hook feedback:\nFix the failing test before stopping."): Allow(),
+        Input(prompt="<command-name>/deploy</command-name>\n<command-args>prod</command-args>\nDeploy prod now"): Allow(),
+        Input(prompt="<command-message>deploy</command-message>\n<command-name>/deploy</command-name>"): Allow(),
+        Input(prompt="ship all of those fixes and merge them", env={"CLAUDE_JOB_DIR": "/tmp/job-1"}): Allow(),
+        Input(prompt="ship all of those fixes and merge them", env={"CLAUDE_CODE_CHILD_SESSION": "1"}): Allow(),
+        Input(prompt="ship all of those fixes and merge them", env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}): Allow(),
+        Input(prompt="ship all of those fixes and merge them", agent_id="lane-1"): Allow(),
+        Input(prompt='<pasted_content id="p1">ship all of those fixes and merge them</pasted_content id="p1">'): Allow(),
+        Input(prompt="use ghp_" + "a" * 36 + " and ship it"): Allow(),
+    },
+)
+def record_chat_orders(evt: UserPromptSubmitEvent) -> HookResult | None:
+    if evt.is_subagent or reqenv.is_headless():
+        return None
+    events = evt.ctx.t.events
+    state = evt.ctx.s.load(ChatOrderState)
+    is_launch = (not state.seen_prompt) and _is_agent_launched(evt) and not _has_prior_user_turn(events)
+    queued, new_uuids = _queued_owner_messages(events, state)
+    with evt.ctx.s[ChatOrderState].mutate() as updated:
+        updated.seen_prompt = True
+        updated.scanned_count = len(events)
+        if new_uuids:
+            updated.seen_uuids.extend(new_uuids)
+    candidates: dict[str, tuple[str, datetime]] = {}
+    for text, at in queued:
+        candidates[_normalize_chat_order(text)] = (text, at)
+    if not is_launch:
+        current = extract_owner_text(evt.user_prompt or "")
+        if current and not SECRET_RE.search(current):
+            candidates[_normalize_chat_order(current)] = (current, datetime.now(UTC))
+    if not candidates:
+        return None
+    added: list[str] = []
+    updated_ids: list[str] = []
+    anchors: list[str] | None = None
+    for text, at in candidates.values():
+        if not is_chat_order(evt, text):
+            continue
+        if (recorded := _record_chat_order(evt, text, at, anchors)) is None:
+            continue
+        answer_id, edited, anchors = recorded
+        (updated_ids if edited else added).append(answer_id)
+    if not added and not updated_ids:
+        return None
+    return evt.warn(_chat_order_notice(added, updated_ids))
 
 
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
