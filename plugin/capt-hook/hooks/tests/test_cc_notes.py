@@ -6355,7 +6355,7 @@ def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_p
     t3 = "2026-12-05T16:30:00Z"
     pre_entries = [
         {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Never merge without migration review"}},
-        {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": "Understood."}},
+        {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood."}]}},
         {
             "type": "attachment",
             "timestamp": t2,
@@ -6423,7 +6423,7 @@ def test_compact_owner_orders_skip_a_launched_sessions_brief(monkeypatch, tmp_pa
     def entries() -> list[dict]:
         return [
             {"type": "user", "timestamp": "2026-12-05T16:00:00Z", "message": {"role": "user", "content": "Lane brief: never merge without review"}},
-            {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": "Starting."}},
+            {"type": "assistant", "timestamp": "2026-12-05T16:01:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Starting."}]}},
             {"type": "user", "timestamp": "2026-12-05T16:10:00Z", "message": {"role": "user", "content": "Merge when green"}},
         ]
 
@@ -6455,11 +6455,11 @@ def test_compact_owner_orders_supersession_and_completed(monkeypatch, tmp_path) 
     transcript = fixture_session(
         [
             {"type": "user", "timestamp": t0, "message": {"role": "user", "content": "Fix the typo in README"}},
-            {"type": "assistant", "timestamp": t0, "message": {"role": "assistant", "content": "Fixed the typo in README and committed it."}},
+            {"type": "assistant", "timestamp": t0, "message": {"role": "assistant", "content": [{"type": "text", "text": "Fixed the typo in README and committed it."}]}},
             {"type": "user", "timestamp": t1, "message": {"role": "user", "content": "Always squash PRs"}},
-            {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": "Understood, squashing PRs."}},
+            {"type": "assistant", "timestamp": t1, "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood, squashing PRs."}]}},
             {"type": "user", "timestamp": t2, "message": {"role": "user", "content": "Actually rebase PRs instead of squashing"}},
-            {"type": "assistant", "timestamp": t2, "message": {"role": "assistant", "content": "Got it, will rebase PRs."}},
+            {"type": "assistant", "timestamp": t2, "message": {"role": "assistant", "content": [{"type": "text", "text": "Got it, will rebase PRs."}]}},
         ]
     )
     pre_sync = mock_event("PreCompact", transcript=transcript, session_dir=tmp_path)
