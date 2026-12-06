@@ -6115,6 +6115,7 @@ def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
 
     transcript = fixture_session(
         [
+            {"type": "last-prompt", "lastPrompt": "never force push to main"},
             {
                 "type": "attachment",
                 "attachment": {
