@@ -1,8 +1,8 @@
 # Answers: the user's reply kept with its question
 
-An answer records a user's reply to an `AskUserQuestion` question. With the cc-notes
+An answer records a user's reply to an `AskUserQuestion` or Cursor `AskQuestion` question. With the cc-notes
 capt-hook pack enabled, `record_user_answers` captures it automatically: a background
-`PostToolUse` hook on `AskUserQuestion`, with no fire cap, whose acknowledgement floats on
+`PostToolUse` hook on `AskUserQuestion` / `AskQuestion`, with no fire cap, whose acknowledgement floats on
 the next event rather than holding the tool result. Durable answers carry the user's choices into
 later sessions so the next agent can follow them without asking the same question again.
 
@@ -87,7 +87,7 @@ The capt-hook pack recalls answers at five points:
 
 | Hook | Event | What surfaces |
 |---|---|---|
-| `float_session_answers` | First `UserPromptSubmit`, `max_fires=1` | A digest of the 8 most recently updated live `scope:durable` answers anchored to the current branch |
+| `float_session_answers` | First `UserPromptSubmit`, `max_fires=1` | Up to 8 recent live `scope:durable` answers anchored to the current branch (skipped on trunk), plus one matched answer judged relevant (skipped for launch-template prompts that mostly repeat another session's first prompt) |
 | `stage_prompt_answers` | Every `UserPromptSubmit`, in the background | Nothing directly — a small LLM picks the one unseen branch-anchored durable answer the prompt clearly bears on or would violate, and stages it |
 | `float_prompt_answers` | Every `UserPromptSubmit` | The pick the previous prompt staged, read from session state with no model call |
 | `restore_answers_after_compact` | `SessionStart` with source `compact` | Answers captured or surfaced this session, capped at 30 |

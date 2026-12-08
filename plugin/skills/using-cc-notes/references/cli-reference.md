@@ -314,9 +314,11 @@ names.
 When a `.claude/` directory exists, init registers the cc-notes plugin in
 `.claude/settings.json`, enables the captain-hook plugin (via `uvx capt-hook skills install`,
 the dispatcher that runs every pack's hooks), and enables the cc-notes capt-hook pack (via
-`capt-hook pack add`). When a `.github/` directory exists, it installs the reconcile CI
-workflow. init never creates `.claude/` — it wires Claude Code only when the repo already
-uses it.
+`capt-hook pack add`). When a `.cursor/` directory exists, init registers the `cc-notes` MCP
+server in `.cursor/mcp.json`. When a `.github/` directory exists, it installs the reconcile CI
+workflow. Under `--harness auto` (the default), init never creates `.claude/` or `.cursor/` —
+it wires each harness only when the repo already uses it; pass `--harness claude`,
+`--harness cursor`, or `--harness both` to configure explicitly.
 
 Under jj, `jj git push`/`jj git fetch` bridge only `refs/heads/*` and leave the
 `refs/cc-notes/*` refs behind; the capt-hook pack syncs after each of those commands and
@@ -326,6 +328,7 @@ sweeps anything unpushed at session end. Outside a hook-managed session, run `cc
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--remote <name>` | `origin` | Remote to wire |
+| `--harness <mode>` | `auto` | Which harness to wire: `auto`, `claude`, `cursor`, or `both` |
 | `--ci` | auto | Force-install the reconcile workflow even without a `.github/` directory (installed by default when `.github/` exists); mutually exclusive with `--no-ci` |
 | `--no-ci` | off | Skip the reconcile workflow even when a `.github/` directory exists |
 | `--hook` | off | Also install a git post-merge hook running `cc-notes reconcile` (git-only; skipped by jj, rebase, and server-side squash) |
