@@ -154,37 +154,7 @@ Target Go 1.26+. Full rules live in STYLEGUIDE.md; the build/test loop:
 
 @STYLEGUIDE.md
 
-## General Rules
-
-**Minimal changes.** Stay within scope; fix the issue, then stop.
-
-**Match surrounding code.** Follow the conventions of the file you're in, then the module.
-
-**No defensive coding.** No fallbacks, shims, or backwards-compat layers; no guards against impossible states. If unused, delete it. Crash on the unexpected.
-
-**Search before writing.** Before creating a helper, query the codebase via `ccx code search` (intent) or `ccx code symbol` (a named symbol). Sibling modules and base classes win over re-implementation.
-
-**Code stewardship.** When you touch a file, fix nearby bugs, style violations, and broken tests; don't wave them off as pre-existing or out of scope. Mechanical lint noise is the exception (see § Mechanical linting).
-
-**Observe, don't infer.** Inspect actual data — read fixtures, dump objects, run the code — before reasoning from assumption.
-
-**Don't use external failures as an excuse to stop.** API quota, rate-limit, and outage errors rarely block the whole task; trace the catch sites and confirm a failure actually stops you before claiming it does.
-
-**Verify before asserting.** Don't report something as working, fixed, blocked, or impossible until you've checked — run it, read the output, reproduce the failure. "It should work" is not "it works."
-
-**Reproduce before fixing.** When something breaks, isolate the smallest failing case before editing or re-running. Re-running the whole command while changing code between runs hides the root cause; narrow to the one failing call, payload, or test first.
-
-**Research after repeated failure.** After ~2 failed approaches, stop guessing and gather evidence — search the web, read the docs and source — before a third attempt.
-
-**Get a second opinion on a plateau.** On a debugging plateau (2 failed attempts before a 3rd), a non-trivial architectural decision, or algorithmic/security-sensitive code, get an outside check (e.g. `/codex`) before committing to the approach.
-
-**Don't contort code to satisfy a checker.** The type checker and linter serve the code, not the other way around. Don't reshape a data model, widen a type, or bolt on a `cast(...)` / narrowing-only `assert isinstance(...)` / blanket ignore just to silence a diagnostic. If a clean fix isn't obvious, leave the diagnostic — a visible diagnostic is preferable to scar tissue. (Most checker noise isn't worth acting on at all; act only when it flags a real bug.)
-
-**Mechanical linting.** `gofmt` and `go vet` own formatting and mechanical issues (plus `golangci-lint` if a config lands). Run them before committing; fix only what needs human judgment. When reviewing code, don't flag mechanical lint violations (formatting, import order) — tooling owns them.
-
-**Testing.** Go tests live next to the code as `*_test.go`; run `go test -race -count=1 ./...` from the repo root. Table-driven with named cases, strict assertions against specific expected values. Git is not a mock boundary — tests that need a repository run real `git init` in `t.TempDir()` and operate on the real object database; mock only true externals (network, clock).
-
-**Writing docs.** When writing or revising docs, a README, a tutorial, a how-to, or reference, use the `writing-docs` skill (Diataxis modes, voice rules, and runnable code-sample rules) and run `slop-cop check <file> --lang=markdown` before you finish.
+**Writing docs.** Use the `writing-docs` skill when authoring or revising user-facing docs and run `slop-cop check <file> --lang=markdown` before finishing.
 
 **Version control.** This repo is a colocated `jj` repo over git — prefer `jj` (`jj describe` / `jj commit`, `jj git push`) over raw `git` for day-to-day work. Commits stay atomic and scoped: one logical change each. For the routine commit, push, and watch-CI cycle, `ccx vcs ship -m "<msg>"` runs the whole dance in one call — a jj-aware commit, the push, and a watch over every workflow run on the pushed commit, with a per-run report and failure logs — instead of the three-to-six Bash calls by hand. A working copy shared with a concurrent session is no reason to bypass ship: `ccx vcs ship -m "<msg>" <paths...>` commits only your paths and leaves the rest of `@` untouched. A single file mixing your hunks with a concurrent session's is no reason either: `ccx vcs hunks <file>` lists each pending hunk as a `file:A-B#hash` ref, and `ccx vcs ship --skip-hunk <ref>` commits around the foreign one — the partial commit is cut through jj's diff-editor protocol (git: a temp index), never by rewriting the file on disk. Ship also runs the repo's prek commit hooks (`uvx prek`) before committing. Auto-fixes are folded into the commit and a finding is reported without stopping it, because CI grades the result. A golangci-lint hook that gave no verdict (another run held its lock, a timeout, a load failure) stops the ship with nothing committed, and so does a failed `public-names`, the hook that refuses a teammate's name on a line a commit adds to a public repository. Before any commit, push or `gh` call, ship also runs `public-pr-body` over each `--pr-body-file`, which refuses a teammate's name, a picture outside a `demo-` or `public-` path or a private repository's PR in a public repository's body, and stops when it fails. `--no-verify` skips every one of these gates. Hunk-scoped ships skip it too and report a `hooks hunk-skip` segment, since a partial selection can't be verified externally. The hooks run once per ship: a commit ship has already hooked itself carries `--no-verify`, so git's `pre-commit` hook doesn't re-run them through prek's unstaged-stash path, which restores from the current index rather than a pinned tree and reports a failed restore only on stderr. A repo ship didn't hook keeps its own git hooks — no prek config, no `uvx`, a jj repo with no `.git`, a hunk selection, or a config declaring a `commit-msg`/`prepare-commit-msg` stage that `prek run --files` never reaches. Where the commit goes resolves before the commit forms, so a refusal — a detached HEAD, an ambiguous trunk — leaves the working copy exactly as it was: parked on a non-trunk bookmark ship appends to it and names it in the report, on trunk it appends in your own repositories and starts a branch named from the commit subject when GitHub says the repository is someone else's, and `--branch <name>` (jj alias `--bookmark`) or `--new-branch[=<name>]` targets a different branch explicitly. Ship also refuses an empty working copy (`nothing to commit — did a prior ship already land <sha>?`), so a double-run cuts no empty duplicate — a no-diff merge or a conflicted `@` still commits. Drop to the manual `jj` steps when ship still doesn't fit, like a multi-commit split. An updated remote is not one of those cases: ship fetches first and rebases the stack onto the target itself — on plain-git repos too, autostashing uncommitted work — rolling back and reporting a rebase that would conflict, and a push rejected because origin advanced again mid-ship re-fetches, re-rebases, and retries (up to 3 attempts) before failing with the manual steps. A rejected `--amend` push is the exception: ship refuses rather than force-retrying over the concurrent push. The manual recovery — `jj git fetch` then `jj rebase` (your in-flight `@` rides along untouched) — remains for non-ship flows and for resolving a conflicted rebase ship refused; never `git stash` or a worktree + cherry-pick dance.
 
