@@ -6,7 +6,7 @@ from captain_hook import Event, SessionStartEvent, on
 
 from .common import cc_notes_installed, run_cc_notes
 
-MIN_VERSION = (0, 55, 0)
+MIN_VERSION = (0, 81, 0)
 INSTALL_URL = "https://raw.githubusercontent.com/yasyf/cc-notes/main/scripts/install.sh"
 _VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 

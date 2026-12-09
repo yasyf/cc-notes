@@ -4300,7 +4300,7 @@ def test_bootstrap_upgrades_when_stale(monkeypatch, tmp_path) -> None:
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
         calls.append(tuple(args))
-        return "0.54.0 (old)" if args == ["cc-notes", "version"] else ""
+        return "0.80.1 (old)" if args == ["cc-notes", "version"] else ""
 
     evt = mock_event("SessionStart", source="startup", session_dir=tmp_path)
     monkeypatch.setattr(evt.ctx, "call_cli", cli)
@@ -4321,7 +4321,7 @@ def test_bootstrap_noop_when_current(monkeypatch, tmp_path) -> None:
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
         calls.append(tuple(args))
-        return "0.55.0 (cur)" if args == ["cc-notes", "version"] else ""
+        return "0.81.0 (cur)" if args == ["cc-notes", "version"] else ""
 
     evt = mock_event("SessionStart", source="startup", session_dir=tmp_path)
     monkeypatch.setattr(evt.ctx, "call_cli", cli)
@@ -6897,15 +6897,15 @@ def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dic
 
 
 def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tmp_path) -> None:
-    """Every open row restores on one line; a done row hides itself and the answers it settles, and the rest of his answers stay."""
+    """Every open row restores on one line; a done row hides itself and the answers it settles, a short token settles none, and the rest of his answers stay."""
     rows = [
         {"key": "reply-speed", "item": "make side chat replies fast", "words": "Dec 9 00:20 PT: \"test both\"", "owner": "side-chat", "done": "a reply in under 30 s, measured"},
-        {"key": "ci-checks", "item": "remove the checks", "status": "done", "answers": "set0001, other99"},
+        {"key": "ci-checks", "item": "remove the checks", "status": "done", "answers": "5e70001, a"},
         {"key": "audit", "item": "missed-orders audit", "status": "blocked", "owner": "audit"},
     ]
     answers = [
-        owner_answer("set0001aaaa", body="get rid of all that", updated_at="2026-12-09T08:00:00Z"),
-        owner_answer("opn0001bbbb", body="test both", updated_at="2026-12-09T08:20:00Z"),
+        owner_answer("5e70001aaaa", body="get rid of all that", updated_at="2026-12-09T08:00:00Z"),
+        owner_answer("abc0001bbbb", body="test both", updated_at="2026-12-09T08:20:00Z"),
     ]
     result = restore_after_compact(commitments_event(monkeypatch, tmp_path, rows, answers))
     lines = result.message.split("\n") if result else []
@@ -6919,7 +6919,7 @@ def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tm
             'reply-speed [open] make side chat replies fast | words: Dec 9 00:20 PT: "test both" | owner: side-chat | done when: a reply in under 30 s, measured',
             "audit [blocked] missed-orders audit | owner: audit",
             "",
-            "opn0001 2026-12-09 00:20 PST test both",
+            "abc0001 2026-12-09 00:20 PST test both",
             "```",
         ],
         repr(lines),
