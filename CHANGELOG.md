@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Answer reads work again right after an upgrade.** Since 0.80.1, `answer match`, `answer show`, `answer list --label`, `status`, `relevant` and `answer add` failed with "run cc-notes reindex" on any index an older release wrote. Now the first read after an upgrade builds the new answer index itself.
+
 ### Added
 
 - **A session's promises and delegations survive compaction.** `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` records one in the session's own commitments ledger (labelled `session:<id>`, local, created on first use), and `--field status=done --field answers=<ids>` closes it. After a compaction the restore lists every open row on one line, ahead of the owner's answers, and every root session start names the call.
