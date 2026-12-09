@@ -72,6 +72,7 @@ from hooks.common import (
     entry_payload,
     filter_drifted,
     in_cc_pool_memory,
+    keep_session_answers,
     local_timestamp,
     MAX_TITLE_BYTES,
     MCP_TOOL_PREFIX,
@@ -90,6 +91,7 @@ from hooks.common import (
     render_steal_line,
     render_task_line,
     run_cc_notes,
+    seen_answer_ids,
     SessionAnswers,
     stale_leases,
     status_tasks,
@@ -5081,8 +5083,8 @@ def test_branch_answers_scope_the_floats_to_the_current_branch(monkeypatch, tmp_
     check("branch scope: a picked id outside the candidates floats nothing", float_prompt_answers(prompt_event(monkeypatch, tmp_path / "prompt", rows)) is None)
 
 
-def prompt_named_answer(prompt: str) -> tuple[str, ...]:
-    return ("answer", "match", "--json", "--label", "scope:durable", "--", prompt)
+def names_prompt(args: list[str], prompt: str) -> bool:
+    return [a for a in args[1:] if a != "--nearest"] == ["answer", "match", "--json", "--label", "scope:durable", "--", prompt]
 
 
 def test_a_ruling_with_no_anchor_floats_on_the_first_prompt_that_names_its_topic(monkeypatch, tmp_path) -> None:
@@ -5091,7 +5093,7 @@ def test_a_ruling_with_no_anchor_floats_on_the_first_prompt_that_names_its_topic
     ruling = durable_answer("ff7fca1aaaa", title="Do we chase Akamai edge 403s (GSK or any tenant proxy) at all, ever?", body="No. Never a lane, a read, a report, a line to him.")
     evt = prompt_event(monkeypatch, tmp_path, [durable_answer("auth001aaaa", title="Session store?", body="Redis")], prompt=prompt)
     listed = evt.ctx.call_cli
-    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps([ruling]) if tuple(args[1:]) == prompt_named_answer(prompt) else listed(args, **kw))
+    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps([ruling]) if names_prompt(args, prompt) else listed(args, **kw))
     monkeypatch.setattr(evt.ctx, "decide", stub_decide({"answer": label("ff7fca1aaaa")}))
     digest = float_session_answers(evt)
     message = digest.message or "" if digest else ""
@@ -5102,7 +5104,7 @@ def test_a_ruling_with_no_anchor_floats_on_the_first_prompt_that_names_its_topic
 def named_prompt_event(monkeypatch, tmp_path, prompt: str, named: list[dict], **kw):
     evt = prompt_event(monkeypatch, tmp_path, [durable_answer("auth001aaaa", title="Session store?", body="Redis")], prompt=prompt, **kw)
     listed = evt.ctx.call_cli
-    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps(named) if tuple(args[1:]) == prompt_named_answer(prompt) else listed(args, **kw))
+    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps(named) if names_prompt(args, prompt) else listed(args, **kw))
     return evt
 
 
@@ -5182,7 +5184,7 @@ def test_a_ruling_the_prompt_names_reaches_the_prompt_pick(monkeypatch, tmp_path
     evt = prompt_event(monkeypatch, tmp_path, [durable_answer("auth001aaaa", title="Session store?", body="Redis")], prompt=prompt)
     listed = evt.ctx.call_cli
     ruling = durable_answer("ff7fca1aaaa", title="Do we chase Akamai edge 403s?", body="No.")
-    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps([ruling]) if tuple(args[1:]) == prompt_named_answer(prompt) else listed(args, **kw))
+    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **kw: json.dumps([ruling]) if names_prompt(args, prompt) else listed(args, **kw))
     asked: list[tuple[object, dict]] = []
     monkeypatch.setattr(evt.ctx, "decide", stub_decide(PICK_NONE, asked))
     stage_prompt_answers(evt)
@@ -5202,6 +5204,14 @@ def test_branch_answers_float_nothing_on_a_detached_head(monkeypatch, tmp_path) 
     check("detached: nothing floats", float_prompt_answers(prompt_event(monkeypatch, tmp_path / "prompt", rows, branch="HEAD\n")) is None)
 
 
+def test_a_recorded_answer_stays_unseen_for_the_prompt_pick(monkeypatch, tmp_path) -> None:
+    """Recording an answer keeps it for compaction but never marks it seen, so a later prompt it bears on can still float it."""
+    evt = prompt_event(monkeypatch, tmp_path, [])
+    keep_session_answers(evt, [durable_answer("ord0001aaaa", title="2026-12-08 21:55 PST, chat: keep the slower option", body="keep the slower option")])
+    check("recorded: not seen", "ord0001aaaa" not in seen_answer_ids(evt), repr(seen_answer_ids(evt)))
+    check("recorded: kept for compaction", "ord0001aaaa" in evt.ctx.s.load(SessionAnswers).lines)
+
+
 def test_stage_prompt_answers_floats_on_the_next_prompt(monkeypatch, tmp_path) -> None:
     """A prompt's background pick floats on the next prompt, once, and never on the prompt that picked it."""
     rows = [durable_answer("auth001aaaa", title="Session store?", body="Redis"), durable_answer("ui00001bbbb", title="Button color?", body="Blue")]
@@ -5214,7 +5224,7 @@ def test_stage_prompt_answers_floats_on_the_next_prompt(monkeypatch, tmp_path) -
     result = float_prompt_answers(evt)
     check("prompt answers: warns", result is not None and result.action is Action.warn, repr(result))
     if result and result.message:
-        check("prompt answers: only the picked answer, title only", result.message.split("\n")[1:] == ["auth001 Session store?"], result.message)
+        check("prompt answers: only the picked answer, with his words", result.message.split("\n")[1:] == ["auth001 2026-09-14 17:00 PDT Session store? → Redis"], result.message)
     check("prompt answers: a staged pick floats once", float_prompt_answers(prompt_event(monkeypatch, tmp_path, rows)) is None)
 
     again = prompt_event(monkeypatch, tmp_path, rows)

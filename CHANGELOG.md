@@ -6,6 +6,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A floated answer now shows what the owner decided.** The prompt pick
+  floated only an answer's title, which for an `AskUserQuestion` answer is the
+  question, so "Raise the line budget?" arrived without his yes or no. It now
+  shows `<id> <time> <question> → <answer>`.
+- **An answer recorded this session can float again.** Recording an owner's
+  chat order or `AskUserQuestion` answer marked it seen, and the prompt pick
+  skips seen answers, so the session that recorded a ruling could never be
+  reminded of it. Recording now keeps it for compaction without marking it seen.
+- **The prompt pick reaches answers that share one rare word with the
+  prompt.** It matches with `answer match --nearest`, since the model pick
+  already filters what floats.
+
 ### Added
 - **The owner's closest recorded answers ride along with a relay.** When a
   root session sends a `SendMessage`, asks with `AskUserQuestion`, steers or

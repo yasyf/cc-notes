@@ -45,14 +45,15 @@ from .common import (
     fit_lines,
     flat_clip,
     json_field,
+    keep_session_answers,
     local_timestamp,
     normalize_owner_text,
     normalize_question_answer,
     parse_answers,
     queued_owner_raw,
     remember_answer_lines,
-    remember_answers,
     repeats_recent_prompts,
+    ruling_line,
     run_cc_notes,
     seen_answer_ids,
     short_id,
@@ -358,7 +359,7 @@ def record_user_answers(evt: PostToolUseEvent) -> None:
         return
     with evt.ctx.s[CapturedAnswers].mutate() as state:
         state.ids.update(captured)
-    remember_answers(evt, recorded)
+    keep_session_answers(evt, recorded)
 
 
 def scope_edit(scope: str, verdict: AnswerVerdict | None) -> list[str]:
@@ -403,10 +404,6 @@ def refine_user_answers(evt: PostToolUseEvent) -> None:
         refine_captured_answers(evt)
 
 
-def title_line(answer: dict[str, Any]) -> str:
-    return f"{short_id(answer['id'])} {answer.get('title', '')}"
-
-
 def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]]) -> dict[str, Any] | None:
     asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(fresh, "The prompt bears on none of these answers."))}
     match (decision := evt.decide(text[:LLM_INPUT_CAP], asked)) and decision.answers["answer"]:
@@ -425,13 +422,13 @@ def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
     prompt = evt.user_prompt or ""
     if repeats_recent_prompts(evt, prompt):
         return
-    named = matched_answers(evt, prompt)
+    named = matched_answers(evt, prompt, nearest=True)
     if not (fresh := unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values()))):
         return
     if not (picked := pick_prompt_answer(evt, prompt, fresh)):
         return
     with evt.ctx.s[PromptAnswerPicks].mutate() as state:
-        state.lines[picked["id"]] = title_line(picked)
+        state.lines[picked["id"]] = ruling_line(picked)
 
 
 @on(
@@ -536,7 +533,7 @@ def _record_chat_order(
         state.recent.append(
             RecordedChatOrder(answer_id=answer_id, normalized=normalized, recorded_at=at.astimezone(UTC).isoformat())
         )
-    remember_answers(evt, [{"id": answer_id, "title": title, "body": body}])
+    keep_session_answers(evt, [{"id": answer_id, "title": title, "body": body}])
     return answer_id, False, anchors
 
 

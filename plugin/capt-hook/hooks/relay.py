@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from pathlib import Path
-from typing import Any
-from zoneinfo import ZoneInfo
 
 from captain_hook import (
     Allow,
@@ -22,19 +19,13 @@ from captain_hook import (
 
 from .common import (
     LLM_INPUT_CAP,
-    answer_question,
-    answer_text,
     cc_notes_search_path,
-    flat_clip,
     parse_answers,
-    short_id,
+    ruling_line,
 )
 
 RELAY_MATCH_LIMIT = 3
 RELAY_MATCH_TIMEOUT = 2
-RELAY_QUESTION_CAP = 160
-RELAY_WORDS_CAP = 240
-PACIFIC = ZoneInfo("America/Los_Angeles")
 RELAY_HEADER = (
     "Before relaying what the owner wants, check his recorded answers closest to this message and pass on his words, "
     "never your framing. `cc-notes answer show <id>` reads one:"
@@ -77,14 +68,6 @@ def relayed_text(evt: BaseHookEvent) -> str:
         return evt.command.raw
     path = (call.cwd or Path(evt.cwd)) / call.args[1]
     return path.read_text(errors="replace") if path.is_file() else evt.command.raw
-
-
-def ruling_line(answer: dict[str, Any]) -> str:
-    body = answer.get("body", "")
-    said = next((line.removeprefix("Time: ") for line in body.split("\n") if line.startswith("Time: ")), None)
-    when = said or f"{datetime.fromisoformat(answer['updated_at']).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}"
-    asked = "" if "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RELAY_QUESTION_CAP)} → "
-    return f"{short_id(answer['id'])} {when} {asked}{flat_clip(answer_text(answer), RELAY_WORDS_CAP)}"
 
 
 @on(
