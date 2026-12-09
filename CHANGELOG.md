@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+
+- **The relay considers every durable answer, not only hook-captured ones.** It matched only answers labelled `from:owner`, which half of the durable answers lack: every order or card tap a session records by hand. It now ranks all live `scope:durable` answers, and Jev still decides which ones it shows.
 - **A relay shows only the owner's answers that bear on the message, or
   nothing.** The relay showed the three nearest lexical matches, which were
   unrelated nine times in ten. It now pulls the ten nearest and asks Jev, once
