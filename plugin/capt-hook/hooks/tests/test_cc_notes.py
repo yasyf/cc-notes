@@ -50,6 +50,8 @@ from hooks.answers import (
     CapturedAnswers,
     NO_ANSWER_OPTION,
     PROMPT_ANSWER_INSTRUCTIONS,
+    PROMPT_PICK_POOL,
+    RANK_ANSWER_INSTRUCTIONS,
     RetrievalText,
     SupersedeTriage,
     SupersedeVerdict,
@@ -214,7 +216,7 @@ from captain_hook.dispatch import format_output
 from captain_hook.testing.helpers import fixture_session, mock_event, mock_session_start_event, mock_tool_event
 from captain_hook.types import Action, Event
 from captain_hook.util import reqenv
-from spawnllm import BinaryAnswer, Decision, LabelAnswer, Provider, Refused
+from spawnllm import BinaryAnswer, Decision, Label, LabelAnswer, Provider, Refused
 
 FAILURES: list[str] = []
 
@@ -1138,9 +1140,17 @@ def stub_decide(answers: dict[str, object] | None, asked: list[tuple[object, dic
             asked.append((state, dict(questions)))
         if answers is None:
             raise TimeoutError("stubbed decision timeout")
-        return Decision({qid: answers[qid] for qid in questions if qid in answers}, provider.model, 0, 0.0)
+        return Decision({qid: over_options(answers[qid], questions[qid]) for qid in questions if qid in answers}, provider.model, 0, 0.0)
 
     return _decide
+
+
+def over_options(answer: object, question: object) -> object:
+    match answer, question:
+        case LabelAnswer(choice=choice, probabilities=given, confidence=confidence), Label(options=options) if len(options) > len(given):
+            rest = (1 - sum(given.values())) / (len(options) - len(given))
+            return LabelAnswer(choice=choice, probabilities={option: given.get(option, rest) for option in options}, confidence=confidence)
+    return answer
 
 
 def offered(asked: list[tuple[object, dict]], qid: str) -> dict[str, str | None]:
@@ -5163,7 +5173,7 @@ def test_branch_answers_scope_the_floats_to_the_current_branch(monkeypatch, tmp_
 
 
 def names_prompt(args: list[str], prompt: str) -> bool:
-    return args[1:] == ["answer", "match", "--json", "--label", "scope:durable", "--", prompt]
+    return args[1:] == ["answer", "match", "--json", "--label", "scope:durable", "--limit", str(common.ANSWER_MATCH_LIMIT), "--", prompt]
 
 
 def test_a_ruling_with_no_anchor_floats_on_the_first_prompt_that_names_its_topic(monkeypatch, tmp_path) -> None:
@@ -7959,6 +7969,56 @@ def test_answer_options_uses_retrieval_text_and_hydrates_ccx_pool(monkeypatch, t
         == ["Clean BM25 retrieval text.", "Hydrated dense retrieval text.", "Already clean dense text."]
         and sum(1 for c in cli_calls if "show" in c) == 1,
         repr((pooled, cli_calls)),
+    )
+
+
+def test_prompt_pick_sees_only_the_reranked_top(monkeypatch, tmp_path) -> None:
+    answers = [durable_answer(f"rank{i:03d}aaaa", title=f"Which rule {i}?", body=f"rule body {i}") for i in range(PROMPT_PICK_POOL + 3)]
+    ranked = [a["id"] for a in reversed(answers)]
+    asked: list[dict] = []
+
+    def _decide(state, questions, *, provider, timeout):
+        asked.append(dict(questions))
+        if NO_ANSWER in questions["answer"].options:
+            return Decision({"answer": LabelAnswer(choice=ranked[1], probabilities={ranked[1]: 0.9}, confidence=0.9)}, "stub", 0, 0.0)
+        probabilities = {aid: 1 - i / 100 for i, aid in enumerate(ranked)}
+        return Decision({"answer": LabelAnswer(choice=ranked[0], probabilities=probabilities, confidence=0.9)}, "stub", 0, 0.0)
+
+    evt = prompt_event(monkeypatch, tmp_path / "prompt", answers, prompt="which rule applies?")
+    monkeypatch.setattr(evt.ctx, "decide", _decide)
+    picked = pick_prompt_answer(evt, "which rule applies?", answers)
+    check(
+        "rerank: ranks every candidate, then offers only the top PROMPT_PICK_POOL to the pick",
+        len(asked) == 2
+        and asked[0]["answer"].instructions == RANK_ANSWER_INSTRUCTIONS
+        and set(asked[0]["answer"].options) == {a["id"] for a in answers}
+        and set(asked[1]["answer"].options) == set(ranked[:PROMPT_PICK_POOL]) | {NO_ANSWER},
+        repr(asked),
+    )
+    check("rerank: the pick's choice is returned", picked is not None and picked["id"] == ranked[1], repr(picked))
+
+    few = answers[:PROMPT_PICK_POOL]
+    few_asked: list[tuple[object, dict]] = []
+    few_evt = prompt_event(monkeypatch, tmp_path / "few", few, prompt="which rule applies?")
+    monkeypatch.setattr(few_evt.ctx, "decide", stub_decide(PICK_NONE, few_asked))
+    pick_prompt_answer(few_evt, "which rule applies?", few)
+    check("rerank: a pool within PROMPT_PICK_POOL skips the rank call", len(few_asked) == 1, repr(few_asked))
+
+    failed_asked: list[dict] = []
+
+    def _rank_fails(state, questions, *, provider, timeout):
+        failed_asked.append(dict(questions))
+        if NO_ANSWER in questions["answer"].options:
+            return Decision({"answer": LabelAnswer(choice=NO_ANSWER, probabilities={NO_ANSWER: 0.9}, confidence=0.9)}, "stub", 0, 0.0)
+        raise TimeoutError("stubbed rank timeout")
+
+    failed_evt = prompt_event(monkeypatch, tmp_path / "failed", answers, prompt="which rule applies?")
+    monkeypatch.setattr(failed_evt.ctx, "decide", _rank_fails)
+    pick_prompt_answer(failed_evt, "which rule applies?", answers)
+    check(
+        "rerank: a failed rank call offers the first PROMPT_PICK_POOL candidates",
+        len(failed_asked) == 2 and set(failed_asked[1]["answer"].options) == {a["id"] for a in answers[:PROMPT_PICK_POOL]} | {NO_ANSWER},
+        repr(failed_asked),
     )
 
 
