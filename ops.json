@@ -1,0 +1,1 @@
+{"v":1,"lamport":1,"ops":[{"kind":"create_answer","nonce":"cbf4bea3a5e07bfaafe77c4832466da2","title":"2025-12-31 16:00 PST, chat: nonraise it by 2500","body":"nonraise it by 2500\nTime: 2025-12-31 16:00 PST","tags":["from:owner","source:chat","scope:durable"],"anchors":[{"kind":"branch","value":"feat/x"}]}]}
