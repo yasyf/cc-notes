@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **A relay shows only the owner's answers that bear on the message, or
+  nothing.** The relay showed the three nearest lexical matches, which were
+  unrelated nine times in ten. It now pulls the ten nearest and asks Jev, once
+  per candidate, whether the answer bears on what the message says or decides,
+  and shows up to three it says yes to, most likely first.
 - **A floated answer now shows what the owner decided.** The prompt pick
   floated only an answer's title, which for an `AskUserQuestion` answer is the
   question, so "Raise the line budget?" arrived without his yes or no. It now
