@@ -615,9 +615,8 @@ def queued_owner_raw(event: Any) -> str | None:
 
 
 def answer_option_text(answer: dict[str, Any]) -> str:
-    if retrieval := (answer.get("retrieval_text") or "").strip():
-        return flat_clip(retrieval, OPTION_DESCRIPTION_CAP)
-    return flat_clip(f"{answer_question(answer)} → {answer_text(answer)}", OPTION_DESCRIPTION_CAP)
+    recorded = (answer.get("retrieval_text") or "").strip() or answer_text(answer)
+    return flat_clip(f"Question it settled: {answer_question(answer)} | Recorded answer: {recorded}", OPTION_DESCRIPTION_CAP)
 
 
 def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:

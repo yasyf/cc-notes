@@ -105,11 +105,13 @@ ANSWER_SUPERSEDE_SYSTEM = (
     "otherwise leave supersedes empty. Return one verdict per answer, keyed by its index."
 )
 PROMPT_ANSWER_INSTRUCTIONS = (
-    "The state is a prompt a user just sent a coding agent. Each option other than none is a durable answer the "
-    "user gave to an earlier question on this branch. Pick the answer the agent, acting on this prompt, would have "
-    "to honor because it would make the very decision that answer settled, or would contradict it. Sharing a word, "
-    "a system, or a topic is not enough; status reports, notifications, and progress updates almost never bear on one."
+    "The state is a message just sent to a coding agent. Each option other than none is an answer the user recorded "
+    "earlier, shown as the question it settled next to the recorded answer. Choose the option whose question is the "
+    "very question this message is asking, or the very decision the agent acting on this message is about to make. "
+    "None is an equal choice: choose none when no option's question is that question. An option that shares a word, a "
+    "system, a tool, a PR or a topic with the message but settled a different question is not that question."
 )
+NO_ANSWER_OPTION = "None of these: no option's question is the question this message asks or the decision it is about to make."
 RETRIEVAL_TEXT_SYSTEM = (
     "Rewrite the user's answer into one short, plain, typo-fixed retrieval summary used only for search matching. "
     "Include what was asked or what the user was replying to, then restate the user's answer clearly with typos fixed "
@@ -579,7 +581,7 @@ def refine_user_answers(evt: PostToolUseEvent) -> None:
 
 
 def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]]) -> dict[str, Any] | None:
-    asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(fresh, "The prompt bears on none of these answers."))}
+    asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(fresh, NO_ANSWER_OPTION))}
     match (decision := evt.decide(text[:LLM_INPUT_CAP], asked)) and decision.answers["answer"]:
         case LabelAnswer(choice=choice) if choice != NO_ANSWER:
             return next((a for a in fresh if a["id"] == choice), None)
