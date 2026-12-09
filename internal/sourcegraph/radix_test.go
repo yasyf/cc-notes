@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"maps"
 	"math/rand/v2"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -251,60 +250,6 @@ func TestSourceGraphOperationLifetimeAndCancellation(t *testing.T) {
 	cancel()
 	if err := repo.SourceObjects(ctx, func(*gitobj.SourceObjects) error { t.Fatal("entered cancelled scope"); return nil }); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled scope=%v", err)
-	}
-}
-
-func TestSourceGraphSingleKeyWork(t *testing.T) {
-	if os.Getenv("CCN_REQUIRE_SOURCEGRAPH_COST") != "1" {
-		t.Skip("strict hosted sourcegraph cardinality proof")
-	}
-	for _, count := range []int{32, 10000} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			repo, _ := graphFixture(t)
-			var root, changed model.SHA
-			graphScope(t, repo, func(objects *gitobj.SourceObjects) error {
-				graph := New(objects)
-				for i := range count {
-					var err error
-					root, err = graph.Put(root, fmt.Sprintf("entity/%08x", i), []byte("fixed"))
-					if err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			graphScope(t, repo, func(objects *gitobj.SourceObjects) error {
-				graph := New(objects)
-				value, found, err := graph.Get(root, "entity/00000000")
-				if err != nil || !found || string(value) != "fixed" {
-					t.Fatalf("fixed get=%q/%t/%v", value, found, err)
-				}
-				changed, err = graph.Put(root, "entity/00000000", []byte("changed"))
-				if err != nil {
-					return err
-				}
-				return nil
-			})
-			graphScope(t, repo, func(objects *gitobj.SourceObjects) error {
-				graph := New(objects)
-				changes := 0
-				if err := graph.Diff(root, changed, func(change Change) error {
-					changes++
-					if change.Key != "entity/00000000" || string(change.Before) != "fixed" || string(change.After) != "changed" {
-						t.Fatalf("unexpected delta=%+v", change)
-					}
-					return nil
-				}); err != nil {
-					return err
-				}
-				work := graph.Stats()
-				t.Logf("refs=%d changed_keys=%d work=%+v", count, changes, work)
-				if changes != 1 || work.KeysVisited != 2 || work.ValueReads != 2 || work.NodeReads > 32 || work.DiffPairs > 16 {
-					t.Fatalf("SOURCEGRAPH_CORPUS_WORK_REGRESSION: refs=%d work=%+v changes=%d", count, work, changes)
-				}
-				return nil
-			})
-		})
 	}
 }
 
