@@ -59,6 +59,7 @@ from hooks.approval import CcNotesCli, CcNotesMcp, cc_notes_mcp_tool
 from hooks.deferred import DeferredNotices, float_deferred_notices
 import hooks.common as common
 from hooks.common import (
+    AGENT_LAUNCH_ENV_VARS,
     CC_NOTES_TOOLS,
     mapped_tool,
     CC_NOTES_EXECUTABLES,
@@ -6850,6 +6851,8 @@ def main() -> int:
     subprocess.run(["git", "init", "-q", clean_repo.name], check=True)
     os.environ["CLAUDE_PROJECT_DIR"] = clean_repo.name
     os.environ.pop("FACTORY_PROJECT_DIR", None)
+    for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT"):
+        os.environ.pop(var, None)
 
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
     for fn in tests:
