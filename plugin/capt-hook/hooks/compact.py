@@ -566,7 +566,7 @@ def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> 
 def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     agent = agent_key(evt)
     latest = _latest_compact_summary_uuid(evt)
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+    with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         if agent not in pending.entities:
             pending.entities.append(agent)
         pending.summary_scan[agent] = latest
@@ -691,7 +691,7 @@ def select_compact_owner_orders(evt: PreCompactEvent) -> None:
     current = evt.ctx.s.load(PendingCompactRestore).owner_orders.get(agent)
     gen = current.generation if current is not None else 0
     picks = _select_in_force_orders(evt, _extract_owner_turns(evt.ctx.t.events, skip_launch=is_agent_launched(evt)))
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+    with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         slot = pending.owner_orders.get(agent)
         if slot is not None and slot.generation > gen:
             return
@@ -840,7 +840,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     agent = agent_key(evt)
     summary = _latest_compact_summary(evt)
     summary_uuid = str(summary.meta.uuid) if summary is not None else ""
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+    with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         was_pending_entities = agent in pending.entities
         if was_pending_entities:
             pending.entities.remove(agent)
@@ -876,7 +876,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         sections.append(flagged)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
         sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+    with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         queued = [] if from_session_start else pending.parts.get(agent, [])
         pending.parts[agent] = [*queued, *_restore_parts(sections)]
     return _next_restore_part(evt)
@@ -931,8 +931,8 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
             decide={"error": AssertionError("SessionStart restore must not decide")},
             state=[
                 SessionAnswers(
-                    lines={"old1111aaaa": "old1111 Old", "new2222bbbb": "new2222 New"},
-                    owners={"old1111aaaa": "main", "new2222bbbb": "main"},
+                    lines={"0dd1111aaaa": "0dd1111 Old", "new2222bbbb": "new2222 New"},
+                    owners={"0dd1111aaaa": "main", "new2222bbbb": "main"},
                 ),
                 PendingCompactRestore(
                     owner_orders={
@@ -958,14 +958,14 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
                     {
                         "rows": [
                             {"key": "ship", "fields": {"item": "ship the fix", "words": "Dec 5 10:00 UTC: ship it", "owner": "lane-a", "done": "PR merged"}},
-                            {"key": "clean", "fields": {"item": "clean branch", "status": "done", "answers": "old1111"}},
+                            {"key": "clean", "fields": {"item": "clean branch", "status": "done", "answers": "0dd1111"}},
                         ]
                     }
                 ),
                 "cc-notes answer list": json.dumps(
                     [
                         {
-                            "id": "old1111aaaa",
+                            "id": "0dd1111aaaa",
                             "title": "Older order",
                             "body": "Keep branch clean\nTime: 2026-12-05 10:00 UTC",
                             "tags": ["from:owner", "source:chat", "scope:durable"],
