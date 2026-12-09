@@ -22,21 +22,22 @@ import (
 // call the bound notes method, and render; they hold no store writes of their
 // own.
 type documentSpec[T model.Snapshot] struct {
-	kind          kindSpec[T]
-	noun          string
-	hasWhen       bool
-	appendable    bool
-	bodyRequired  bool
-	searchShort   string
-	addLong       string
-	editLong      string
-	adapter       func() editAdapter
-	newSummaryDTO func(T, string) any
-	newRecordDTO  func(T) any
-	lean          func(T) string
+	kind             kindSpec[T]
+	noun             string
+	hasWhen          bool
+	hasRetrievalText bool
+	appendable       bool
+	bodyRequired     bool
+	searchShort      string
+	addLong          string
+	editLong         string
+	adapter          func() editAdapter
+	newSummaryDTO    func(T, string) any
+	newRecordDTO     func(T) any
+	lean             func(T) string
 
 	resolve   func(ctx context.Context, c *notes.Client, prefix string) (model.EntityID, error)
-	create    func(ctx context.Context, c *notes.Client, title, body, when string, tags []string, anchors notes.AnchorSpec, atts []model.Attachment) (T, bool, error)
+	create    func(ctx context.Context, c *notes.Client, in documentAdd) (T, bool, error)
 	edit      func(ctx context.Context, c *notes.Client, id model.EntityID, in documentEdit) (T, error)
 	verify    func(ctx context.Context, c *notes.Client, id model.EntityID) (T, error)
 	supersede func(ctx context.Context, c *notes.Client, id, by model.EntityID, clearFlag bool) (T, error)
@@ -46,23 +47,23 @@ type documentSpec[T model.Snapshot] struct {
 	search    func(ctx context.Context, c *notes.Client, query string, f notes.SearchFilter) ([]T, error)
 }
 
-// documentEdit is the parsed note or doc edit, projected onto notes.NoteEdit or
-// notes.DocEdit by the per-kind binding. A nil title/body/appendText/when pointer
-// leaves the field untouched; attachments and replaceAttachments split by the
-// --replace flag.
-type documentEdit struct {
-	title, body, appendText, when   *string
-	addTags, rmTags                 []string
-	addAnchors, rmAnchors           notes.AnchorSpec
-	attachments, replaceAttachments []model.Attachment
-	rmAttachments                   []string
+type documentAdd struct {
+	title, body, when, retrievalText string
+	tags                             []string
+	anchors                          notes.AnchorSpec
+	attachments                      []model.Attachment
 }
 
-// isEmpty reports whether the edit sets nothing beyond the --attach files (which
-// the caller counts separately), matching the pre-migration "at least one flag"
-// guard.
+type documentEdit struct {
+	title, body, appendText, when, retrievalText *string
+	addTags, rmTags                              []string
+	addAnchors, rmAnchors                        notes.AnchorSpec
+	attachments, replaceAttachments              []model.Attachment
+	rmAttachments                                []string
+}
+
 func (e documentEdit) isEmpty() bool {
-	return e.title == nil && e.body == nil && e.appendText == nil && e.when == nil &&
+	return e.title == nil && e.body == nil && e.appendText == nil && e.when == nil && e.retrievalText == nil &&
 		len(e.addTags) == 0 && len(e.rmTags) == 0 &&
 		anchorSpecEmpty(e.addAnchors) && anchorSpecEmpty(e.rmAnchors) &&
 		len(e.rmAttachments) == 0
@@ -79,7 +80,7 @@ func anchorSpecEmpty(s notes.AnchorSpec) bool {
 // body never runs auto-install. A fresh entity is born verified against HEAD, and
 // a dedupe hit re-verifies the reused survivor.
 func (spec documentSpec[T]) addVerb() *cobra.Command {
-	var body, when string
+	var body, when, retrievalText string
 	var labels, attach []string
 	var anchors anchorSets
 	var jsonOut, checkout, apply, abort bool
@@ -141,7 +142,10 @@ func (spec documentSpec[T]) addVerb() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ent, reused, err := spec.create(ctx, c, args[0], text, when, labels, anchorSetsSpec(anchors), atts)
+			ent, reused, err := spec.create(ctx, c, documentAdd{
+				title: args[0], body: text, when: when, retrievalText: retrievalText,
+				tags: labels, anchors: anchorSetsSpec(anchors), attachments: atts,
+			})
 			if err != nil {
 				return err
 			}
@@ -156,6 +160,9 @@ func (spec documentSpec[T]) addVerb() *cobra.Command {
 	if spec.hasWhen {
 		flags.StringVar(&when, "when", "", "free-text read-this-when trigger")
 	}
+	if spec.hasRetrievalText {
+		flags.StringVar(&retrievalText, "retrieval-text", "", "typo-fixed restatement of the question and answer for matching")
+	}
 	flags.StringArrayVar(&attach, "attach", nil, "attach a file's content via git-lfs (repeatable; uploads on sync)")
 	bindAddLabels(cmd, &labels)
 	anchors.bind(flags)
@@ -169,7 +176,7 @@ func (spec documentSpec[T]) addVerb() *cobra.Command {
 // editVerb builds "edit ID": mutate the entity by flags via notes.Client, or as a
 // checked-out file. At least one mutation is required.
 func (spec documentSpec[T]) editVerb() *cobra.Command {
-	var title, body, appendText, when string
+	var title, body, appendText, when, retrievalText string
 	var rmAttachments, attach []string
 	var labels labelEdits
 	var anchors anchorEdits
@@ -220,6 +227,9 @@ func (spec documentSpec[T]) editVerb() *cobra.Command {
 			if spec.hasWhen && cmd.Flags().Changed("when") {
 				in.when = &when
 			}
+			if spec.hasRetrievalText && cmd.Flags().Changed("retrieval-text") {
+				in.retrievalText = &retrievalText
+			}
 			in.addTags, in.rmTags = labels.add, labels.rm
 			in.addAnchors = notes.AnchorSpec{Commits: anchors.addCommits, Paths: anchors.addPaths, Dirs: anchors.addDirs, Branches: anchors.addBranches}
 			in.rmAnchors = notes.AnchorSpec{Commits: anchors.rmCommits, Paths: anchors.rmPaths, Dirs: anchors.rmDirs, Branches: anchors.rmBranches}
@@ -262,6 +272,9 @@ func (spec documentSpec[T]) editVerb() *cobra.Command {
 	}
 	if spec.hasWhen {
 		flags.StringVar(&when, "when", "", "new read-this-when trigger")
+	}
+	if spec.hasRetrievalText {
+		flags.StringVar(&retrievalText, "retrieval-text", "", "new typo-fixed restatement of the question and answer for matching")
 	}
 	flags.StringArrayVar(&attach, "attach", nil, "attach a file's content via git-lfs (repeatable; uploads on sync)")
 	flags.BoolVar(&replace, "replace", false, "allow --attach to overwrite a live attachment with the same name")
@@ -559,8 +572,8 @@ var noteDocument = documentSpec[model.Note]{
 	resolve: func(ctx context.Context, c *notes.Client, prefix string) (model.EntityID, error) {
 		return c.ResolveNote(ctx, prefix)
 	},
-	create: func(ctx context.Context, c *notes.Client, title, body, _ string, tags []string, anchors notes.AnchorSpec, atts []model.Attachment) (model.Note, bool, error) {
-		return c.CreateNote(ctx, notes.NoteSpec{Title: title, Body: body, Tags: tags, Anchors: anchors, Attachments: atts})
+	create: func(ctx context.Context, c *notes.Client, in documentAdd) (model.Note, bool, error) {
+		return c.CreateNote(ctx, notes.NoteSpec{Title: in.title, Body: in.body, Tags: in.tags, Anchors: in.anchors, Attachments: in.attachments})
 	},
 	edit: func(ctx context.Context, c *notes.Client, id model.EntityID, in documentEdit) (model.Note, error) {
 		return c.EditNote(ctx, id, notes.NoteEdit{
@@ -628,8 +641,8 @@ var docDocument = documentSpec[model.Doc]{
 	resolve: func(ctx context.Context, c *notes.Client, prefix string) (model.EntityID, error) {
 		return c.ResolveDoc(ctx, prefix)
 	},
-	create: func(ctx context.Context, c *notes.Client, title, body, when string, tags []string, anchors notes.AnchorSpec, atts []model.Attachment) (model.Doc, bool, error) {
-		return c.CreateDoc(ctx, notes.DocSpec{Title: title, Body: body, When: when, Tags: tags, Anchors: anchors, Attachments: atts})
+	create: func(ctx context.Context, c *notes.Client, in documentAdd) (model.Doc, bool, error) {
+		return c.CreateDoc(ctx, notes.DocSpec{Title: in.title, Body: in.body, When: in.when, Tags: in.tags, Anchors: in.anchors, Attachments: in.attachments})
 	},
 	edit: func(ctx context.Context, c *notes.Client, id model.EntityID, in documentEdit) (model.Doc, error) {
 		return c.EditDoc(ctx, id, notes.DocEdit{

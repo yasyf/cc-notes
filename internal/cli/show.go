@@ -162,7 +162,7 @@ func showAnswer(cmd *cobra.Command, s *store.Store, c *notes.Client, prefix stri
 	if jsonOut {
 		return printJSON(cmd.OutOrStdout(), newAnswerDTO(answer, string(verdict), supersedes, liveHead, atts))
 	}
-	_, err = fmt.Fprint(cmd.OutOrStdout(), renderNoteShow(model.Note(answer), string(verdict), supersedes, atts))
+	_, err = fmt.Fprint(cmd.OutOrStdout(), renderAnswerShow(answer, string(verdict), supersedes, atts))
 	return err
 }
 

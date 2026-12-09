@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,26 +16,36 @@ from captain_hook import (
     Event,
     HookResult,
     Input,
+    Or,
     PostToolUseEvent,
     Prompt,
     Tool,
     UserPromptSubmitEvent,
     on,
 )
+from captain_hook.snapshots.client import EvidenceIncomplete
 from captain_hook.util import reqenv
+from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
 from pydantic import BaseModel, Field
-from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
+from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer, extract_sync
 
 from .common import (
+    CC_NOTES_EXECUTABLES,
     LLM_INPUT_CAP,
     NO_ANSWER,
     PROMPT_ANSWER_BUDGET,
     SECRET_RE,
-    agent_key,
-    answer_line,
-    answer_options,
-    branch_answers,
     CcNotesAvailable,
+    CcNotesMcpTool,
+    SessionAnswers,
+    agent_key,
+    answer_body_text,
+    answer_line,
+    answer_notes,
+    answer_options,
+    answer_question,
+    branch_answers,
+    cc_notes_mcp_tool,
     clamp_title,
     current_branch,
     durable_answers,
@@ -54,12 +65,13 @@ from .common import (
     ruling_line,
     run_cc_notes,
     seen_answer_ids,
-    SessionAnswers,
     short_id,
+    tool_output,
     unseen_answers,
     utf8_len,
 )
 from .deferred import defer
+from .workflow import CommandFamily, invocation
 
 MAX_ANSWER_PATHS = 10
 RECENT_ANSWER_LIMIT = 100
@@ -69,6 +81,8 @@ CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
 CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
+RETRIEVAL_TEXT_TIMEOUT = 30
+REPLIED_TO_CAP = 1200
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
 
@@ -94,6 +108,15 @@ PROMPT_ANSWER_INSTRUCTIONS = (
     "to honor because it would make the very decision that answer settled, or would contradict it. Sharing a word, "
     "a system, or a topic is not enough; status reports, notifications, and progress updates almost never bear on one."
 )
+RETRIEVAL_TEXT_SYSTEM = (
+    "Rewrite the user's answer into one short, plain, typo-fixed retrieval summary used only for search matching. "
+    "Include what was asked or what the user was replying to, then restate the user's answer clearly with typos fixed "
+    "and shorthand spelled out. Add no facts, names, numbers, or claims that are not in the input."
+)
+
+
+class RetrievalText(BaseModel):
+    retrieval_text: str = ""
 
 
 class AnsweredQuestion(NamedTuple):
@@ -155,6 +178,7 @@ class ChatOrderLock(BaseModel):
 class StagedChatOrder(BaseModel):
     text: str
     at: str
+    replied_to: str = ""
     id: str = Field(default_factory=lambda: uuid4().hex)
 
 
@@ -247,6 +271,123 @@ def answer_scope(evt: PostToolUseEvent, pair: AnsweredQuestion) -> Literal["dura
         case BinaryAnswer(p_yes=p_yes):
             return "durable" if p_yes >= DURABLE_FLOOR else "ephemeral"
     return None
+
+
+def build_retrieval_text_prompt(
+    *,
+    answer: str,
+    question: str = "",
+    replied_to: str = "",
+    options: Sequence[str] = (),
+    notes: str = "",
+) -> Prompt:
+    prompt = Prompt().system(RETRIEVAL_TEXT_SYSTEM)
+    if question:
+        prompt = prompt.context("question", question[:LLM_INPUT_CAP])
+    if replied_to:
+        prompt = prompt.context("replied_to", replied_to[:REPLIED_TO_CAP])
+    if options:
+        prompt = prompt.context("options", " | ".join(options)[:LLM_INPUT_CAP])
+    prompt = prompt.context("answer", answer[:LLM_INPUT_CAP])
+    if notes:
+        prompt = prompt.context("notes", notes[:LLM_INPUT_CAP])
+    return prompt.ask(
+        "Return retrieval_text: what was asked or replied to plus the answer restated cleanly with typos fixed and shorthand spelled out."
+    )
+
+
+def extract_retrieval_text(
+    *,
+    answer: str,
+    question: str = "",
+    replied_to: str = "",
+    options: Sequence[str] = (),
+    notes: str = "",
+    evt: BaseHookEvent | None = None,
+    timeout: int = RETRIEVAL_TEXT_TIMEOUT,
+) -> str:
+    prompt = build_retrieval_text_prompt(
+        answer=answer,
+        question=question,
+        replied_to=replied_to,
+        options=options,
+        notes=notes,
+    )
+    try:
+        if evt is not None:
+            result = evt.ctx.call_llm(
+                prompt,
+                response_model=RetrievalText,
+                model="small",
+                agent=False,
+                transcript=False,
+                timeout=timeout,
+            )
+        else:
+            result = extract_sync(
+                str(prompt),
+                RetrievalText,
+                model="small",
+                agent=False,
+                timeout=timeout,
+            )
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    if not isinstance(result, RetrievalText):
+        return ""
+    return " ".join(result.retrieval_text.split())
+
+
+def _utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _assistant_text(event: Any) -> str:
+    if not (isinstance(event, AssistantEvent) and not event.meta.is_sidechain):
+        return ""
+    return " ".join(event.text.split())
+
+
+def _clip_tail(text: str, cap: int = REPLIED_TO_CAP) -> str:
+    return text if len(text) <= cap else text[-cap:]
+
+
+def _event_owner_text(event: Any) -> str | None:
+    if (raw := queued_owner_raw(event)) is not None:
+        return extract_owner_text(raw)
+    if isinstance(event, UserEvent) and not (
+        event.meta.is_meta or event.meta.is_sidechain or event.meta.is_compact_summary
+    ):
+        if any(isinstance(b, ToolResultBlock) for b in event.blocks):
+            return None
+        return extract_owner_text(event.text)
+    return None
+
+
+def assistant_before_owner_message(
+    events: Sequence[Any],
+    text: str,
+    *,
+    at: datetime | None = None,
+    fallback_to_latest: bool = False,
+) -> str:
+    target = normalize_owner_text(text)
+    last_assistant = ""
+    matches: list[tuple[datetime, str]] = []
+    for event in events:
+        if reply := _assistant_text(event):
+            last_assistant = _clip_tail(reply)
+            continue
+        if not target:
+            continue
+        if (owner_text := _event_owner_text(event)) and normalize_owner_text(owner_text) == target:
+            matches.append((event.meta.timestamp, last_assistant))
+    if matches:
+        if at is not None:
+            target_at = _utc(at)
+            return min(matches, key=lambda pair: abs(_utc(pair[0]) - target_at))[1]
+        return matches[-1][1]
+    return last_assistant if fallback_to_latest else ""
 
 
 def supersede_triage(evt: PostToolUseEvent, pairs: list[AnsweredQuestion], candidates: list[dict[str, Any]]) -> dict[int, str]:
@@ -374,8 +515,17 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
     for i, pair in enumerate(pairs):
         answer_id = captured[pair.question]
         verdict = verdicts.get(i)
+        retrieval = extract_retrieval_text(
+            question=pair.question,
+            answer=pair.answer,
+            options=pair.options,
+            notes=pair.notes,
+            evt=evt,
+        )
         if edits := [*scope_edit(heuristic_scope(pair), verdict), *paths]:
             run_cc_notes(evt, "answer", "edit", answer_id, "--json", *edits)
+        if retrieval:
+            run_cc_notes(evt, "answer", "edit", answer_id, "--json", "--retrieval-text", retrieval)
         old = superseded_id(verdict, candidates)
         if old and old != answer_id:
             run_cc_notes(evt, "answer", "supersede", old, "--by", answer_id, "--json")
@@ -389,6 +539,32 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
     tests={
         Input(tool="AskUserQuestion", tool_input={"questions": [{"question": "Q?", "header": "h", "multiSelect": False, "options": [{"label": "A"}]}]}): Allow(),
         Input(tool="AskQuestion", tool_input={"questions": [{"id": "q1", "prompt": "Q?", "options": [{"id": "a", "label": "A"}]}]}): Allow(),
+        Input(
+            tool="AskUserQuestion",
+            tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
+            output='{"answers": {"Which cache backend?": "Redis"}}',
+            state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
+            decide={"durable": BinaryAnswer(p_yes=0.1, confidence=0.9)},
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer list": "[]",
+                "cc-notes answer edit ans0001aaaa --json --retrieval-text": '{"id":"ans0001aaaa"}',
+                "git rev-parse": "",
+            },
+        ): Allow(),
+        Input(
+            tool="AskUserQuestion",
+            tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
+            output='{"answers": {"Which cache backend?": "Redis"}}',
+            state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
+            decide={"durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            llm={"error": TimeoutError("timed out")},
+            commands={
+                "cc-notes answer list": "[]",
+                "cc-notes answer edit ans0001aaaa --json --rm-label scope:ephemeral --add-label scope:durable": '{"id":"ans0001aaaa"}',
+                "git rev-parse": "",
+            },
+        ): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
@@ -439,12 +615,19 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
 
 
-def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime]], list[str]]:
+def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime, str]], list[str]]:
     start = state.scanned_count if state.scanned_count <= len(events) else 0
+    last_assistant = ""
+    for event in events[:start]:
+        if reply := _assistant_text(event):
+            last_assistant = _clip_tail(reply)
     seen = set(state.seen_uuids)
-    found: list[tuple[str, datetime]] = []
+    found: list[tuple[str, datetime, str]] = []
     new_uuids: list[str] = []
     for event in events[start:]:
+        if reply := _assistant_text(event):
+            last_assistant = _clip_tail(reply)
+            continue
         if (raw := queued_owner_raw(event)) is None:
             continue
         uuid = str(event.meta.uuid)
@@ -453,7 +636,7 @@ def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tupl
         seen.add(uuid)
         new_uuids.append(uuid)
         if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
-            found.append((cleaned, event.meta.timestamp))
+            found.append((cleaned, event.meta.timestamp, last_assistant))
     return found, new_uuids
 
 
@@ -485,11 +668,18 @@ def _chat_order_notice(added: list[str], updated: list[str]) -> str:
     return f"Updated cc-notes {noun} {fmt(updated)}."
 
 
+def attach_retrieval_text(evt: BaseHookEvent, answer_id: str, text: str, replied_to: str) -> None:
+    if retrieval := extract_retrieval_text(answer=text, replied_to=replied_to, evt=evt):
+        run_cc_notes(evt, "answer", "edit", answer_id, "--json", "--retrieval-text", retrieval)
+
+
 def _record_chat_order(
     evt: BaseHookEvent,
     text: str,
     at: datetime,
     anchors: list[str] | None,
+    *,
+    replied_to: str = "",
 ) -> tuple[str, bool, list[str] | None] | None:
     normalized = normalize_owner_text(text)
     cutoff = at - CHAT_ORDER_DEDUP_WINDOW
@@ -508,6 +698,7 @@ def _record_chat_order(
     if match is not None:
         if run_cc_notes(evt, "answer", "edit", match.answer_id, "--json", f"--body={body}") is None:
             return None
+        attach_retrieval_text(evt, match.answer_id, text, replied_to)
         with evt.ctx.s[ChatOrderState].mutate() as state:
             for item in state.recent:
                 if item.answer_id == match.answer_id:
@@ -522,6 +713,7 @@ def _record_chat_order(
     out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, f"--body={body}", "--", title)
     if not (answer_id := json_field(out, "id")):
         return None
+    attach_retrieval_text(evt, answer_id, text, replied_to)
     with evt.ctx.s[ChatOrderState].mutate() as state:
         state.recent.append(
             RecordedChatOrder(answer_id=answer_id, normalized=normalized, recorded_at=at.astimezone(UTC).isoformat())
@@ -530,16 +722,18 @@ def _record_chat_order(
     return answer_id, False, anchors
 
 
-def _stage_queued_chat_orders(evt: BaseHookEvent) -> list[StagedChatOrder]:
-    events = evt.ctx.t.events
+def _stage_queued_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
     state = evt.ctx.s.load(ChatOrderState)
     queued, new_uuids = _queued_owner_messages(events, state)
     if len(events) == state.scanned_count and not new_uuids and not queued:
         return []
-    deduped: dict[str, tuple[str, datetime]] = {}
-    for text, at in queued:
-        deduped[normalize_owner_text(text)] = (text, at)
-    staged = [StagedChatOrder(text=text, at=at.astimezone(UTC).isoformat()) for text, at in deduped.values()]
+    deduped: dict[str, tuple[str, datetime, str]] = {}
+    for text, at, replied_to in queued:
+        deduped[normalize_owner_text(text)] = (text, at, replied_to)
+    staged = [
+        StagedChatOrder(text=text, at=at.astimezone(UTC).isoformat(), replied_to=replied_to)
+        for text, at, replied_to in deduped.values()
+    ]
     with evt.ctx.s[ChatOrderState].mutate() as updated:
         updated.scanned_count = len(events)
         if new_uuids:
@@ -562,7 +756,11 @@ def _drain_chat_orders(
 ) -> list[str] | None:
     for item in staged:
         if is_chat_order(evt, item.text):
-            if (recorded := _record_chat_order(evt, item.text, datetime.fromisoformat(item.at), anchors)) is not None:
+            if (
+                recorded := _record_chat_order(
+                    evt, item.text, datetime.fromisoformat(item.at), anchors, replied_to=item.replied_to
+                )
+            ) is not None:
                 answer_id, edited, anchors = recorded
                 if edited:
                     if answer_id not in added and answer_id not in updated_ids:
@@ -577,9 +775,24 @@ def _record_staged_and_queued(evt: UserPromptSubmitEvent) -> None:
     added: list[str] = []
     updated_ids: list[str] = []
     anchors: list[str] | None = None
+    pending = evt.ctx.s.load(ChatOrderState).pending
+    queued: list[StagedChatOrder] = []
+    transcript_error: EvidenceIncomplete | None = None
     try:
-        anchors = _drain_chat_orders(evt, evt.ctx.s.load(ChatOrderState).pending, added, updated_ids, anchors)
-        anchors = _drain_chat_orders(evt, _stage_queued_chat_orders(evt), added, updated_ids, anchors)
+        events = evt.ctx.t.events
+        for item in pending:
+            if not item.replied_to:
+                item.replied_to = assistant_before_owner_message(
+                    events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
+                )
+        queued = _stage_queued_chat_orders(evt, events)
+    except EvidenceIncomplete as exc:
+        transcript_error = exc
+    try:
+        anchors = _drain_chat_orders(evt, pending, added, updated_ids, anchors)
+        if transcript_error is not None:
+            raise transcript_error
+        anchors = _drain_chat_orders(evt, queued, added, updated_ids, anchors)
     finally:
         if added or updated_ids:
             defer(evt, evt.warn(_chat_order_notice(added, updated_ids)))
@@ -853,6 +1066,64 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
             ],
             decide={"error": AssertionError("cross-session prompt reached decide")},
         ): Allow(),
+        Input(
+            prompt="",
+            state=[ChatOrderState(seen_prompt=True)],
+            transcript=[
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Should I keep the spend cap at 2500?"}],
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": "nonraise it by 2500",
+                    },
+                },
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            llm={"retrieval_text": "Spend cap: no, raise the spend cap by 2500."},
+            commands={
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --body": '{"id":"qud0004aaaa"}',
+                "cc-notes answer edit qud0004aaaa --json --retrieval-text": '{"id":"qud0004aaaa"}',
+                "git rev-parse": "feat/x\n",
+            },
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="nonraise it by 2500",
+                            at="2026-12-05T12:00:00+00:00",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Should I keep the spend cap at 2500?"}],
+                    },
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            llm={"error": TimeoutError("timed out")},
+            commands={
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"ord0002aaaa"}',
+                "git rev-parse": "feat/x\n",
+            },
+        ): Allow(),
     },
 )
 def record_chat_orders(evt: UserPromptSubmitEvent) -> None:
@@ -860,3 +1131,144 @@ def record_chat_orders(evt: UserPromptSubmitEvent) -> None:
         return
     with evt.ctx.s[ChatOrderLock].mutate():
         _record_staged_and_queued(evt)
+
+
+ANSWER_ADD_EXCLUDED_FLAGS = frozenset({"-h", "--help", "--checkout", "--abort"})
+ANSWER_ADDED = Or(
+    CcNotesMcpTool("answer_add"),
+    CommandFamily(
+        tuple((program, "answer", "add") for program in sorted(CC_NOTES_EXECUTABLES)),
+        ANSWER_ADD_EXCLUDED_FLAGS,
+    ),
+)
+_ANSWER_ID_RE = re.compile(r'"id"\s*:\s*"([^"]+)"')
+
+
+def answer_body_options(row: dict[str, Any]) -> list[str]:
+    for line in (row.get("body") or "").split("\n")[1:]:
+        if line.startswith("Options: "):
+            return [part.strip() for part in line.removeprefix("Options: ").split("|") if part.strip()]
+    return []
+
+
+def _answer_add_response_text(evt: BaseHookEvent) -> str:
+    response = getattr(evt, "tool_response", None)
+    if isinstance(response, dict):
+        if isinstance(response.get("id"), str) and response["id"]:
+            return json.dumps({"id": response["id"]})
+        if isinstance(response.get("stdout"), str):
+            return response["stdout"]
+    if isinstance(response, list):
+        return "\n".join(
+            block["text"] for block in response if isinstance(block, dict) and isinstance(block.get("text"), str)
+        )
+    return tool_output(evt)
+
+
+def _added_answer_id(evt: BaseHookEvent) -> str:
+    text = _answer_add_response_text(evt)
+    if not text:
+        return ""
+    if answer_id := json_field(text, "id"):
+        return answer_id
+    if match := _ANSWER_ID_RE.search(text):
+        return match.group(1)
+    stripped = text.strip()
+    return stripped.split()[0] if stripped else ""
+
+
+def _answer_add_repo_args(evt: PostToolUseEvent) -> list[str]:
+    if cc_notes_mcp_tool(evt.tool_name) == "answer_add":
+        return []
+    for call in evt.cmd.calls():
+        argv, repos = invocation(call)
+        if (
+            call.name in CC_NOTES_EXECUTABLES
+            and argv[1:3] == ("answer", "add")
+            and ANSWER_ADD_EXCLUDED_FLAGS.isdisjoint(call.args)
+        ):
+            if repos and repos[-1]:
+                return ["-R", repos[-1]]
+            return []
+    return []
+
+
+def _parse_answer_row(out: str | None) -> dict[str, Any] | None:
+    if not out or not out.strip():
+        return None
+    try:
+        parsed = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and isinstance(parsed.get("id"), str) and parsed["id"] else None
+
+
+@on(
+    Event.PostToolUse,
+    only_if=[ANSWER_ADDED, CcNotesAvailable()],
+    max_fires=None,
+    async_=True,
+    tests={
+        Input(
+            command='cc-notes answer add --json --label scope:durable --body "Redis\nOptions: Redis | Memcached" -- "Which cache backend?"',
+            output='{"id":"ans0009aaaa"}',
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer show ans0009aaaa --json": json.dumps(
+                    {
+                        "id": "ans0009aaaa",
+                        "title": "Which cache backend?",
+                        "body": "Redis\nOptions: Redis | Memcached",
+                    }
+                ),
+                "cc-notes answer edit ans0009aaaa --json --retrieval-text": '{"id":"ans0009aaaa"}',
+            },
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+            tool_input={"title": "Which cache backend?", "body": "Redis", "labels": ["scope:durable"]},
+            output='{"id":"ans0010aaaa"}',
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer show ans0010aaaa --json": json.dumps(
+                    {"id": "ans0010aaaa", "title": "Which cache backend?", "body": "Redis"}
+                ),
+                "cc-notes answer edit ans0010aaaa --json --retrieval-text": '{"id":"ans0010aaaa"}',
+            },
+        ): Allow(),
+        Input(
+            command="cc-notes answer list --json",
+            llm={"error": AssertionError("must not fire on answer list")},
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_list",
+            llm={"error": AssertionError("must not fire on answer_list")},
+        ): Allow(),
+        Input(command="cc-notes answer add --checkout"): Allow(),
+        Input(tool="Edit", file="m.py"): Allow(),
+    },
+)
+def populate_answer_retrieval_text(evt: PostToolUseEvent) -> None:
+    if cc_notes_mcp_tool(evt.tool_name) == "answer_add":
+        existing = evt.input.raw.get("retrieval_text")
+        if isinstance(existing, str) and existing.strip():
+            return
+    if not (answer_id := _added_answer_id(evt)):
+        return
+    repo_args = _answer_add_repo_args(evt)
+    row = _parse_answer_row(run_cc_notes(evt, *repo_args, "answer", "show", answer_id, "--json"))
+    if row is None or (row.get("retrieval_text") or "").strip():
+        return
+    answer = answer_body_text(row) or str(row.get("body") or "")
+    question = answer_question(row)
+    if not (answer.strip() or question.strip()):
+        return
+    retrieval = extract_retrieval_text(
+        answer=answer,
+        question=question,
+        options=answer_body_options(row),
+        notes=answer_notes(row),
+        evt=evt,
+    )
+    if retrieval:
+        run_cc_notes(evt, *repo_args, "answer", "edit", row["id"], "--json", "--retrieval-text", retrieval)

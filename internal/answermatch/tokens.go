@@ -12,11 +12,12 @@ func Tokenize(text string) []string {
 	return tokenRe.FindAllString(strings.ToLower(text), -1)
 }
 
-// AnswerTokens returns the BM25 tokens for an answer's question, labels, and body.
-func AnswerTokens(title string, tags []string, body string) []string {
+// AnswerTokens returns the BM25 tokens for an answer's question, labels, body, and retrieval text.
+func AnswerTokens(title string, tags []string, body, retrievalText string) []string {
 	tokens := Tokenize(title)
 	for _, tag := range tags {
 		tokens = append(tokens, Tokenize(tag)...)
 	}
-	return append(tokens, Tokenize(body)...)
+	tokens = append(tokens, Tokenize(body)...)
+	return append(tokens, Tokenize(retrievalText)...)
 }

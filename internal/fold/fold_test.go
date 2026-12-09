@@ -160,14 +160,15 @@ func TestFoldAnswer(t *testing.T) {
 	}
 	chain := []model.PackCommit{
 		mk("aaa", nil, "alice", 100, 1, model.CreateAnswer{
-			Nonce:   "n",
-			Title:   "Which cache backend?",
-			Body:    "Redis",
-			Tags:    []string{"scope:ephemeral", "header:Cache"},
-			Anchors: []model.Anchor{{Kind: model.AnchorBranch, Value: "main"}},
+			Nonce:         "n",
+			Title:         "Which cache backend?",
+			Body:          "Redis",
+			RetrievalText: "Cache backend choice: Redis.",
+			Tags:          []string{"scope:ephemeral", "header:Cache"},
+			Anchors:       []model.Anchor{{Kind: model.AnchorBranch, Value: "main"}},
 		}),
 		mk("bbb", []string{"aaa"}, "bob", 200, 2,
-			model.SetBody{Body: "Memcached"},
+			model.SetBody{Body: "Memcached", RetrievalText: new("Cache backend choice: Memcached.")},
 			model.AddTag{Tag: "scope:durable"},
 			model.RemoveTag{Tag: "scope:ephemeral"},
 			model.AddAnchor{Anchor: model.Anchor{Kind: model.AnchorPath, Value: "cache.go"}},
@@ -182,6 +183,7 @@ func TestFoldAnswer(t *testing.T) {
 		ID:             "aaa",
 		Title:          "Which cache backend?",
 		Body:           "Memcached",
+		RetrievalText:  "Cache backend choice: Memcached.",
 		Tags:           []string{"header:Cache", "scope:durable"},
 		Anchors:        []model.Anchor{{Kind: model.AnchorBranch, Value: "main"}, {Kind: model.AnchorPath, Value: "cache.go"}},
 		Author:         "alice",
@@ -210,6 +212,117 @@ func TestFoldAnswer(t *testing.T) {
 	}
 	if _, err := fold.Note(chain); !errors.Is(err, fold.ErrKindMismatch) {
 		t.Fatalf("Note() over an answer chain error = %v, want ErrKindMismatch", err)
+	}
+}
+
+func TestFoldAnswerRetrievalTextLWW(t *testing.T) {
+	cases := []struct {
+		name         string
+		bText, cText string
+		bTime, cTime int64
+		want         string
+	}{
+		{name: "later set wins", bText: "from-b", cText: "from-c", bTime: 200, cTime: 250, want: "from-c"},
+		{name: "earlier set loses", bText: "from-b", cText: "from-c", bTime: 250, cTime: 200, want: "from-b"},
+		{name: "later clear wins", bText: "from-b", cText: "", bTime: 200, cTime: 250, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diamond := []model.PackCommit{
+				mk("aaa", nil, "alice", 100, 1, model.CreateAnswer{Nonce: "n", Body: "orig-body", RetrievalText: "orig"}),
+				mk("bbb", []string{"aaa"}, "bob", tc.bTime, 2, model.SetBody{Body: "orig-body", KeepBody: true, RetrievalText: new(tc.bText)}),
+				mk("ccc", []string{"aaa"}, "carol", tc.cTime, 2, model.SetBody{Body: "orig-body", KeepBody: true, RetrievalText: new(tc.cText)}),
+				mk("ddd", []string{"bbb", "ccc"}, "dave", 300, 3),
+			}
+			for i, input := range permutations(diamond) {
+				got, err := fold.Answer(input)
+				if err != nil {
+					t.Fatalf("permutation %d: Answer() error = %v", i, err)
+				}
+				if got.RetrievalText != tc.want {
+					t.Fatalf("permutation %d: RetrievalText = %q, want %q", i, got.RetrievalText, tc.want)
+				}
+				if got.Body != "orig-body" {
+					t.Fatalf("permutation %d: Body = %q, want orig-body", i, got.Body)
+				}
+				if got.UpdatedAt != 100 {
+					t.Fatalf("permutation %d: UpdatedAt = %d, want 100", i, got.UpdatedAt)
+				}
+			}
+		})
+	}
+}
+
+func TestFoldAnswerRetrievalTextDoesNotMoveUpdatedAt(t *testing.T) {
+	base := []model.PackCommit{
+		mk("aaa", nil, "alice", 100, 1, model.CreateAnswer{
+			Nonce: "n",
+			Title: "Spend cap?",
+			Body:  "nonraise it by 2500",
+		}),
+		mk("bbb", []string{"aaa"}, "bob", 200, 2, model.SetBody{
+			Body:          "nonraise it by 2500",
+			KeepBody:      true,
+			RetrievalText: new("Spend cap: no, raise the spend cap by 2500."),
+		}),
+	}
+	got, err := fold.Answer(base)
+	if err != nil {
+		t.Fatalf("Answer() error = %v", err)
+	}
+	if got.UpdatedAt != 100 {
+		t.Fatalf("UpdatedAt = %d, want 100", got.UpdatedAt)
+	}
+	if got.Title != "Spend cap?" || got.Body != "nonraise it by 2500" || got.RetrievalText != "Spend cap: no, raise the spend cap by 2500." {
+		t.Fatalf("folded answer = %+v", got)
+	}
+
+	edited := append(slices.Clone(base), mk("ccc", []string{"bbb"}, "carol", 300, 3, model.SetBody{Body: "raise by 2500"}))
+	afterBodyEdit, err := fold.Answer(edited)
+	if err != nil {
+		t.Fatalf("Answer() after body edit error = %v", err)
+	}
+	if afterBodyEdit.UpdatedAt != 300 {
+		t.Fatalf("UpdatedAt after body edit = %d, want 300", afterBodyEdit.UpdatedAt)
+	}
+	if afterBodyEdit.Body != "raise by 2500" || afterBodyEdit.RetrievalText != "Spend cap: no, raise the spend cap by 2500." {
+		t.Fatalf("after body edit = %+v", afterBodyEdit)
+	}
+
+	rebackfilled := append(slices.Clone(edited), mk("ddd", []string{"ccc"}, "dave", 400, 4, model.SetBody{
+		Body:          "raise by 2500",
+		KeepBody:      true,
+		RetrievalText: new("Spend cap: raise the spend cap by 2500."),
+	}))
+	afterRebackfill, err := fold.Answer(rebackfilled)
+	if err != nil {
+		t.Fatalf("Answer() after second retrieval-text write error = %v", err)
+	}
+	if afterRebackfill.UpdatedAt != 300 {
+		t.Fatalf("UpdatedAt after second retrieval-text write = %d, want 300", afterRebackfill.UpdatedAt)
+	}
+
+	withTag := append(slices.Clone(base), mk("eee", []string{"bbb"}, "erin", 500, 3,
+		model.SetBody{Body: "nonraise it by 2500", KeepBody: true, RetrievalText: new("Spend cap: raise by 2500.")},
+		model.AddTag{Tag: "scope:durable"},
+	))
+	afterTag, err := fold.Answer(withTag)
+	if err != nil {
+		t.Fatalf("Answer() with retrieval text + tag error = %v", err)
+	}
+	if afterTag.UpdatedAt != 500 {
+		t.Fatalf("UpdatedAt with retrieval text + tag = %d, want 500", afterTag.UpdatedAt)
+	}
+
+	noteChain := []model.PackCommit{
+		mk("n0", nil, "alice", 100, 1, model.CreateNote{Nonce: "n", Title: "T", Body: "B"}),
+		mk("n1", []string{"n0"}, "bob", 200, 2, model.SetBody{Body: "B", KeepBody: true, RetrievalText: new("rt")}),
+	}
+	if _, err := fold.Strict(noteChain); !errors.Is(err, fold.ErrKindMismatch) {
+		t.Fatalf("Strict() on note with retrieval-text SetBody error = %v, want ErrKindMismatch", err)
+	}
+	if note, err := fold.Note(noteChain); err != nil || note.SkippedOps != 1 || note.Body != "B" {
+		t.Fatalf("Note() on note with retrieval-text SetBody = %+v, %v; want SkippedOps=1 Body=B", note, err)
 	}
 }
 

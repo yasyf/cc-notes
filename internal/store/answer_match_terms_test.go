@@ -114,3 +114,40 @@ func TestAnswerMatchTermsReplaceDeleteAndRollback(t *testing.T) {
 	check("nebula", map[model.EntityID]int{"other": 1})
 	check("quasar", map[model.EntityID]int{"other": 2})
 }
+
+func TestIndexedAnswerMatchesRetrievalTextOnMisspelledBody(t *testing.T) {
+	s := initStore(t)
+	created, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
+		Nonce: model.NewNonce(),
+		Title: "Spend cap?",
+		Body:  "nonraise it by 2500",
+		Tags:  []string{"scope:durable"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := created.(model.Answer)
+	before, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, []string{"raise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before.Postings["raise"]) != 0 {
+		t.Fatalf("postings before retrieval_text = %+v, want none", before.Postings["raise"])
+	}
+	rt := "Spend cap: no, raise the spend cap by 2500."
+	if _, err := s.Append(t.Context(), answerRef(a.ID), []model.Op{model.SetBody{
+		Body:          a.Body,
+		KeepBody:      true,
+		RetrievalText: &rt,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, []string{"raise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postings := after.Postings["raise"]
+	if len(postings) != 1 || after.Answers[postings[0].Row].ID != a.ID || postings[0].Frequency != 1 {
+		t.Fatalf("postings after retrieval_text = %+v (answers=%+v), want 1 posting for %s", postings, after.Answers, a.ID)
+	}
+}

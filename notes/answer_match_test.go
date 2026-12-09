@@ -11,7 +11,7 @@ import (
 	"github.com/yasyf/cc-notes/notes"
 )
 
-func createAnswers(t *testing.T, c *notes.Client, specs ...notes.NoteSpec) []model.Answer {
+func createAnswers(t *testing.T, c *notes.Client, specs ...notes.AnswerSpec) []model.Answer {
 	t.Helper()
 	made := make([]model.Answer, len(specs))
 	for i, spec := range specs {
@@ -26,13 +26,13 @@ func createAnswers(t *testing.T, c *notes.Client, specs ...notes.NoteSpec) []mod
 
 func TestMatchAnswersRareWordOutranksCommonWords(t *testing.T) {
 	c, _ := newClient(t)
-	specs := make([]notes.NoteSpec, 0, 6)
+	specs := make([]notes.AnswerSpec, 0, 6)
 	specs = append(specs,
-		notes.NoteSpec{Title: "Common match", Body: "deploy service cache", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Rare match", Body: "nebula edge note", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Common match", Body: "deploy service cache", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Rare match", Body: "nebula edge note", Tags: []string{"scope:durable"}},
 	)
 	for i := range 4 {
-		specs = append(specs, notes.NoteSpec{
+		specs = append(specs, notes.AnswerSpec{
 			Title: fmt.Sprintf("Filler %d", i),
 			Body:  "deploy service check",
 			Tags:  []string{"scope:durable"},
@@ -59,9 +59,9 @@ func TestMatchAnswersShorterBodyOutranksLongerBody(t *testing.T) {
 	c, _ := newClient(t)
 	padding := strings.Repeat("filler ", 30)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Long", Body: padding + "backoff"},
-		notes.NoteSpec{Title: "Short", Body: "use backoff"},
-		notes.NoteSpec{Title: "Other", Body: "unrelated words"},
+		notes.AnswerSpec{Title: "Long", Body: padding + "backoff"},
+		notes.AnswerSpec{Title: "Short", Body: "use backoff"},
+		notes.AnswerSpec{Title: "Other", Body: "unrelated words"},
 	)
 
 	got, err := c.MatchAnswers(t.Context(), "backoff", notes.SearchFilter{Limit: 10})
@@ -82,9 +82,9 @@ func TestMatchAnswersShorterBodyOutranksLongerBody(t *testing.T) {
 func TestMatchAnswersMatchLabelCountsAsAnswerWords(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Labeled", Body: "drop", Tags: []string{"match:proxy edge"}},
-		notes.NoteSpec{Title: "Plain", Body: "proxy edge drop"},
-		notes.NoteSpec{Title: "Unrelated", Body: "other words"},
+		notes.AnswerSpec{Title: "Labeled", Body: "drop", Tags: []string{"match:proxy edge"}},
+		notes.AnswerSpec{Title: "Plain", Body: "proxy edge drop"},
+		notes.AnswerSpec{Title: "Unrelated", Body: "other words"},
 	)
 
 	got, err := c.MatchAnswers(t.Context(), "proxy edge", notes.SearchFilter{Limit: 10})
@@ -102,10 +102,10 @@ func TestMatchAnswersMatchLabelCountsAsAnswerWords(t *testing.T) {
 func TestMatchAnswersDeterministicOrder(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Same one", Body: "shared signal token"},
-		notes.NoteSpec{Title: "Same two", Body: "shared signal token"},
-		notes.NoteSpec{Title: "Same six", Body: "shared signal token"},
-		notes.NoteSpec{Title: "Other", Body: "unrelated words"},
+		notes.AnswerSpec{Title: "Same one", Body: "shared signal token"},
+		notes.AnswerSpec{Title: "Same two", Body: "shared signal token"},
+		notes.AnswerSpec{Title: "Same six", Body: "shared signal token"},
+		notes.AnswerSpec{Title: "Other", Body: "unrelated words"},
 	)
 
 	first, err := c.MatchAnswers(t.Context(), "shared signal", notes.SearchFilter{Limit: 10})
@@ -143,8 +143,8 @@ func TestMatchAnswersDeterministicOrder(t *testing.T) {
 func TestMatchAnswersExcludesZeroScoreAnswers(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Zebra", Body: "stripes"},
-		notes.NoteSpec{Title: "Cache", Body: "redis"},
+		notes.AnswerSpec{Title: "Zebra", Body: "stripes"},
+		notes.AnswerSpec{Title: "Cache", Body: "redis"},
 	)
 
 	for _, text := range []string{"", "403 -->", "unmatched"} {
@@ -168,9 +168,9 @@ func TestMatchAnswersExcludesZeroScoreAnswers(t *testing.T) {
 func TestMatchAnswersMatchesCCXBM25Scores(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "the quick", Body: "brown fox"},
-		notes.NoteSpec{Title: "quick fox", Body: "jumps"},
-		notes.NoteSpec{Title: "lazy dog", Body: "sleeps"},
+		notes.AnswerSpec{Title: "the quick", Body: "brown fox"},
+		notes.AnswerSpec{Title: "quick fox", Body: "jumps"},
+		notes.AnswerSpec{Title: "lazy dog", Body: "sleeps"},
 	)
 
 	for _, tc := range []struct {
@@ -199,11 +199,11 @@ func TestMatchAnswersMatchesCCXBM25Scores(t *testing.T) {
 func TestMatchAnswersIdentifierSplittingAndLifecycleFilters(t *testing.T) {
 	c, _ := newClient(t)
 	made := createAnswers(t, c,
-		notes.NoteSpec{Title: "getHTTPResponse", Body: "cache_writes", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Expired", Body: "http cache", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Superseded", Body: "http cache", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Deleted", Body: "http cache", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Unlabeled", Body: "http cache"},
+		notes.AnswerSpec{Title: "getHTTPResponse", Body: "cache_writes", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Expired", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Superseded", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Deleted", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Unlabeled", Body: "http cache"},
 	)
 	if _, err := c.ExpireAnswer(t.Context(), made[1].ID, "old"); err != nil {
 		t.Fatal(err)
@@ -229,5 +229,31 @@ func TestMatchAnswersIdentifierSplittingAndLifecycleFilters(t *testing.T) {
 	}
 	if len(all) != 1 || !slices.Contains([]model.EntityID{made[0].ID, made[4].ID}, all[0].Answer.ID) {
 		t.Fatalf("limit 1 got %+v", all)
+	}
+}
+
+func TestMatchAnswersMatchesRetrievalTextOnMisspelledBody(t *testing.T) {
+	c, _ := newClient(t)
+	made := createAnswers(t, c,
+		notes.AnswerSpec{Title: "Budget?", Body: "nonraise it by 2500", Tags: []string{"scope:durable"}},
+		notes.AnswerSpec{Title: "Cache?", Body: "use redis", Tags: []string{"scope:durable"}},
+	)
+	before, err := c.MatchAnswers(t.Context(), "raise spend cap", notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers before: %v", err)
+	}
+	if len(before) != 0 {
+		t.Fatalf("before = %+v, want 0 matches", before)
+	}
+	rt := "Spend cap: no, raise the spend cap by 2500."
+	if _, err := c.EditAnswer(t.Context(), made[0].ID, notes.AnswerEdit{RetrievalText: &rt}); err != nil {
+		t.Fatalf("EditAnswer: %v", err)
+	}
+	after, err := c.MatchAnswers(t.Context(), "raise spend cap", notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers after: %v", err)
+	}
+	if len(after) != 1 || after[0].Answer.ID != made[0].ID || after[0].Score <= 0 {
+		t.Fatalf("after = %+v, want %s with positive score", after, made[0].ID)
 	}
 }

@@ -78,6 +78,9 @@ func (f *noteFolder) apply(op model.Op, c model.PackCommit) bool {
 	case model.SetTitle:
 		f.note.Title = o.Title
 	case model.SetBody:
+		if o.KeepBody || o.RetrievalText != nil {
+			return false
+		}
 		f.note.Body = o.Body
 	case model.DeleteNote:
 		f.note.Deleted = true

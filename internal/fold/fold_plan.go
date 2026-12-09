@@ -74,6 +74,9 @@ func (f *planFolder) apply(op model.Op, c model.PackCommit) bool {
 	case model.SetTitle:
 		f.plan.Title = o.Title
 	case model.SetBody:
+		if o.KeepBody || o.RetrievalText != nil {
+			return false
+		}
 		f.plan.Body = o.Body
 	case model.SetPlanStatus:
 		applyPlanStatus(&f.plan, o.Status, c.Author, c.AuthorTime)

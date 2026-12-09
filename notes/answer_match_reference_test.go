@@ -20,7 +20,7 @@ func matchAnswers(answers []model.Answer, text string, limit int) []AnswerMatch 
 	df := make(map[string]int)
 	totalTokens := 0
 	for i, a := range answers {
-		docTokens := answermatch.AnswerTokens(a.Title, a.Tags, a.Body)
+		docTokens := answermatch.AnswerTokens(a.Title, a.Tags, a.Body, a.RetrievalText)
 		docLen[i] = len(docTokens)
 		totalTokens += len(docTokens)
 		counts := make(map[string]int, len(docTokens))

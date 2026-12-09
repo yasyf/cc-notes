@@ -56,7 +56,7 @@ func TestQueryMetadataProjection(t *testing.T) {
 			if answer, ok := tc.snapshot.(model.Answer); ok {
 				want.AnswerTokenCount = 5
 				want.AnswerTerms = map[string]int{"scope": 1, "durable": 1, "label": 1, "with": 1, "delimiters": 1}
-				want.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(answer.Title, answer.Body)))
+				want.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(answer.Title, answer.Body, answer.RetrievalText)))
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("projection = %#v, want %#v", got, want)

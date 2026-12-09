@@ -27,7 +27,7 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-const answerCorpusVersion = 2
+const answerCorpusVersion = 3
 
 // answerCorpusBusyTimeout is how long a corpus connection waits out another
 // process's write or WAL recovery before failing SQLITE_BUSY. SQLite's
@@ -78,8 +78,9 @@ type answerCorpusSelection struct {
 }
 
 type answerCorpusWords struct {
-	Title string
-	Body  string
+	Title         string
+	Body          string
+	RetrievalText string
 }
 
 // OpenAnswerCorpus captures metadata before pinning canonical payload refreshes.
@@ -124,7 +125,7 @@ func encodeAnswerCorpusLabels(labels []string) (string, error) {
 
 func (s *Store) openAnswerCorpusSelection(ctx context.Context, selection answerCorpusSelection, program, branch string, labels []string, cacheDir string) (cut *AnswerCorpusCut, err error) {
 	if cacheDir == "" {
-		cacheDir = filepath.Join(s.recordsCommonDir, "cc-notes", "answer-corpora-v2")
+		cacheDir = filepath.Join(s.recordsCommonDir, "cc-notes", "answer-corpora-v3")
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return nil, err
@@ -458,7 +459,7 @@ func ensureAnswerCorpusSchema(ctx context.Context, conn *sql.Conn, binding, prog
 	if tables == 0 {
 		for _, statement := range []string{
 			"CREATE TABLE header(singleton INTEGER PRIMARY KEY CHECK(singleton=1),format INTEGER NOT NULL,binding TEXT NOT NULL,program TEXT NOT NULL,branch TEXT NOT NULL,labels TEXT NOT NULL)",
-			"CREATE TABLE payload(key TEXT PRIMARY KEY,digest TEXT NOT NULL,title BLOB NOT NULL,body BLOB NOT NULL) WITHOUT ROWID",
+			"CREATE TABLE payload(key TEXT PRIMARY KEY,digest TEXT NOT NULL,title BLOB NOT NULL,body BLOB NOT NULL,retrieval_text BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE snapshot(tip TEXT PRIMARY KEY,id TEXT NOT NULL,digest TEXT NOT NULL,payload_key TEXT NOT NULL,metadata BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE cut(generation TEXT PRIMARY KEY,identity BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE member(generation TEXT NOT NULL,ordinal INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(generation,ordinal)) WITHOUT ROWID",
@@ -519,12 +520,12 @@ func materializeAnswerCorpusRecord(ctx context.Context, conn *sql.Conn, pinned *
 	if !ok || !reflect.DeepEqual(projectQueryMetadata(row.Binding, row.Tip, snapshot), row) {
 		return fmt.Errorf("answer corpus canonical snapshot differs for %s", row.ID)
 	}
-	words, err := json.Marshal(answerCorpusWords{answer.Title, answer.Body})
+	words, err := json.Marshal(answerCorpusWords{answer.Title, answer.Body, answer.RetrievalText})
 	if err != nil {
 		return err
 	}
 	key := answerCorpusDigest(words)
-	result, err := conn.ExecContext(ctx, "INSERT INTO payload(key,digest,title,body) VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING", key, row.TextDigest, []byte(answer.Title), []byte(answer.Body))
+	result, err := conn.ExecContext(ctx, "INSERT INTO payload(key,digest,title,body,retrieval_text) VALUES(?,?,?,?,?) ON CONFLICT(key) DO NOTHING", key, row.TextDigest, []byte(answer.Title), []byte(answer.Body), []byte(answer.RetrievalText))
 	if err != nil {
 		return err
 	}
@@ -533,7 +534,7 @@ func materializeAnswerCorpusRecord(ctx context.Context, conn *sql.Conn, pinned *
 		return err
 	}
 	cut.work.payloadWrites.Add(written)
-	answer.Title, answer.Body = "", ""
+	answer.Title, answer.Body, answer.RetrievalText = "", "", ""
 	metadata, err := json.Marshal(answer)
 	if err != nil {
 		return err
@@ -595,14 +596,14 @@ func (c *AnswerCorpusCut) read(ctx context.Context, shortID string, metadata boo
 	if !ok {
 		return model.Answer{}, fmt.Errorf("answer corpus %s: %w", shortID, ErrNotFound)
 	}
-	query := "SELECT snapshot.id,snapshot.digest,snapshot.payload_key,payload.title,payload.body FROM snapshot JOIN payload ON payload.key=snapshot.payload_key WHERE snapshot.tip=?"
+	query := "SELECT snapshot.id,snapshot.digest,snapshot.payload_key,payload.title,payload.body,payload.retrieval_text FROM snapshot JOIN payload ON payload.key=snapshot.payload_key WHERE snapshot.tip=?"
 	if metadata {
-		query = "SELECT snapshot.id,snapshot.digest,snapshot.payload_key,payload.title,payload.body,snapshot.metadata FROM snapshot JOIN payload ON payload.key=snapshot.payload_key WHERE snapshot.tip=?"
+		query = "SELECT snapshot.id,snapshot.digest,snapshot.payload_key,payload.title,payload.body,payload.retrieval_text,snapshot.metadata FROM snapshot JOIN payload ON payload.key=snapshot.payload_key WHERE snapshot.tip=?"
 	}
 	var id model.EntityID
 	var digest, key string
-	var title, body, data []byte
-	destinations := []any{&id, &digest, &key, &title, &body}
+	var title, body, retrievalText, data []byte
+	destinations := []any{&id, &digest, &key, &title, &body, &retrievalText}
 	if metadata {
 		destinations = append(destinations, &data)
 	}
@@ -610,11 +611,11 @@ func (c *AnswerCorpusCut) read(ctx context.Context, shortID string, metadata boo
 		return model.Answer{}, err
 	}
 	c.work.payloadReads.Add(1)
-	words, err := json.Marshal(answerCorpusWords{string(title), string(body)})
+	words, err := json.Marshal(answerCorpusWords{string(title), string(body), string(retrievalText)})
 	if err != nil {
 		return model.Answer{}, err
 	}
-	if id != record.ID || digest != record.TextDigest || answerCorpusDigest(words) != key || answerCorpusDigest([]byte(render.AnswerMarkdown(string(title), string(body)))) != digest {
+	if id != record.ID || digest != record.TextDigest || answerCorpusDigest(words) != key || answerCorpusDigest([]byte(render.AnswerMarkdown(string(title), string(body), string(retrievalText)))) != digest {
 		return model.Answer{}, errors.New("answer corpus captured payload differs")
 	}
 	answer := model.Answer{ID: id}
@@ -623,12 +624,12 @@ func (c *AnswerCorpusCut) read(ctx context.Context, shortID string, metadata boo
 			return model.Answer{}, err
 		}
 		c.work.answerDecodes.Add(1)
-		if answer.ID != record.ID || answer.Head != record.Tip || answer.Title != "" || answer.Body != "" {
+		if answer.ID != record.ID || answer.Head != record.Tip || answer.Title != "" || answer.Body != "" || answer.RetrievalText != "" {
 			return model.Answer{}, errors.New("answer corpus captured answer differs")
 		}
 		answer.SkippedOps = c.skippedOps[record.ID]
 	}
-	answer.Title, answer.Body = string(title), string(body)
+	answer.Title, answer.Body, answer.RetrievalText = string(title), string(body), string(retrievalText)
 	return answer, nil
 }
 
@@ -638,7 +639,7 @@ func (c *AnswerCorpusCut) Text(ctx context.Context, shortID string) (string, err
 	if err != nil {
 		return "", err
 	}
-	return render.AnswerMarkdown(answer.Title, answer.Body), nil
+	return render.AnswerMarkdown(answer.Title, answer.Body, answer.RetrievalText), nil
 }
 
 // Pick hydrates canonical answers from the retained view in requested hit order.

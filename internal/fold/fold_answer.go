@@ -59,7 +59,7 @@ func (f *answerFolder) create(op model.CreateOp, author model.Actor) error {
 	if !ok {
 		return fmt.Errorf("%w: %s chain folded as an answer", ErrKindMismatch, op.OpKind())
 	}
-	f.answer.Title, f.answer.Body, f.answer.Author = o.Title, o.Body, author
+	f.answer.Title, f.answer.Body, f.answer.RetrievalText, f.answer.Author = o.Title, o.Body, o.RetrievalText, author
 	for _, t := range o.Tags {
 		f.tags[t] = true
 	}
@@ -78,7 +78,12 @@ func (f *answerFolder) apply(op model.Op, c model.PackCommit) bool {
 	case model.SetTitle:
 		f.answer.Title = o.Title
 	case model.SetBody:
-		f.answer.Body = o.Body
+		if !o.KeepBody {
+			f.answer.Body = o.Body
+		}
+		if o.RetrievalText != nil {
+			f.answer.RetrievalText = *o.RetrievalText
+		}
 	case model.DeleteNote:
 		f.answer.Deleted = true
 	case model.VerifyNote:
@@ -97,8 +102,18 @@ func (f *answerFolder) apply(op model.Op, c model.PackCommit) bool {
 	return true
 }
 
+func isRetrievalTextOnlyOp(op model.Op) bool {
+	sb, ok := op.(model.SetBody)
+	return ok && sb.KeepBody && sb.RetrievalText != nil
+}
+
 func (f *answerFolder) touch(c model.PackCommit) {
-	f.answer.UpdatedAt = c.AuthorTime
+	for _, op := range c.Pack.Ops {
+		if _, cp := op.(model.Checkpoint); !cp && !isRetrievalTextOnlyOp(op) {
+			f.answer.UpdatedAt = c.AuthorTime
+			return
+		}
+	}
 }
 
 func (f *answerFolder) finalize(head model.SHA, skipped int) model.Answer {

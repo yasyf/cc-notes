@@ -100,6 +100,9 @@ func (f *investigationFolder) apply(op model.Op, c model.PackCommit) bool {
 	case model.SetTitle:
 		f.inv.Title = o.Title
 	case model.SetBody:
+		if o.KeepBody || o.RetrievalText != nil {
+			return false
+		}
 		f.inv.Body = o.Body
 	case model.AppendEntry:
 		f.entries = append(f.entries, model.LogEntry{Author: c.Author, TS: c.AuthorTime, Text: o.Text, Model: o.Model})

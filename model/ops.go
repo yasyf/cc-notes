@@ -56,13 +56,25 @@ type SetTitle struct {
 // OpKind returns "set_title".
 func (SetTitle) OpKind() string { return "set_title" }
 
-// SetBody replaces the body of a note.
+// SetBody replaces the body of a note, doc, investigation, plan, or answer.
+// On an answer, RetrievalText optionally replaces retrieval_text; when KeepBody
+// is true the body is left untouched while Body carries the current body on the
+// wire for older readers.
 type SetBody struct {
-	Body string `json:"body"`
+	Body          string  `json:"body"`
+	KeepBody      bool    `json:"keep_body,omitempty"`
+	RetrievalText *string `json:"retrieval_text,omitempty"`
 }
 
 // OpKind returns "set_body".
 func (SetBody) OpKind() string { return "set_body" }
+
+func (o SetBody) validate() error {
+	if o.KeepBody && o.RetrievalText == nil {
+		return fmt.Errorf("%w: set_body keep_body requires retrieval_text", ErrInvalidValue)
+	}
+	return nil
+}
 
 // SetWhen replaces the free-text "read this when…" trigger of a doc. When is an
 // LWW scalar: the last SetWhen (or the CreateDoc default) in linearization
@@ -273,11 +285,12 @@ func (o CreateDoc) validate() error {
 // CreateAnswer is the root operation of an answer chain. The nonce makes
 // otherwise-identical creates hash to distinct entity ids.
 type CreateAnswer struct {
-	Nonce   string   `json:"nonce"`
-	Title   string   `json:"title"`
-	Body    string   `json:"body"`
-	Tags    []string `json:"tags"`
-	Anchors []Anchor `json:"anchors"`
+	Nonce         string   `json:"nonce"`
+	Title         string   `json:"title"`
+	Body          string   `json:"body"`
+	RetrievalText string   `json:"retrieval_text,omitempty"`
+	Tags          []string `json:"tags"`
+	Anchors       []Anchor `json:"anchors"`
 }
 
 // OpKind returns "create_answer".

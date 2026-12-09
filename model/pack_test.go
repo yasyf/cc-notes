@@ -848,6 +848,7 @@ func TestDecodePackFailures(t *testing.T) {
 		{"empty set_run_step_status run_id", `{"v":1,"lamport":1,"ops":[{"kind":"set_run_step_status","run_id":"","step_id":"s1","status":"done","note":""}]}`, ErrInvalidValue},
 		{"empty set_run_step_status step_id", `{"v":1,"lamport":1,"ops":[{"kind":"set_run_step_status","run_id":"r1","step_id":"","status":"done","note":""}]}`, ErrInvalidValue},
 		{"empty finish_run id", `{"v":1,"lamport":1,"ops":[{"kind":"finish_run","id":"","status":"succeeded"}]}`, ErrInvalidValue},
+		{"set_body keep_body without retrieval_text", `{"v":1,"lamport":1,"ops":[{"kind":"set_body","body":"Redis","keep_body":true}]}`, ErrInvalidValue},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

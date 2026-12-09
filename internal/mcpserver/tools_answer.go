@@ -8,11 +8,17 @@ import (
 
 type answerAddArgs struct {
 	localityArgs
-	Title  string   `json:"title" jsonschema:"the question the user answered, verbatim"`
-	Body   string   `json:"body,omitempty" jsonschema:"the chosen answer on the first line, then optional 'Options: a | b' and 'Notes: ...' lines"`
-	Labels []string `json:"labels,omitempty" jsonschema:"labels such as scope:durable and header:<chip> (echoed as 'tags' in the answer DTO)"`
+	Title         string   `json:"title" jsonschema:"the question the user answered, verbatim"`
+	Body          string   `json:"body,omitempty" jsonschema:"the chosen answer on the first line, then optional 'Options: a | b' and 'Notes: ...' lines"`
+	RetrievalText string   `json:"retrieval_text,omitempty" jsonschema:"typo-fixed restatement of the question and answer for matching"`
+	Labels        []string `json:"labels,omitempty" jsonschema:"labels such as scope:durable and header:<chip> (echoed as 'tags' in the answer DTO)"`
 	anchorSetArgs
 	Attach []string `json:"attach,omitempty" jsonschema:"file paths to attach via git-lfs (uploaded on sync)"`
+}
+
+type answerEditArgs struct {
+	noteEditArgs
+	RetrievalText string `json:"retrieval_text,omitempty" jsonschema:"new typo-fixed restatement of the question and answer for matching"`
 }
 
 func registerAnswer(ts *toolset, b *bridge) {
@@ -22,6 +28,7 @@ func registerAnswer(ts *toolset, b *bridge) {
 			if err != nil {
 				return nil, nil, err
 			}
+			flags = optStr(flags, "--retrieval-text", in.RetrievalText)
 			flags = optRepeated(flags, "--label", in.Labels)
 			flags = anchorSetFlags(flags, in.anchorSetArgs)
 			flags = optRepeated(flags, "--attach", in.Attach)
@@ -29,12 +36,13 @@ func registerAnswer(ts *toolset, b *bridge) {
 			return b.run(ctx, argvFor([]string{"answer", "add"}, flags, in.Title)...)
 		})
 
-	addTool(ts, &mcp.Tool{Name: "answer_edit", Description: "Edit an answer: question, answer body, labels, anchors, and attachments. The ack is a summary carrying the answer body."},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in noteEditArgs) (*mcp.CallToolResult, any, error) {
-			flags, err := noteDocEditFlags(in)
+	addTool(ts, &mcp.Tool{Name: "answer_edit", Description: "Edit an answer: question, answer body, retrieval text, labels, anchors, and attachments. The ack is a summary carrying the answer body."},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in answerEditArgs) (*mcp.CallToolResult, any, error) {
+			flags, err := noteDocEditFlags(in.noteEditArgs)
 			if err != nil {
 				return nil, nil, err
 			}
+			flags = optStr(flags, "--retrieval-text", in.RetrievalText)
 			return b.run(ctx, argvFor([]string{"answer", "edit"}, flags, in.ID)...)
 		})
 

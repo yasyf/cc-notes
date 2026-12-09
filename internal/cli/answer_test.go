@@ -204,3 +204,51 @@ func TestAnswerMatchJoinsItsWords(t *testing.T) {
 		t.Fatal("answer match --nearest succeeded, want unknown flag error")
 	}
 }
+
+func TestAnswerRetrievalTextRoundTrip(t *testing.T) {
+	dir := initRepo(t)
+	type answerFullJSON struct {
+		ID            string   `json:"id"`
+		Title         string   `json:"title"`
+		Body          string   `json:"body"`
+		RetrievalText string   `json:"retrieval_text"`
+		SupersededBy  []string `json:"superseded_by"`
+	}
+
+	first := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--label", "scope:durable",
+		"--body", "nonraise it by 2500",
+		"--retrieval-text", "Spend cap: no, raise the spend cap by 2500.",
+		"--", "2026-12-08, chat: nonraise it by 2500"))
+	shown := mustJSON[answerFullJSON](t, mustRun(t, dir, "answer", "show", first.ID, "--json"))
+	if shown.Body != "nonraise it by 2500" || shown.RetrievalText != "Spend cap: no, raise the spend cap by 2500." {
+		t.Fatalf("answer show --json = %+v", shown)
+	}
+	plain := mustRun(t, dir, "answer", "show", first.ID)
+	if !strings.Contains(plain, "nonraise it by 2500") || strings.Contains(plain, "Spend cap: no, raise the spend cap by 2500.") {
+		t.Fatalf("plain answer show must display body, not retrieval_text:\n%s", plain)
+	}
+
+	mustRun(t, dir, "answer", "edit", first.ID, "--json", "--retrieval-text", "Spend cap: raise the spend cap by 2500 dollars.")
+	edited := mustJSON[answerFullJSON](t, mustRun(t, dir, "answer", "show", first.ID, "--json"))
+	if edited.Body != "nonraise it by 2500" || edited.RetrievalText != "Spend cap: raise the spend cap by 2500 dollars." {
+		t.Fatalf("after edit answer show --json = %+v", edited)
+	}
+
+	fullList := mustJSON[[]answerFullJSON](t, mustRun(t, dir, "answer", "list", "--json", "--full"))
+	if len(fullList) != 1 || fullList[0].RetrievalText != edited.RetrievalText {
+		t.Fatalf("answer list --json --full = %+v", fullList)
+	}
+
+	second := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--label", "scope:durable",
+		"--body", "raise it by 5000",
+		"--retrieval-text", "Spend cap: raise the spend cap by 5000 dollars.",
+		"--", "2026-12-08, chat: raise it by 5000"))
+	mustRun(t, dir, "answer", "supersede", first.ID, "--by", second.ID, "--json")
+
+	superseded := mustJSON[answerFullJSON](t, mustRun(t, dir, "answer", "show", first.ID, "--json"))
+	if superseded.RetrievalText != edited.RetrievalText || !slices.Equal(superseded.SupersededBy, []string{second.ID}) {
+		t.Fatalf("after supersede answer show --json = %+v", superseded)
+	}
+}

@@ -111,10 +111,11 @@ func newAnswerExpireCmd() *cobra.Command { return answerDocument.expireVerb() }
 func newAnswerReviewCmd() *cobra.Command { return answerDocument.reviewVerb() }
 
 var answerDocument = documentSpec[model.Answer]{
-	kind:        answerSpec,
-	noun:        "answer",
-	searchShort: "Ranked search across answer questions, labels, and answers",
-	adapter:     answerAdapter,
+	kind:             answerSpec,
+	noun:             "answer",
+	hasRetrievalText: true,
+	searchShort:      "Ranked search across answer questions, labels, and answers",
+	adapter:          answerAdapter,
 	addLong: "Record an answer from flags — TITLE is the question verbatim and --body the\n" +
 		"chosen answer — or as a file: --checkout writes a template prefilled from any\n" +
 		"TITLE and anchor/label flags to an editable file and prints its path; fill it\n" +
@@ -128,12 +129,15 @@ var answerDocument = documentSpec[model.Answer]{
 	resolve: func(ctx context.Context, c *notes.Client, prefix string) (model.EntityID, error) {
 		return c.ResolveAnswer(ctx, prefix)
 	},
-	create: func(ctx context.Context, c *notes.Client, title, body, _ string, tags []string, anchors notes.AnchorSpec, atts []model.Attachment) (model.Answer, bool, error) {
-		return c.CreateAnswer(ctx, notes.NoteSpec{Title: title, Body: body, Tags: tags, Anchors: anchors, Attachments: atts})
+	create: func(ctx context.Context, c *notes.Client, in documentAdd) (model.Answer, bool, error) {
+		return c.CreateAnswer(ctx, notes.AnswerSpec{
+			Title: in.title, Body: in.body, RetrievalText: in.retrievalText,
+			Tags: in.tags, Anchors: in.anchors, Attachments: in.attachments,
+		})
 	},
 	edit: func(ctx context.Context, c *notes.Client, id model.EntityID, in documentEdit) (model.Answer, error) {
-		return c.EditAnswer(ctx, id, notes.NoteEdit{
-			Title: in.title, Body: in.body,
+		return c.EditAnswer(ctx, id, notes.AnswerEdit{
+			Title: in.title, Body: in.body, RetrievalText: in.retrievalText,
 			AddTags: in.addTags, RemoveTags: in.rmTags,
 			AddAnchors: in.addAnchors, RemoveAnchors: in.rmAnchors,
 			Attachments: in.attachments, ReplaceAttachments: in.replaceAttachments, RemoveAttachments: in.rmAttachments,

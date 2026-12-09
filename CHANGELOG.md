@@ -40,6 +40,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already filters what floats.
 
 ### Added
+- **Every answer can store a typo-fixed `retrieval_text` for matching.**
+  `model.Answer` gains `RetrievalText` (`retrieval_text`), carried on `set_body`
+  as an optional field so older `cc-notes` binaries keep reading and editing
+  answer chains without unknown-op errors, fed into `answer match`'s Okapi BM25
+  index alongside question, labels, and body so misspelled answers still match
+  correctly spelled queries, and included in the answer corpus digest so dense
+  corpora re-embed backfilled answers. A retrieval-text-only
+  write leaves `body`, `title`, and `updated_at` untouched; a body edit without
+  `--retrieval-text` keeps the stored `retrieval_text`. Accepted via
+  `--retrieval-text` on `answer add` and `answer edit` and `retrieval_text` on
+  the MCP `answer_add` and `answer_edit` tools, shown by `answer show --json`
+  while leaving the owner's verbatim `title` and `body` untouched. The
+  capt-hook pack populates it asynchronously with a cheap structured model call
+  for `AskUserQuestion` answers, chat orders (reading the preceding assistant
+  message from the session transcript), and hand-recorded `answer_add` /
+  `cc-notes answer add` calls, never blocking recording on a model failure, and
+  `plugin/scripts/backfill-answer-retrieval-text.py` backfills existing live
+  answers once with bounded parallelism.
 - **The owner's closest recorded answers ride along with a relay.** When a
   root session sends a `SendMessage`, asks with `AskUserQuestion`, steers or
   asks with `ccu steer` or `ccu ask`, or puts a card up with `cc-present ask`

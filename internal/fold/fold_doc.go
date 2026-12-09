@@ -78,6 +78,9 @@ func (f *docFolder) apply(op model.Op, c model.PackCommit) bool {
 	case model.SetTitle:
 		f.doc.Title = o.Title
 	case model.SetBody:
+		if o.KeepBody || o.RetrievalText != nil {
+			return false
+		}
 		f.doc.Body = o.Body
 	case model.SetWhen:
 		f.doc.When = o.When

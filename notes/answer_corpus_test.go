@@ -18,7 +18,7 @@ import (
 
 func TestAnswerCorpusMatchesCanonicalProgramBranchUnion(t *testing.T) {
 	c, _ := newWBClient(t)
-	for _, spec := range []NoteSpec{
+	for _, spec := range []AnswerSpec{
 		{Title: "both 雪", Body: "body🙂\n", Tags: []string{"scope:durable", "program:test"}, Anchors: AnchorSpec{Branches: []string{"main"}}},
 		{Title: "program", Body: "", Tags: []string{"scope:durable", "program:test"}},
 		{Title: "branch", Body: "other program", Tags: []string{"scope:durable", "program:other"}, Anchors: AnchorSpec{Branches: []string{"main"}}},
@@ -139,27 +139,27 @@ func TestAnswerCorpusPreservesTolerantPartialAnswer(t *testing.T) {
 
 func TestAnswerCorpusMatchesCanonicalLabelFilter(t *testing.T) {
 	c, _ := newWBClient(t)
-	first, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner durable one", Body: "body one", Tags: []string{"from:owner", "scope:durable"}})
+	first, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "owner durable one", Body: "body one", Tags: []string{"from:owner", "scope:durable"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner durable two", Body: "body two", Tags: []string{"from:owner", "scope:durable", "extra"}}); err != nil {
+	if _, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "owner durable two", Body: "body two", Tags: []string{"from:owner", "scope:durable", "extra"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner only", Body: "body three", Tags: []string{"from:owner"}}); err != nil {
+	if _, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "owner only", Body: "body three", Tags: []string{"from:owner"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "durable only", Body: "body four", Tags: []string{"scope:durable"}}); err != nil {
+	if _, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "durable only", Body: "body four", Tags: []string{"scope:durable"}}); err != nil {
 		t.Fatal(err)
 	}
-	superseded, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "superseded", Body: "old", Tags: []string{"from:owner", "scope:durable"}})
+	superseded, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "superseded", Body: "old", Tags: []string{"from:owner", "scope:durable"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.SupersedeAnswer(t.Context(), superseded.ID, first.ID); err != nil {
 		t.Fatal(err)
 	}
-	deleted, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "deleted", Body: "gone", Tags: []string{"from:owner", "scope:durable"}})
+	deleted, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "deleted", Body: "gone", Tags: []string{"from:owner", "scope:durable"}})
 	if err != nil {
 		t.Fatal(err)
 	}

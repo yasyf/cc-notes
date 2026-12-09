@@ -221,13 +221,14 @@ func extendCases() []extendCase {
 		{
 			kind: model.KindAnswer,
 			create: model.CreateAnswer{
-				Nonce: "n", Title: "Which cache dir?", Body: "folds-v1", Tags: []string{"cache"}, Anchors: []model.Anchor{path("internal/store/cache.go")},
+				Nonce: "n", Title: "Which cache dir?", Body: "folds-v1", RetrievalText: "Cache dir: folds-v1.", Tags: []string{"cache"}, Anchors: []model.Anchor{path("internal/store/cache.go")},
 			},
 			steps: [][]model.Op{
 				{model.VerifyNote{Witness: []model.AnchorWitness{{Anchor: path("internal/store/cache.go"), OID: "oid1"}}, VerifiedCommit: "c0ffee"}},
 				{model.AddTag{Tag: "scope:durable"}},
 				{model.MarkStale{Reason: "cache moved"}},
-				{model.SetBody{Body: "folds-v2"}, model.VerifyNote{Witness: []model.AnchorWitness{{Anchor: path("internal/store/cache.go"), OID: "oid2"}}, VerifiedCommit: "beef"}},
+				{model.SetBody{Body: "folds-v2", RetrievalText: new("Cache dir: folds-v2.")}, model.VerifyNote{Witness: []model.AnchorWitness{{Anchor: path("internal/store/cache.go"), OID: "oid2"}}, VerifiedCommit: "beef"}},
+				{model.SetBody{Body: "folds-v2", KeepBody: true, RetrievalText: new("Cache dir: folds-v2 updated.")}},
 				{model.AddAttachment{Name: "a.txt", OID: "oid-a", Size: 1}, model.AddAttachment{Name: "b.txt", OID: "oid-b", Size: 2}},
 				{model.RemoveAttachment{Name: "a.txt"}},
 				{model.AddSupersededBy{ID: "ans2"}, model.AddSupersededBy{ID: "ans3"}},

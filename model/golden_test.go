@@ -1175,6 +1175,26 @@ func TestPackGoldenBytesAnswerOps(t *testing.T) {
 			`{"v":1,"lamport":42,"ops":[{"kind":"create_answer","nonce":"0123456789abcdef0123456789abcdef","title":"Which cache backend?","body":"Redis","tags":null,"anchors":null}]}`,
 		},
 		{
+			"create_answer_retrieval_text",
+			CreateAnswer{Nonce: testNonce, Title: "Which cache backend?", Body: "Redis", RetrievalText: "Cache backend choice: use Redis."},
+			`{"v":1,"lamport":42,"ops":[{"kind":"create_answer","nonce":"0123456789abcdef0123456789abcdef","title":"Which cache backend?","body":"Redis","retrieval_text":"Cache backend choice: use Redis.","tags":null,"anchors":null}]}`,
+		},
+		{
+			"set_body_retrieval_text_only",
+			SetBody{Body: "Redis", KeepBody: true, RetrievalText: new("Cache backend choice: use Valkey.")},
+			`{"v":1,"lamport":42,"ops":[{"kind":"set_body","body":"Redis","keep_body":true,"retrieval_text":"Cache backend choice: use Valkey."}]}`,
+		},
+		{
+			"set_body_with_retrieval_text",
+			SetBody{Body: "Valkey", RetrievalText: new("Cache backend choice: use Valkey.")},
+			`{"v":1,"lamport":42,"ops":[{"kind":"set_body","body":"Valkey","retrieval_text":"Cache backend choice: use Valkey."}]}`,
+		},
+		{
+			"set_body_clear_retrieval_text",
+			SetBody{Body: "Redis", KeepBody: true, RetrievalText: new("")},
+			`{"v":1,"lamport":42,"ops":[{"kind":"set_body","body":"Redis","keep_body":true,"retrieval_text":""}]}`,
+		},
+		{
 			"checkpoint_answer",
 			Checkpoint{
 				EntityID:      testID,

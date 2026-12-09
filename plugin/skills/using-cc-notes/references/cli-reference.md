@@ -3008,7 +3008,7 @@ so it drifts when anything beneath it changes. The lean line has the note's fiel
 
 ### `cc-notes answer add TITLE [BODY]`
 
-MCP: answer_add (title, body, labels, commits, paths, dirs, branches, attach)
+MCP: answer_add (title, body, retrieval_text, labels, commits, paths, dirs, branches, attach)
 
 Create an answer. Like a note, an answer is born verified against `HEAD`: its anchors get a
 content witness at creation. Use the question as `TITLE`, clamped to 256 bytes, and retain its
@@ -3028,6 +3028,7 @@ create transaction.
 | `--title <text>` | none | `TITLE` as a flag; a different positional `TITLE` alongside it is a usage error |
 | `--body <text>` | empty | Answer body; positional `BODY` and `-` (stdin) are equivalent |
 | `--body-file <file>` | none | Read `--body` from this file; `-` reads stdin; mutually exclusive with `--body` |
+| `--retrieval-text <text>` | empty | Typo-fixed restatement of the question and answer used for matching |
 | `--label <label>` | none | Label; repeatable |
 | `--commit <sha>` | none | Commit anchor; repeatable |
 | `--path <path>` | none | Path anchor; repeatable |
@@ -3059,7 +3060,7 @@ $ cc-notes answer add --branch main --path internal/api/client.go --label scope:
 
 ### `cc-notes answer edit ID`
 
-MCP: answer_edit (id, title, body, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, attach, replace, rm_attachments)
+MCP: answer_edit (id, title, body, retrieval_text, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, attach, replace, rm_attachments)
 
 Edit an answer; at least one flag is required. Title and body replace; anchors, labels, and
 attachments add or remove individually. The 256-byte title cap applies to `--title`. Use `edit`
@@ -3070,6 +3071,7 @@ to correct the record; a changed user choice gets a new answer and a supersessio
 | `--title <text>` | New title |
 | `--body <text>` | New body; `-` reads stdin |
 | `--body-file <file>` | Read `--body` from this file; `-` reads stdin |
+| `--retrieval-text <text>` | New typo-fixed restatement of the question and answer used for matching |
 | `--add-label` / `--rm-label <label>` | Add or remove a label; repeatable |
 | `--add-commit` / `--rm-commit <sha>` | Add or remove a commit anchor; repeatable |
 | `--add-path` / `--rm-path <path>` | Add or remove a path anchor; repeatable |
@@ -3291,7 +3293,8 @@ no drift verdict; `answer review`, `relevant`, and mutation acknowledgements do.
 
 Full — `answer show ID --json`:
 
-`{"id":string,"title":string,"body":string,"tags":[…],"anchors":[{"kind":string,"value":string,"witness":string}],"author":string,"created_at":rfc3339,"updated_at":rfc3339,"verified_at":rfc3339,"verified_by":string,"verified_commit":sha,"superseded_by":[id,…],"supersedes":[id,…],"live_head":[id,…],"drift":string,"deleted":bool,"stale_at":rfc3339,"stale_by":string,"stale_reason":string,"attachments":[{"name":string,"oid":string,"size":int,"present":bool}]}`.
+`{"id":string,"title":string,"body":string,"retrieval_text":string,"tags":[…],"anchors":[{"kind":string,"value":string,"witness":string}],"author":string,"created_at":rfc3339,"updated_at":rfc3339,"verified_at":rfc3339,"verified_by":string,"verified_commit":sha,"superseded_by":[id,…],"supersedes":[id,…],"live_head":[id,…],"drift":string,"deleted":bool,"stale_at":rfc3339,"stale_by":string,"stale_reason":string,"attachments":[{"name":string,"oid":string,"size":int,"present":bool}]}`.
+`retrieval_text` is omitted when unset and never replaces `body` in plain `answer show`.
 The always-present fields, the `drift` rules, the `witness` rule, and the three supersede arrays
 match the note shape. The expiry fields `stale_at`/`stale_by`/`stale_reason` stay absent until
 `answer expire` sets them, and `answer verify` or `answer expire --clear` clears them again.

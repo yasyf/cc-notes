@@ -165,7 +165,7 @@ func TestStatusNeedsReviewSkipsHistoryUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDoc: %v", err)
 	}
-	unknownAnswer, _, err := c.CreateAnswer(ctx, NoteSpec{Title: "old commit?", Body: "b", Anchors: onOld})
+	unknownAnswer, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "old commit?", Body: "b", Anchors: onOld})
 	if err != nil {
 		t.Fatalf("CreateAnswer: %v", err)
 	}
