@@ -9,9 +9,9 @@ import (
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
-	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/sourcegraph"
+	"github.com/yasyf/cc-notes/internal/sourceindex"
 	"github.com/yasyf/cc-notes/internal/sourceview"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -36,7 +36,6 @@ func (q queryMetadataSource) synchronizeSource(ctx context.Context, tx *bolt.Tx,
 		if !bytes.HasPrefix(first, prefix) {
 			return true, nil
 		}
-		return false, managed.ErrReindex
 	}
 	after, err := sourceRevision(tx, "")
 	if err != nil {
@@ -48,9 +47,12 @@ func (q queryMetadataSource) synchronizeSource(ctx context.Context, tx *bolt.Tx,
 	if !writable {
 		return false, nil
 	}
-	before, err := sourceRevision(tx, token)
-	if err != nil {
-		return false, err
+	var before sourceindex.Revision
+	if token != "" {
+		before, err = sourceRevision(tx, token)
+		if err != nil {
+			return false, err
+		}
 	}
 	batch := make(queryGenerationBatch)
 	var updates []gitcmd.RefUpdate

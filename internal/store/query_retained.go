@@ -252,8 +252,10 @@ func (q queryMetadataSource) walk(tx *bolt.Tx, index, prefix []byte, includeDele
 func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read func(*bolt.Tx, queryMetadataSource) (T, error)) (value T, hit bool, err error) {
 	activate := false
 	run := func(tx *bolt.Tx, writable bool) error {
-		if err := validateQueryMetadataBinding(tx, q); err != nil {
-			return err
+		if queryMetadataBinding(tx, q.binding) != nil {
+			if err := validateQueryMetadataBinding(tx, q); err != nil {
+				return err
+			}
 		}
 		synchronized, err := q.synchronizeSource(ctx, tx, writable)
 		if err != nil {
@@ -262,6 +264,9 @@ func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read fu
 		if !synchronized {
 			activate = true
 			return nil
+		}
+		if err := validateQueryMetadataBinding(tx, q); err != nil {
+			return err
 		}
 		bucket := queryGenerationBinding(tx, q.binding)
 		if bucket == nil {
