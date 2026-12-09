@@ -42,7 +42,9 @@ sys.path.insert(0, str(Path(__file__).parents[2]))
 
 from hooks.answers import (
     ANSWER_ADDED,
+    ANSWER_MUTATED,
     ChatOrderState,
+    StagedChatOrder,
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
     CapturedAnswers,
@@ -4290,12 +4292,13 @@ def test_bootstrap_installs_when_absent(monkeypatch, tmp_path) -> None:
     """An absent binary runs the curl installer. Async dispatch ignores the return."""
     state = {"installed": False}
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes" if state["installed"] else None)
+    monkeypatch.setattr(common.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace())
     calls: list[tuple] = []
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
         calls.append(tuple(args))
         if args[:2] == ["sh", "-c"]:
-            state["installed"] = True  # the installer lands the binary on PATH
+            state["installed"] = True
             return ""
         return ""
 
@@ -4309,6 +4312,7 @@ def test_bootstrap_installs_when_absent(monkeypatch, tmp_path) -> None:
 def test_bootstrap_upgrades_when_stale(monkeypatch, tmp_path) -> None:
     """A present-but-stale binary reinstalls and returns no context line."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
+    monkeypatch.setattr(common.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace())
     calls: list[tuple] = []
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
@@ -4330,6 +4334,7 @@ def test_bootstrap_upgrades_when_stale(monkeypatch, tmp_path) -> None:
 def test_bootstrap_noop_when_current(monkeypatch, tmp_path) -> None:
     """A current binary skips the installer and returns no context line."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
+    monkeypatch.setattr(common.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace())
     calls: list[tuple] = []
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
@@ -7308,6 +7313,206 @@ def test_relay_hooks_ccn_repos_pooling(monkeypatch, tmp_path) -> None:
     )
 
 
+def test_hybrid_answer_pool_union_and_jev_pick(monkeypatch, tmp_path) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    ccn_home = tmp_path / "ccn-home"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    monkeypatch.setenv("CC_NOTES_HOME", str(ccn_home))
+    monkeypatch.delenv("CCN_REPO", raising=False)
+    monkeypatch.setattr(common, "ANSWER_READS", common.OrderedDict())
+
+    def install_fake_ccx(responses: dict[str | None, list[dict] | None] | list[dict] | None):
+        calls: list[tuple[list[str], list[dict]]] = []
+
+        class FakeStdin:
+            def __init__(self, queries: list[dict]) -> None:
+                self.closed = False
+                self._queries = queries
+
+            def write(self, data: str) -> int:
+                self._queries.append(json.loads(data))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeStdout:
+            def __init__(self, lines: list[str]) -> None:
+                self.closed = False
+                self._lines = iter(lines)
+
+            def readline(self) -> str:
+                return next(self._lines, "")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, argv: list[str], queries: list[dict], hits: list[dict] | None) -> None:
+                self.stdin = FakeStdin(queries)
+                lines = (
+                    []
+                    if hits is None
+                    else [
+                        json.dumps({"type": "ready", "protocol": 1}) + "\n",
+                        json.dumps({"type": "result", "answers": hits}) + "\n",
+                    ]
+                )
+                self.stdout = FakeStdout(lines)
+                self._exited = False
+                self.argv = argv
+
+            def poll(self) -> int | None:
+                return 0 if self._exited else None
+
+            def kill(self) -> None:
+                self._exited = True
+
+            def wait(self) -> int:
+                self._exited = True
+                return 0
+
+        def fake_popen(argv, **_kwargs):
+            queries: list[dict] = []
+            argv_list = list(argv)
+            calls.append((argv_list, queries))
+            if isinstance(responses, dict):
+                repo_arg = argv_list[argv_list.index("--repo") + 1]
+                hits = responses.get(repo_arg, [])
+            else:
+                hits = responses
+            return FakeProc(argv_list, queries, hits)
+
+        monkeypatch.setattr(common.subprocess, "Popen", fake_popen)
+        return calls
+
+    bm25_first = durable_answer("bm25001aaaa", title="Retry cap?", body="Three retries max")
+    shared_bm25 = durable_answer("shrd002bbbb", title="Session store?", body="Postgres")
+    shared_dense = {"id": "shrd002bbbb", "title": "Session store?", "body": "Postgres"}
+    dense_first = {"id": "dens003cccc", "title": "2026-12-08 22:34 PST, chat: hybrid dense + sparse", "body": "no hand tuner bullshit ... hybrid dense + sparse\nTime: 2026-12-08 22:34 PST"}
+    dense_second = {"id": "dens004dddd", "title": "Which retrieval index?", "body": "Use ccx semantic search"}
+
+    prompt = "Use hybrid dense plus sparse retrieval"
+    evt = named_prompt_event(monkeypatch, tmp_path / "union", prompt, [bm25_first, shared_bm25])
+    ccx_calls = install_fake_ccx([shared_dense, dense_first, dense_second])
+    pooled = common.matched_answers(evt, prompt)
+    check(
+        "hybrid pool: deduplicated with BM25 order first then ccx-only in ccx order",
+        [a["id"] for a in pooled] == ["bm25001aaaa", "shrd002bbbb", "dens003cccc", "dens004dddd"]
+        and "updated_at" in pooled[1],
+        repr(pooled),
+    )
+    check("hybrid pool: one ccx call with ready/query frame", len(ccx_calls) == 1 and ccx_calls[0][1] == [{"type": "query", "query": prompt}], repr(ccx_calls))
+    argv = ccx_calls[0][0]
+    corpus_dir = Path(argv[argv.index("--corpus-dir") + 1])
+    check(
+        "hybrid pool: ccx argv matches --json-session --no-build --label interface",
+        argv[:5] == ["ccx", "code", "match-answers", "--json-session", "--no-build"]
+        and common.CCX_MATCH_TIMEOUT == 3
+        and argv[argv.index("--repo") + 1] == str(repo)
+        and argv[argv.index("--label") + 1] == "scope:durable"
+        and argv[argv.index("-k") + 1] == str(common.DEFAULT_MATCH_POOL),
+        repr(argv),
+    )
+    check(
+        "hybrid pool: corpus-dir is per-repo under CC_NOTES_HOME and outside repo",
+        corpus_dir.is_relative_to(ccn_home / "repos") and not corpus_dir.is_relative_to(repo),
+        str(corpus_dir),
+    )
+
+    install_fake_ccx([])
+    empty_ccx = common.matched_answers(evt, prompt)
+    check("hybrid pool: empty ccx result leaves BM25 pool unchanged", empty_ccx == [bm25_first, shared_bm25], repr(empty_ccx))
+
+    no_ready_calls = install_fake_ccx(None)
+    failed_ccx = common.matched_answers(evt, prompt)
+    check(
+        "hybrid pool: missing ready frame sends no query and leaves BM25 pool unchanged",
+        failed_ccx == [bm25_first, shared_bm25] and len(no_ready_calls) == 1 and no_ready_calls[0][1] == [],
+        repr((failed_ccx, no_ready_calls)),
+    )
+
+    relay_calls = install_fake_ccx([dense_first])
+    relay_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": prompt},
+        cwd=str(repo),
+        session_dir=tmp_path / "relay-chat",
+    )
+    decide_options: list[list[str]] = []
+
+    def fake_relay_decide(_state, questions, **_kwargs):
+        decide_options.append(list(questions["answer"].options))
+        return Decision({"answer": LabelAnswer(choice="dens003cccc", probabilities={"dens003cccc": 0.9}, confidence=0.9)}, "stub", 0, 0.0)
+
+    monkeypatch.setattr(relay_evt.ctx, "call_cli", lambda *_a, **_kw: "[]")
+    monkeypatch.setattr(relay_evt.ctx, "decide", fake_relay_decide)
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CLAUDE_PROJECT_DIR": str(repo), "CC_NOTES_HOME": str(ccn_home)}, cwd=str(repo), client_ppid=0, session_id="relay-dense")):
+        relay_res = surface_owner_rulings_before_relay(relay_evt)
+    check(
+        "hybrid pool: dense-only hit reaches relay Jev pick with -k 10 and renders chat ruling",
+        decide_options == [[NO_ANSWER, "dens003cccc"]]
+        and len(relay_calls) == 1
+        and relay_calls[0][0][relay_calls[0][0].index("-k") + 1] == "10"
+        and relay_res is not None
+        and "dens003 2026-12-08 22:34 PST no hand tuner bullshit ... hybrid dense + sparse" in relay_res.message
+        and "chat:" not in relay_res.message,
+        repr((decide_options, relay_calls, relay_res)),
+    )
+
+    install_fake_ccx([dense_second])
+    relay_nonchat_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": "pick retrieval index"},
+        cwd=str(repo),
+        session_dir=tmp_path / "relay-nonchat",
+    )
+    monkeypatch.setattr(relay_nonchat_evt.ctx, "call_cli", lambda *_a, **_kw: "[]")
+    monkeypatch.setattr(
+        relay_nonchat_evt.ctx,
+        "decide",
+        lambda *_a, **_kw: Decision({"answer": LabelAnswer(choice="dens004dddd", probabilities={"dens004dddd": 0.9}, confidence=0.9)}, "stub", 0, 0.0),
+    )
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CLAUDE_PROJECT_DIR": str(repo), "CC_NOTES_HOME": str(ccn_home)}, cwd=str(repo), client_ppid=0, session_id="relay-dense-2")):
+        nonchat_res = surface_owner_rulings_before_relay(relay_nonchat_evt)
+    check(
+        "hybrid pool: dense-only hit without updated_at or tags renders cleanly via ruling_line",
+        nonchat_res is not None and "dens004 Which retrieval index? → Use ccx semantic search" in nonchat_res.message,
+        repr(nonchat_res),
+    )
+
+    install_fake_ccx([dense_first])
+    prompt_evt = named_prompt_event(monkeypatch, tmp_path / "prompt-dense", prompt, [])
+    prompt_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(prompt_evt.ctx, "decide", stub_decide({"answer": label("dens003cccc")}, prompt_asked))
+    session_res = float_session_answers(prompt_evt)
+    check(
+        "hybrid pool: dense-only hit reaches session Jev pick and floats",
+        list(offered(prompt_asked, "answer")) == [NO_ANSWER, "dens003cccc"]
+        and session_res is not None
+        and "dens003" in (session_res.message or ""),
+        repr((prompt_asked, session_res)),
+    )
+
+    install_fake_ccx([dense_first])
+    stage_evt = named_prompt_event(monkeypatch, tmp_path / "stage-dense", prompt, [])
+    stage_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label("dens003cccc")}, stage_asked))
+    stage_prompt_answers(stage_evt)
+    floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "stage-dense", []))
+    check(
+        "hybrid pool: dense-only hit reaches prompt Jev pick and stages ruling_line",
+        "dens003cccc" in offered(stage_asked, "answer")
+        and floated is not None
+        and "dens003 2026-12-08 22:34 PST no hand tuner bullshit" in (floated.message or ""),
+        repr((stage_asked, floated)),
+    )
+
+
 def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path) -> None:
     """An answer the session records itself joins the answers its compaction restores."""
     evt = mock_tool_event(
@@ -7320,6 +7525,8 @@ def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path)
 
 
 def test_populate_answer_retrieval_text_hand_recorded(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common.subprocess, "Popen", lambda *_a, **_kw: SimpleNamespace())
+
     def run_case(
         *,
         tool: str = "Bash",
@@ -7457,14 +7664,231 @@ def test_populate_answer_retrieval_text_hand_recorded(monkeypatch, tmp_path) -> 
         check(f"ANSWER_ADDED condition: {label}", bool(check_condition(ANSWER_ADDED, evt)) is want)
 
 
+def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
+    repo = tmp_path / "repo"
+    other_repo = tmp_path / "other-repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", str(other_repo)], check=True)
+    ccn_home = tmp_path / "ccn-home"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    monkeypatch.setenv("CC_NOTES_HOME", str(ccn_home))
+    monkeypatch.delenv("CCN_REPO", raising=False)
+    monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
+    monkeypatch.setattr(common, "ANSWER_READS", common.OrderedDict())
+
+    class DetachedBuildProc:
+        def wait(self, *_a, **_kw) -> int:
+            raise AssertionError("detached build must not be waited on")
+
+        def communicate(self, *_a, **_kw):
+            raise AssertionError("detached build must not be communicated with")
+
+        def poll(self):
+            raise AssertionError("detached build must not be polled")
+
+    class HotPathProc:
+        def __init__(self) -> None:
+            self.stdin = SimpleNamespace(write=lambda _s: 0, flush=lambda: None, close=lambda: None)
+            self._lines = iter(
+                [
+                    json.dumps({"type": "ready", "protocol": 1}) + "\n",
+                    json.dumps({"type": "result", "answers": []}) + "\n",
+                ]
+            )
+            self.stdout = SimpleNamespace(readline=lambda: next(self._lines, ""), close=lambda: None)
+            self._done = False
+
+        def poll(self) -> int | None:
+            return 0 if self._done else None
+
+        def kill(self) -> None:
+            self._done = True
+
+        def wait(self) -> int:
+            self._done = True
+            return 0
+
+    spawned: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_popen(argv, **kwargs):
+        argv_list = list(argv)
+        spawned.append((argv_list, dict(kwargs)))
+        if "--build-only" in argv_list:
+            return DetachedBuildProc()
+        return HotPathProc()
+
+    monkeypatch.setattr(common.subprocess, "Popen", fake_popen)
+
+    def check_detached_build(label: str, calls: list[tuple[list[str], dict[str, object]]], expected_repo: Path, expected_corpus: Path) -> None:
+        check(f"{label}: starts exactly one detached --build-only", len(calls) == 1, repr(calls))
+        if len(calls) != 1:
+            return
+        argv, kwargs = calls[0]
+        check(
+            f"{label}: argv targets repo and corpus dir with --build-only",
+            argv
+            == [
+                "ccx",
+                "code",
+                "match-answers",
+                "--build-only",
+                "--repo",
+                str(expected_repo),
+                "--corpus-dir",
+                str(expected_corpus),
+                "--label",
+                "scope:durable",
+            ],
+            repr(argv),
+        )
+        check(
+            f"{label}: detached new session with stdio to DEVNULL",
+            kwargs.get("start_new_session") is True
+            and kwargs.get("stdin") is subprocess.DEVNULL
+            and kwargs.get("stdout") is subprocess.DEVNULL
+            and kwargs.get("stderr") is subprocess.DEVNULL,
+            repr(kwargs),
+        )
+
+    prompt_evt = named_prompt_event(monkeypatch, tmp_path / "hot", "which cache backend", [])
+    common.matched_answers(prompt_evt, "which cache backend")
+    check("hot path: invokes ccx once with --no-build and 3s timeout", len(spawned) == 1 and "--no-build" in spawned[0][0] and common.CCX_MATCH_TIMEOUT == 3, repr(spawned))
+    hot_argv = spawned[0][0]
+    hot_corpus = Path(hot_argv[hot_argv.index("--corpus-dir") + 1])
+
+    spawned.clear()
+    startup_evt = mock_event("SessionStart", source="startup", session_dir=tmp_path / "ss-startup")
+    monkeypatch.setattr(startup_evt.ctx, "call_cli", lambda args, **_kw: "0.82.0" if args == ["cc-notes", "version"] else "")
+    ensure_cc_notes_binary(startup_evt)
+    check_detached_build("SessionStart startup", spawned, repo, hot_corpus)
+
+    spawned.clear()
+    resume_evt = mock_event("SessionStart", source="resume", session_dir=tmp_path / "ss-resume")
+    monkeypatch.setattr(resume_evt.ctx, "call_cli", lambda args, **_kw: "0.82.0" if args == ["cc-notes", "version"] else "")
+    ensure_cc_notes_binary(resume_evt)
+    check_detached_build("SessionStart resume", spawned, repo, hot_corpus)
+
+    spawned.clear()
+    clear_evt = mock_event("SessionStart", source="clear", session_dir=tmp_path / "ss-clear")
+    monkeypatch.setattr(clear_evt.ctx, "call_cli", lambda *_a, **_kw: "")
+    ensure_cc_notes_binary(clear_evt)
+    check("SessionStart clear: starts no build", spawned == [], repr(spawned))
+
+    spawned.clear()
+    add_evt = mock_tool_event(
+        tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+        event=Event.PostToolUse,
+        tool_input={"title": "Which cache backend?", "body": "Redis", "labels": ["scope:durable"]},
+        output='{"id":"ansadd0001"}',
+        session_dir=tmp_path / "pt-add",
+    )
+    monkeypatch.setattr(
+        add_evt.ctx,
+        "call_cli",
+        lambda cmd, **_kw: json.dumps({"id": "ansadd0001", "title": "Which cache backend?", "body": "Redis"}) if "show" in cmd else '{"id":"ansadd0001"}',
+    )
+    monkeypatch.setattr(add_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Cache backend: Redis."))
+    populate_answer_retrieval_text(add_evt)
+    check_detached_build("PostToolUse MCP answer_add", spawned, repo, hot_corpus)
+
+    spawned.clear()
+    add_preset_evt = mock_tool_event(
+        tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+        event=Event.PostToolUse,
+        tool_input={"title": "Which cache backend?", "body": "Redis", "retrieval_text": "Cache: Redis."},
+        output='{"id":"ansadd0002"}',
+        session_dir=tmp_path / "pt-add-preset",
+    )
+    monkeypatch.setattr(add_preset_evt.ctx, "call_cli", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call cli")))
+    monkeypatch.setattr(add_preset_evt.ctx, "call_llm", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call llm")))
+    populate_answer_retrieval_text(add_preset_evt)
+    check_detached_build("PostToolUse MCP answer_add with retrieval_text", spawned, repo, hot_corpus)
+
+    spawned.clear()
+    cli_other_evt = mock_tool_event(
+        tool="Bash",
+        event=Event.PostToolUse,
+        command=f'ccn -R {other_repo} answer add --body "Redis" -- "Which cache backend?"',
+        output='{"id":"ansadd0003"}',
+        session_dir=tmp_path / "pt-add-other",
+    )
+    monkeypatch.setattr(
+        cli_other_evt.ctx,
+        "call_cli",
+        lambda cmd, **_kw: json.dumps({"id": "ansadd0003", "title": "Which cache backend?", "body": "Redis", "retrieval_text": "already set"}),
+    )
+    populate_answer_retrieval_text(cli_other_evt)
+    check_detached_build("PostToolUse CLI answer add -R", spawned, other_repo, common.answer_corpus_dir(other_repo))
+
+    for label, evt in [
+        ("PostToolUse CLI answer edit", mock_tool_event(tool="Bash", event=Event.PostToolUse, command='cc-notes answer edit ans1 --body "Valkey"', session_dir=tmp_path / "pt-edit-cli")),
+        ("PostToolUse MCP answer_edit", mock_tool_event(tool="mcp__plugin_cc-notes_cc-notes__answer_edit", event=Event.PostToolUse, tool_input={"id": "ans1", "body": "Valkey"}, session_dir=tmp_path / "pt-edit-mcp")),
+        ("PostToolUse CLI answer supersede", mock_tool_event(tool="Bash", event=Event.PostToolUse, command="cc-notes answer supersede ans1 --by ans2", session_dir=tmp_path / "pt-sup-cli")),
+        ("PostToolUse MCP answer_supersede", mock_tool_event(tool="mcp__plugin_cc-notes_cc-notes__answer_supersede", event=Event.PostToolUse, tool_input={"id": "ans1", "by": "ans2"}, session_dir=tmp_path / "pt-sup-mcp")),
+    ]:
+        spawned.clear()
+        check(f"ANSWER_MUTATED matches {label}", bool(check_condition(ANSWER_MUTATED, evt)))
+        monkeypatch.setattr(evt.ctx, "call_cli", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call cli")))
+        monkeypatch.setattr(evt.ctx, "call_llm", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call llm")))
+        populate_answer_retrieval_text(evt)
+        check_detached_build(label, spawned, repo, hot_corpus)
+
+    for label, evt, want in [
+        ("CLI answer list", mock_event("PostToolUse", command="cc-notes answer list --json"), False),
+        ("MCP answer_list", mock_event("PostToolUse", tool="mcp__plugin_cc-notes_cc-notes__answer_list"), False),
+        ("CLI answer edit --help", mock_event("PostToolUse", command="cc-notes answer edit --help"), False),
+        ("CLI answer supersede --checkout", mock_event("PostToolUse", command="cc-notes answer supersede a --by b --checkout"), False),
+    ]:
+        check(f"ANSWER_MUTATED condition: {label}", bool(check_condition(ANSWER_MUTATED, evt)) is want)
+
+    spawned.clear()
+    refine_evt = mock_tool_event(
+        tool="AskUserQuestion",
+        event=Event.PostToolUse,
+        tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}]}]},
+        output='{"answers": {"Which cache backend?": "Redis"}}',
+        session_dir=tmp_path / "refine-build",
+    )
+    with refine_evt.ctx.s[CapturedAnswers].mutate() as st:
+        st.ids["Which cache backend?"] = "ansref0001"
+    monkeypatch.setattr(refine_evt.ctx, "call_cli", lambda *_a, **_kw: "[]" if "list" in _a[0] else '{"id":"ansref0001"}')
+    monkeypatch.setattr(refine_evt.ctx, "git", lambda *_a, **_kw: "")
+    monkeypatch.setattr(refine_evt.ctx, "decide", stub_decide({"durable": binary(0.9)}))
+    monkeypatch.setattr(refine_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Cache backend: Redis."))
+    refine_user_answers(refine_evt)
+    check_detached_build("AskUserQuestion refine_user_answers", spawned, repo, hot_corpus)
+
+    spawned.clear()
+    chat_evt = mock_event("UserPromptSubmit", prompt="", transcript=[], session_dir=tmp_path / "chat-build")
+    with chat_evt.ctx.s[ChatOrderState].mutate() as st:
+        st.seen_prompt = True
+        st.pending = [StagedChatOrder(text="always keep the hybrid index warm", at="2026-12-09T12:00:00+00:00")]
+    monkeypatch.setattr(chat_evt.ctx, "call_cli", lambda *_a, **_kw: '{"id":"anscht0001"}')
+    monkeypatch.setattr(chat_evt.ctx, "git", lambda *_a, **_kw: "feat/x\n")
+    monkeypatch.setattr(chat_evt.ctx, "decide", stub_decide({"order": binary(0.95)}))
+    monkeypatch.setattr(chat_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Always keep the hybrid index warm."))
+    with reqenv.use_request(
+        reqenv.RequestOverrides(
+            env={"CLAUDE_PROJECT_DIR": str(repo), "CC_NOTES_HOME": str(ccn_home)},
+            cwd=str(repo),
+            client_ppid=0,
+            session_id="chat-build",
+        )
+    ):
+        record_chat_orders(chat_evt)
+    check_detached_build("UserPromptSubmit record_chat_orders", spawned, repo, hot_corpus)
+
+
 def main() -> int:
     import inspect
     import tempfile
 
     # Clean, marker-less git repo: mcp_active resolves from real state, not the ambient checkout.
     clean_repo = tempfile.TemporaryDirectory()
+    clean_home = tempfile.TemporaryDirectory()
     subprocess.run(["git", "init", "-q", clean_repo.name], check=True)
     os.environ["CLAUDE_PROJECT_DIR"] = clean_repo.name
+    os.environ["CC_NOTES_HOME"] = clean_home.name
     os.environ.pop("FACTORY_PROJECT_DIR", None)
     for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "HOOKS_CCN_REPOS", "HOOKS_CCN_LEDGER_NOTE"):
         os.environ.pop(var, None)

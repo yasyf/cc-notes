@@ -33,7 +33,7 @@ from .common import (
     NO_ANSWER,
     answer_options,
     cc_notes_search_path,
-    parse_answers,
+    match_answer_pool,
     ruling_line,
 )
 
@@ -86,6 +86,7 @@ SLOWER_CLOSE = {"answer": LabelAnswer(choice="02550b0f0d8e7c39149df307059edb3a5a
 NONE_CLOSE = {"answer": LabelAnswer(choice=NO_ANSWER, probabilities={NO_ANSWER: 0.9}, confidence=0.9)}
 MATCH_ARGV_BASE = f"cc-notes answer match --json --label scope:durable --limit {RELAY_POOL}"
 MATCH_ARGV = f"{MATCH_ARGV_BASE} --"
+INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent"}
 
 
 def doc_strings(node: object) -> Iterator[str]:
@@ -358,20 +359,7 @@ def relayed_text(evt: BaseHookEvent) -> str:
 
 
 def match_answers_in_repo(evt: BaseHookEvent, text: str, repo: str | None, env: dict[str, str]) -> list[dict[str, Any]]:
-    argv = [
-        "cc-notes",
-        "answer",
-        "match",
-        "--json",
-        "--label",
-        "scope:durable",
-        "--limit",
-        str(RELAY_POOL),
-        *(("--repo", repo) if repo else ()),
-        "--",
-        text[:LLM_INPUT_CAP],
-    ]
-    return parse_answers(evt.ctx.call_cli(argv, timeout=RELAY_MATCH_TIMEOUT, env=env, throw=False))
+    return match_answer_pool(evt, text, repo=repo, limit=RELAY_POOL, timeout=RELAY_MATCH_TIMEOUT, env=env)
 
 
 def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list[tuple[dict[str, Any], str | None]]:
@@ -413,12 +401,16 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
     skip_if=[FromSubagent()],
     max_fires=None,
     tests={
-        Input(command='ccu steer drive-a "S3 Express is out because it is slower"', commands={"cc-notes answer match": SLOWER_RULING}, decide=SLOWER_CLOSE): Warn(
-            pattern=SLOWER_FIRES
-        ),
+        Input(
+            command='ccu steer drive-a "S3 Express is out because it is slower"',
+            env=INLINE_REPO_ENV,
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
         Input(
             tool="SendMessage",
             tool_input={"to": "replica-premise", "message": "He ruled the slower option out."},
+            env=INLINE_REPO_ENV,
             commands={"cc-notes answer match": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
@@ -435,11 +427,13 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
         Input(
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}, {"label": "Drop it"}]}]},
+            env=INLINE_REPO_ENV,
             commands={"cc-notes answer match": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             command="cc-present ask - <<'EOF'\nKeep the slower option with its cost?\nEOF",
+            env=INLINE_REPO_ENV,
             commands={"cc-notes answer match": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
@@ -447,47 +441,54 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
             tool="SendMessage",
             tool_input={"to": "team-lead", "message": "He ruled the slower option out."},
             agent_id="lane-1",
+            env=INLINE_REPO_ENV,
             commands={"cc-notes answer match": SLOWER_RULING},
         ): Allow(),
         Input(
             command="ccu task ask-7 Drop-the-slower-S3-Express --role builder",
+            env=INLINE_REPO_ENV,
             commands={f"{MATCH_ARGV} Drop-the-slower-S3-Express": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             command='ccu decide ask-7 \'{"title": "Slower?", "blocks": []}\' --apart',
+            env=INLINE_REPO_ENV,
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             file=FileFixture(content='{"title": "Slower?", "blocks": []}'),
             command='ccu decide ask-1 "$(cat {file})" --replace dec-2',
+            env=INLINE_REPO_ENV,
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             file=FileFixture(content='{"title": "Slower?", "blocks": []}'),
             command="ccu decide ask-1 $(cat {file}) --replace dec-2",
+            env=INLINE_REPO_ENV,
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             file=FileFixture(content='{"title": "Stale?", "blocks": []}'),
             command='cat > {file} <<\'EOF\'\n{"title": "Slower?", "blocks": []}\nEOF\nccu decide ask-1 "$(cat {file})" --replace dec-2',
+            env=INLINE_REPO_ENV,
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING, f"{MATCH_ARGV} Stale?": "[]"},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
-        Input(command='ccu task ask-7 "$(cat brief.md)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
-        Input(command='ccu task ask-7 "$(echo Drop the slower S3 Express)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
-        Input(command="ccu task ask-7 $(echo Drop the slower S3 Express) --role research", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
-        Input(command='ccu steer drive-a "keep going"', commands={"cc-notes answer match": "[]"}): Allow(),
+        Input(command='ccu task ask-7 "$(cat brief.md)" --role research', env=INLINE_REPO_ENV, commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command='ccu task ask-7 "$(echo Drop the slower S3 Express)" --role research', env=INLINE_REPO_ENV, commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command="ccu task ask-7 $(echo Drop the slower S3 Express) --role research", env=INLINE_REPO_ENV, commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command='ccu steer drive-a "keep going"', env=INLINE_REPO_ENV, commands={"cc-notes answer match": "[]"}): Allow(),
         Input(
             tool="SendMessage",
             tool_input={"to": "fix-lane", "message": "Your PR is up; hand it to fix-landing now and report."},
+            env=INLINE_REPO_ENV,
             commands={"cc-notes answer match": SLOWER_RULING},
             decide=NONE_CLOSE,
         ): Allow(),
-        Input(command="ccu status drive-a", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command="ccu status drive-a", env=INLINE_REPO_ENV, commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
     },
 )
 def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:

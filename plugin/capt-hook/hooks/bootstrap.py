@@ -4,7 +4,7 @@ import re
 
 from captain_hook import Event, SessionStartEvent, on
 
-from .common import cc_notes_installed, run_cc_notes
+from .common import build_answer_index, cc_notes_installed, run_cc_notes
 
 MIN_VERSION = (0, 81, 0)
 INSTALL_URL = "https://raw.githubusercontent.com/yasyf/cc-notes/main/scripts/install.sh"
@@ -28,5 +28,9 @@ def _install(evt: SessionStartEvent) -> None:
 
 @on(Event.SessionStart, async_=True)
 def ensure_cc_notes_binary(evt: SessionStartEvent) -> None:
-    if evt.source in ("startup", "resume") and (not cc_notes_installed() or _stale(evt)):
+    if evt.source not in ("startup", "resume"):
+        return
+    if not cc_notes_installed() or _stale(evt):
         _install(evt)
+    if cc_notes_installed():
+        build_answer_index()
