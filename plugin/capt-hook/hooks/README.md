@@ -380,8 +380,7 @@ successful `Write` or `Edit` (read from the transcript, sidechains excluded), ne
 `<path> | <local time with zone> | <first non-empty line, clipped to 120 chars>`, files no longer on
 disk skipped, within 1200 bytes ending with `+N older.` when cut, (2) for the root agent, the two
 commands that record and close a session commitment, then every open row of the session's
-commitments ledger (labelled
-`session:<session id>`, written with `ccn ledger row set --session`) as
+commitments ledger (labelled `session:<session id>`, written with `ccn ledger row set --session`) as
 `<key> [<status>] <item> | words: … | owner: … | done when: …`, where a row whose status is not
 `done` or `dropped` is open, (3) every `from:owner` answer recorded in `SessionAnswers` for that
 agent (captured from chat, an `AskUserQuestion` pick, a float, or an answer the agent added itself),

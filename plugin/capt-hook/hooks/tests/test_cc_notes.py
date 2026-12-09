@@ -4598,6 +4598,7 @@ def _md_write_entries(
 
 
 def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
+    """A root restore opens with each markdown file the session wrote, newest write first, as path, local time and first non-empty line."""
     a = tmp_path / "a.md"
     a.write_text("\n\n# Plan A\nbody\n", encoding="utf-8")
     b = tmp_path / "b.md"
@@ -4625,6 +4626,7 @@ def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
 
 
 def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None:
+    """Non-markdown, failed, sidechain, unanswered and since-deleted writes never reach the restore."""
     py_file = tmp_path / "code.py"
     py_file.write_text("x = 1\n", encoding="utf-8")
     err_md = tmp_path / "failed.md"
@@ -4653,6 +4655,7 @@ def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None
 
 
 def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
+    """Written notes stop at COMPACT_DIGEST_BUDGET behind an older-count line, each first line clipped to WRITTEN_LINE_CAP."""
     entries: list[dict] = []
     for i in range(30):
         note = tmp_path / f"n{i:02d}.md"
@@ -4677,6 +4680,7 @@ def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
 
 
 def test_compact_restore_written_notes_subagent_excluded(monkeypatch, tmp_path) -> None:
+    """A subagent restore lists no written files, since Claude Code hands it the parent transcript."""
     a = tmp_path / "a.md"
     a.write_text("# Plan A\n", encoding="utf-8")
     evt = compact_start(
