@@ -1,1 +1,1 @@
-{"v":1,"lamport":2,"ops":[{"kind":"verify_note","witness":null,"verified_commit":"01d59d04b85c17a90b5b634ae320e40a05bc2012"}]}
+{"v":1,"lamport":3,"session":"ef0756fc-d492-469e-836a-4bc1cfbdd140","ops":[{"kind":"verify_note","witness":null,"verified_commit":"3424282552116243d4059f9a6f799c2048b82b8f"}]}
