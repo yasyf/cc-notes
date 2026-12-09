@@ -31,6 +31,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,7 @@ from hooks.common import (
     local_timestamp,
     MAX_TITLE_BYTES,
     MCP_TOOL_PREFIX,
+    NO_ANSWER,
     parse_relevant,
     parse_status,
     parse_tasks,
@@ -189,6 +191,13 @@ from hooks.compact import (
     select_compact_owner_orders,
     steer_session_commitments,
     unsourced_summary_restrictions,
+)
+from hooks.relay import (
+    OTHER_RULING,
+    RELAY_HEADER,
+    SLOWER_RULING,
+    relayed_text,
+    surface_owner_rulings_before_relay,
 )
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
@@ -7140,6 +7149,163 @@ def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:
     check("steer: startup names the call", startup is not None and COMMITMENT_COMMANDS[0] in startup.message, repr(startup))
     check("steer: compaction is the restore's job", steer_session_commitments(mock_event("SessionStart", source="compact", session_dir=tmp_path)) is None)
     check("steer: a subagent is not told", steer_session_commitments(mock_session_start_event("startup", agent_id="lane-1", session_dir=tmp_path)) is None)
+    for label, env, want_warn in [
+        ("off skips note", {"HOOKS_CCN_LEDGER_NOTE": "off"}, False),
+        ("on keeps note", {"HOOKS_CCN_LEDGER_NOTE": "on"}, True),
+        ("empty keeps note", {"HOOKS_CCN_LEDGER_NOTE": ""}, True),
+        ("unset keeps note", {}, True),
+    ]:
+        overrides = reqenv.RequestOverrides(env=env, cwd=str(tmp_path), client_ppid=0, session_id=f"steer-{label}")
+        with reqenv.use_request(overrides):
+            res = steer_session_commitments(mock_event("SessionStart", source="startup", session_dir=tmp_path))
+        ok = (res is not None and COMMITMENT_COMMANDS[0] in res.message) if want_warn else res is None
+        check(f"steer HOOKS_CCN_LEDGER_NOTE {label}", ok, repr(res))
+
+
+def test_relay_cat_substitution_and_heredoc(tmp_path) -> None:
+    (tmp_path / "card.json").write_text('{"title": "Slower?", "blocks": []}')
+    (tmp_path / "brief.md").write_text("Drop the slower S3 Express")
+    (tmp_path / "my card.json").write_text('{"title": "Spaced?"}')
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (sub / "card.json").write_text('{"title": "From sub"}')
+
+    def text_for(command: str) -> str:
+        evt = mock_tool_event(tool="Bash", command=command, cwd=str(tmp_path), session_dir=tmp_path)
+        return relayed_text(evt)
+
+    check("relay cat: quoted relative json", text_for('ccu decide ask-1 "$(cat card.json)" --replace dec-2') == "Slower?")
+    check("relay cat: unquoted relative json", text_for("ccu decide ask-1 $(cat card.json) --replace dec-2") == "Slower?")
+    check("relay cat: plain text file", text_for('ccu task ask-7 "$(cat brief.md)" --role research') == "Drop the slower S3 Express")
+    check("relay cat: quoted path with spaces", text_for('ccu decide ask-1 "$(cat \'my card.json\')"') == "Spaced?")
+    check("relay cat: resolved after cd", text_for('cd sub && ccu decide ask-1 "$(cat card.json)" --replace dec-2') == "From sub")
+    check(
+        "relay cat: same-command heredoc beats stale file",
+        text_for('cat > card.json <<\'EOF\'\n{"title": "Fresh?"}\nEOF\nccu decide ask-1 "$(cat card.json)" --replace dec-2') == "Fresh?",
+    )
+    check(
+        "relay cat: cd heredoc matches absolute cat path before file exists",
+        text_for(f'cd {tmp_path}; cat > new.json <<\'EOF\'\n{{"title": "Unsaved?"}}\nEOF\nccu decide ask-1 "$(cat {tmp_path}/new.json)"') == "Unsaved?",
+    )
+    check(
+        "relay cat: tab-stripped heredoc",
+        text_for('cat > tab.json <<-\'EOF\'\n\t{"title": "Tabbed?"}\n\tEOF\nccu decide ask-1 "$(cat tab.json)"') == "Tabbed?",
+    )
+    check(
+        "relay cat: tee heredoc",
+        text_for('tee teed.json >/dev/null <<\'EOF\'\n{"title": "Teed?"}\nEOF\nccu decide ask-1 "$(cat teed.json)"') == "Teed?",
+    )
+    check(
+        "relay cat: later heredoc wins before ccu",
+        text_for('cat > dup.json <<\'EOF\'\n{"title": "First →"}\nEOF\ncat > dup.json <<\'EOF\'\n{"title": "Second"}\nEOF\nccu decide ask-1 "$(cat dup.json)"') == "Second",
+    )
+    check(
+        "relay cat: heredoc after ccu ignored",
+        text_for('ccu decide ask-1 "$(cat later.json)"\ncat > later.json <<\'EOF\'\n{"title": "Later"}\nEOF') == "",
+    )
+    check("relay cat: missing file yields empty", text_for('ccu task ask-7 "$(cat missing.md)" --role research') == "")
+    check("relay cat: unreadable path yields empty", text_for('ccu task ask-7 "$(cat sub)" --role research') == "")
+    (tmp_path / "brace.md").write_text("{draft} drop the slower S3 Express")
+    check("relay cat: brace text that is not json", text_for('ccu task ask-7 "$(cat brace.md)"') == "{draft} drop the slower S3 Express")
+    (tmp_path / "~draft.json").write_text('{"title": "Tilde?"}')
+    check("relay cat: quoted tilde stays literal", text_for("ccu decide ask-1 \"$(cat '~draft.json')\"") == "Tilde?")
+    check("relay literal: longest decoded arg wins", text_for("ccu task ask-1 'short' longer") == "longer")
+    for label, cmd in [
+        ("quoted echo", 'ccu task ask-7 "$(echo Drop S3)" --role research'),
+        ("unquoted echo", "ccu task ask-7 $(echo Drop S3) --role research"),
+        ("prefixed sub", 'ccu decide ask-1 "prefix $(cat card.json)"'),
+        ("two cat args", 'ccu decide ask-1 "$(cat card.json brief.md)"'),
+        ("cat flag", 'ccu decide ask-1 "$(cat -n card.json)"'),
+        ("cat pipeline", 'ccu decide ask-1 "$(cat card.json | head -1)"'),
+    ]:
+        check(f"relay cat: non-cat skipped ({label})", text_for(cmd) == "")
+
+
+def test_relay_hooks_ccn_repos_pooling(monkeypatch, tmp_path) -> None:
+    slower_id = "02550b0f0d8e7c39149df307059edb3a5a601985"
+    other_id = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+    replica_id = "1882534af63ebc238761e76d7308ad31def2042c"
+
+    def run_relay(env: dict[str, str], outputs: dict[str | None, str | None], choice: str):
+        evt = mock_tool_event(
+            tool="SendMessage",
+            tool_input={"to": "worker", "message": "He ruled the slower option out."},
+            cwd=str(tmp_path),
+            session_dir=tmp_path,
+        )
+        lock = threading.Lock()
+        cli_calls: list[list[str]] = []
+        decide_options: list[list[str]] = []
+
+        def fake_cli(argv, **_kwargs):
+            with lock:
+                cli_calls.append(list(argv))
+            repo = argv[argv.index("--repo") + 1] if "--repo" in argv else None
+            return outputs.get(repo)
+
+        def fake_decide(_state, questions, **_kwargs):
+            decide_options.append(list(questions["answer"].options))
+            return Decision({"answer": LabelAnswer(choice=choice, probabilities={choice: 0.9}, confidence=0.9)}, "stub", 0, 0.0)
+
+        monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+        monkeypatch.setattr(evt.ctx, "decide", fake_decide)
+        overrides = reqenv.RequestOverrides(env=env, cwd=str(tmp_path), client_ppid=0, session_id="relay-repos")
+        with reqenv.use_request(overrides):
+            res = surface_owner_rulings_before_relay(evt)
+        return res, cli_calls, decide_options
+
+    repos_env = {"HOOKS_CCN_REPOS": os.pathsep.join(("/repos/one", "/repos/two"))}
+    res, cli_calls, decide_options = run_relay(
+        repos_env,
+        {"/repos/one": OTHER_RULING, "/repos/two": SLOWER_RULING},
+        slower_id,
+    )
+    check("relay repos: one call per repo", len(cli_calls) == 2 and {c[c.index("--repo") + 1] for c in cli_calls} == {"/repos/one", "/repos/two"}, repr(cli_calls))
+    check(
+        "relay repos: single decide over pooled ids",
+        len(decide_options) == 1 and decide_options[0] == [NO_ANSWER, other_id, slower_id, replica_id],
+        repr(decide_options),
+    )
+    check(
+        "relay repos: header names winning repo",
+        res is not None and "`cc-notes --repo /repos/two answer show <id>`" in res.message and "02550b0" in res.message,
+        repr(res),
+    )
+
+    res_dup, _, dup_options = run_relay(
+        repos_env,
+        {"/repos/one": SLOWER_RULING, "/repos/two": SLOWER_RULING},
+        slower_id,
+    )
+    check(
+        "relay repos: deduplicates shared ids keeping first repo",
+        len(dup_options) == 1
+        and dup_options[0] == [NO_ANSWER, slower_id, replica_id]
+        and res_dup is not None
+        and "`cc-notes --repo /repos/one answer show <id>`" in res_dup.message,
+        repr((dup_options, res_dup)),
+    )
+
+    res_partial, _, _ = run_relay(
+        repos_env,
+        {"/repos/one": None, "/repos/two": SLOWER_RULING},
+        slower_id,
+    )
+    check(
+        "relay repos: failed first repo still fires on second",
+        res_partial is not None and "`cc-notes --repo /repos/two answer show <id>`" in res_partial.message,
+        repr(res_partial),
+    )
+
+    res_unset, unset_calls, _ = run_relay({}, {None: SLOWER_RULING}, slower_id)
+    check(
+        "relay repos: unset uses cwd call and default header",
+        len(unset_calls) == 1
+        and "--repo" not in unset_calls[0]
+        and res_unset is not None
+        and res_unset.message.startswith(RELAY_HEADER),
+        repr((unset_calls, res_unset)),
+    )
 
 
 def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path) -> None:
@@ -7300,7 +7466,7 @@ def main() -> int:
     subprocess.run(["git", "init", "-q", clean_repo.name], check=True)
     os.environ["CLAUDE_PROJECT_DIR"] = clean_repo.name
     os.environ.pop("FACTORY_PROJECT_DIR", None)
-    for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT"):
+    for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "HOOKS_CCN_REPOS", "HOOKS_CCN_LEDGER_NOTE"):
         os.environ.pop(var, None)
 
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]

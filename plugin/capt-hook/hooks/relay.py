@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import contextvars
 import json
+import os
+import shlex
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from captain_hook import (
     Allow,
     BaseHookEvent,
     Event,
+    FileFixture,
     FromSubagent,
     HookResult,
     Input,
@@ -17,6 +23,9 @@ from captain_hook import (
     Warn,
     on,
 )
+from captain_hook.bindings import Literal, Token, dequote, segments, skip_double, skip_group, tokens
+from captain_hook.cmd import Call, Cmd
+from captain_hook.util import reqenv
 from spawnllm import Label, LabelAnswer
 
 from .common import (
@@ -30,14 +39,19 @@ from .common import (
 
 RELAY_POOL = 10
 RELAY_MATCH_TIMEOUT = 2
-RELAY_HEADER = (
+RELAY_HEADER_LEAD = (
     "Before relaying what the owner wants, check his recorded answers that bear on this message and pass on his words, "
-    "never your framing. `cc-notes answer show <id>` reads one:"
+    "never your framing."
 )
+RELAY_HEADER = f"{RELAY_HEADER_LEAD} `cc-notes answer show <id>` reads one:"
 RELAY_PICK_QUESTION = (
     "Which recorded owner answer bears directly on what the message says, asks or decides, so the sender should reread it before sending? "
     "Pick none unless one clearly does."
 )
+CCU_RELAY_VERBS = frozenset({"steer", "ask", "decide", "task"})
+REDIRECT_OPS = frozenset({"<", ">", ">>", "<<<", "&>"})
+HEREDOC_OPS = frozenset({"<<", "<<-"})
+STOP_OPS = frozenset({";", "&&", "||", "|", "|&", "&", "\n"})
 SLOWER_RULING = json.dumps(
     [
         {
@@ -56,10 +70,22 @@ SLOWER_RULING = json.dumps(
         },
     ]
 )
-SLOWER_FIRES = r"(?s)```\n02550b0 2026-12-08 21:55 PST if ite slower[^\n]*\n```$"
+OTHER_RULING = json.dumps(
+    [
+        {
+            "id": "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0",
+            "title": "2026-12-08 18:00 PST, chat: keep the retry loop bounded",
+            "body": "keep the retry loop bounded to three tries\nTime: 2026-12-08 18:00 PST",
+            "tags": ["from:owner", "scope:durable", "source:chat"],
+            "updated_at": "2026-12-09T02:00:00Z",
+        }
+    ]
+)
+SLOWER_FIRES = r"(?s)`cc-notes answer show <id>`[^\n]*\n```\n02550b0 2026-12-08 21:55 PST if ite slower[^\n]*\n```$"
 SLOWER_CLOSE = {"answer": LabelAnswer(choice="02550b0f0d8e7c39149df307059edb3a5a601985", probabilities={"02550b0f0d8e7c39149df307059edb3a5a601985": 0.9}, confidence=0.9)}
 NONE_CLOSE = {"answer": LabelAnswer(choice=NO_ANSWER, probabilities={NO_ANSWER: 0.9}, confidence=0.9)}
-MATCH_ARGV = "cc-notes answer match --json --label scope:durable --limit 10 --"
+MATCH_ARGV_BASE = f"cc-notes answer match --json --label scope:durable --limit {RELAY_POOL}"
+MATCH_ARGV = f"{MATCH_ARGV_BASE} --"
 
 
 def doc_strings(node: object) -> Iterator[str]:
@@ -74,6 +100,244 @@ def doc_strings(node: object) -> Iterator[str]:
                 yield from doc_strings(item)
 
 
+def relay_header(repo: str | None) -> str:
+    if not repo:
+        return RELAY_HEADER
+    return f"{RELAY_HEADER_LEAD} `cc-notes --repo {shlex.quote(repo)} answer show <id>` reads one:"
+
+
+def configured_repos() -> tuple[str, ...]:
+    raw = reqenv.getenv("HOOKS_CCN_REPOS")
+    if not raw:
+        return ()
+    return tuple(dict.fromkeys(part for part in raw.split(os.pathsep) if part))
+
+
+def resolve_path(raw: str, cwd: Path | None, evt_cwd: Path | None) -> Path:
+    path = Path.home() / raw[2:] if raw.startswith("~/") else Path(raw)
+    if path.is_absolute():
+        return path.resolve()
+    base = cwd or evt_cwd or reqenv.cwd()
+    return (base / path).resolve()
+
+
+def literal_word(raw: str) -> str | None:
+    parts = segments(raw)
+    if parts is None or not all(isinstance(part, Literal) for part in parts):
+        return None
+    return "".join(part.text for part in parts)
+
+
+def has_command_sub(tok: str) -> bool:
+    i, quoted = 0, False
+    while i < len(tok):
+        ch = tok[i]
+        if ch == "\\" and i + 1 < len(tok) and (not quoted or tok[i + 1] in '\\"$`'):
+            i += 2
+        elif ch == "'" and not quoted:
+            end = tok.find("'", i + 1)
+            i = len(tok) if end < 0 else end + 1
+        elif ch == '"':
+            quoted = not quoted
+            i += 1
+        elif tok.startswith("$(", i):
+            return True
+        else:
+            i += 1
+    return False
+
+
+def substitution_inner(tok: str) -> str | None:
+    if tok.startswith('"'):
+        if skip_double(tok, 0) != len(tok):
+            return None
+        inner = tok[1:-1]
+    else:
+        inner = tok
+    if not inner.startswith("$(") or not inner.endswith(")"):
+        return None
+    if skip_group(inner, 1, "(", ")") != len(inner):
+        return None
+    return inner[2:-1]
+
+
+def cat_substitution_path(tok: str) -> str | None:
+    inner = substitution_inner(tok)
+    if inner is None or (parsed := Cmd.parse(inner)) is None:
+        return None
+    calls = parsed.calls()
+    if len(calls) != 1:
+        return None
+    sub = calls[0]
+    if sub.name != "cat" or sub.wrappers or sub.source.env or sub.redirects or len(sub.command.words) != 2:
+        return None
+    target = sub.command.words[1].value
+    return target if target and not target.startswith("-") else None
+
+
+def heredoc_bodies(script: str) -> dict[int, str]:
+    bodies: dict[int, str] = {}
+    pending: list[tuple[int, str, bool]] = []
+    for tok in tokens(script):
+        if tok.operator and tok.raw in HEREDOC_OPS:
+            delim = script[tok.start + len(tok.raw) : tok.end].lstrip(" \t")
+            pending.append((tok.start, dequote(delim), tok.raw == "<<-"))
+        elif tok.operator and tok.raw == "\n" and pending:
+            pos = tok.end
+            for op_start, terminator, strip_tabs in pending:
+                lines: list[str] = []
+                while pos < len(script):
+                    nl = script.find("\n", pos)
+                    line = script[pos:] if nl < 0 else script[pos:nl]
+                    pos = len(script) if nl < 0 else nl + 1
+                    text = line.lstrip("\t") if strip_tabs else line
+                    if text == terminator:
+                        break
+                    lines.append(text)
+                bodies[op_start] = "\n".join(lines)
+            pending.clear()
+    return bodies
+
+
+def local_char_offset(text: str, base_byte: int, byte_offset: int) -> int:
+    rel = byte_offset - base_byte
+    return rel if text.isascii() else len(text.encode()[:rel].decode(errors="ignore"))
+
+
+def heredoc_writes(cmd: Cmd, target_call: Call, evt_cwd: Path | None) -> dict[Path, str]:
+    if target_call.occurrence.host is not None:
+        return {}
+    bodies = heredoc_bodies(cmd.raw)
+    if not bodies:
+        return {}
+    writes: dict[Path, str] = {}
+    for call in cmd.calls():
+        if call.occurrence.host is not None or call.occurrence.index >= target_call.occurrence.index:
+            continue
+        if call.source.span is None:
+            continue
+        start = cmd.char_offset(call.source.span[0])
+        end = start + len(call.command.raw)
+        call_bodies = [body for offset, body in bodies.items() if start <= offset < end]
+        if not call_bodies:
+            continue
+        body = call_bodies[-1]
+        targets: list[str] = []
+        if call.name == "cat" and (not call.args or call.args == ("-",)):
+            outs = [
+                path
+                for redir in call.redirects
+                if redir.op in (">", ">|")
+                and redir.fd in (None, 1)
+                and (path := literal_word(redir.target))
+            ]
+            if outs:
+                targets = [outs[-1]]
+        elif call.name == "tee" and "-a" not in call.args and "--append" not in call.args:
+            targets = [
+                word.value
+                for word in call.command.words[1:]
+                if word.value and not word.value.startswith("-")
+            ]
+        for raw_target in targets:
+            writes[resolve_path(raw_target, call.cwd, evt_cwd)] = body
+    return writes
+
+
+def ccu_arg_tokens(call: Call) -> list[Token]:
+    if not call.command.words:
+        return []
+    raw = call.command.raw
+    word0 = call.command.words[0]
+    start = (
+        local_char_offset(raw, call.source.span[0], word0.span[0])
+        if call.source.span is not None and word0.span is not None
+        else 0
+    )
+    raw_tokens = [tok for tok in tokens(raw) if tok.start >= start]
+    words: list[Token] = []
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i]
+        if tok.operator:
+            if tok.raw in STOP_OPS:
+                break
+            if tok.raw in HEREDOC_OPS:
+                i += 1
+                continue
+            if tok.raw in REDIRECT_OPS:
+                i += 1
+                if i < len(raw_tokens) and raw_tokens[i].operator and raw_tokens[i].raw in ("&", "|", ">") and raw_tokens[i].start == tok.end:
+                    i += 1
+                if i < len(raw_tokens) and not raw_tokens[i].operator:
+                    i += 1
+                continue
+            i += 1
+            continue
+        if (
+            tok.raw.isdigit()
+            and i + 1 < len(raw_tokens)
+            and raw_tokens[i + 1].operator
+            and raw_tokens[i + 1].raw in (REDIRECT_OPS | HEREDOC_OPS)
+            and tok.end == raw_tokens[i + 1].start
+        ):
+            i += 1
+            continue
+        words.append(tok)
+        i += 1
+    return words
+
+
+def ccu_relayed_text(evt: BaseHookEvent, call: Call) -> str:
+    raw = call.command.raw
+    base = call.source.span[0] if call.source.span is not None else None
+    by_span = (
+        {
+            (local_char_offset(raw, base, word.span[0]), local_char_offset(raw, base, word.span[1])): word.value
+            for word in call.command.words
+            if word.span is not None
+        }
+        if base is not None
+        else {}
+    )
+    evt_cwd = Path(evt.cwd) if evt.cwd else None
+    writes: dict[Path, str] | None = None
+    candidates: list[tuple[str, str]] = []
+    for tok in ccu_arg_tokens(call)[3:]:
+        if has_command_sub(tok.raw):
+            raw_path = cat_substitution_path(tok.raw)
+            if raw_path is None:
+                return ""
+            if writes is None:
+                writes = heredoc_writes(evt.command, call, evt_cwd)
+            target = resolve_path(raw_path, call.cwd, evt_cwd)
+            if target in writes:
+                content = writes[target]
+            else:
+                try:
+                    content = target.read_text(errors="replace")
+                except OSError:
+                    return ""
+            if not content.strip():
+                return ""
+            candidates.append(content)
+            continue
+        value = by_span.get((tok.start, tok.end))
+        if value is None:
+            value = dequote(tok.raw)
+        if not value.startswith("-"):
+            candidates.append(value)
+    if not candidates:
+        return ""
+    said = max(candidates, key=len)
+    if not (stripped := said.strip()).startswith("{"):
+        return said
+    try:
+        return " ".join(doc_strings(json.loads(stripped)))
+    except json.JSONDecodeError:
+        return said
+
+
 def relayed_text(evt: BaseHookEvent) -> str:
     match evt.tool_name:
         case "SendMessage":
@@ -84,16 +348,52 @@ def relayed_text(evt: BaseHookEvent) -> str:
                 " ".join([q.get("question", ""), *(o.get("label", "") for o in q.get("options", []))])
                 for q in evt.input.raw.get("questions", [])
             )
-    if call := evt.command.call("ccu"):
-        if any(arg.startswith("$(") for arg in call.args[2:]):
-            return ""
-        said = max((arg for arg in call.args[2:] if not arg.startswith("-")), key=len, default="")
-        return " ".join(doc_strings(json.loads(said))) if said.startswith("{") else said
+    if call := next((c for c in evt.command.calls("ccu") if c.args and c.args[0] in CCU_RELAY_VERBS), None):
+        return ccu_relayed_text(evt, call)
     call = evt.command.call("cc-present")
     if call.args[1] == "-":
         return evt.command.raw
     path = (call.cwd or Path(evt.cwd)) / call.args[1]
     return path.read_text(errors="replace") if path.is_file() else evt.command.raw
+
+
+def match_answers_in_repo(evt: BaseHookEvent, text: str, repo: str | None, env: dict[str, str]) -> list[dict[str, Any]]:
+    argv = [
+        "cc-notes",
+        "answer",
+        "match",
+        "--json",
+        "--label",
+        "scope:durable",
+        "--limit",
+        str(RELAY_POOL),
+        *(("--repo", repo) if repo else ()),
+        "--",
+        text[:LLM_INPUT_CAP],
+    ]
+    return parse_answers(evt.ctx.call_cli(argv, timeout=RELAY_MATCH_TIMEOUT, env=env, throw=False))
+
+
+def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list[tuple[dict[str, Any], str | None]]:
+    env = {"PATH": cc_notes_search_path()}
+    if not repos:
+        batches: list[tuple[str | None, list[dict[str, Any]]]] = [(None, match_answers_in_repo(evt, text, None, env))]
+    else:
+        with ThreadPoolExecutor(max_workers=len(repos)) as pool:
+            futures = [
+                (repo, pool.submit(contextvars.copy_context().run, match_answers_in_repo, evt, text, repo, env))
+                for repo in repos
+            ]
+            batches = [(repo, future.result()) for repo, future in futures]
+    pooled: list[tuple[dict[str, Any], str | None]] = []
+    seen: set[str] = set()
+    for repo, answers in batches:
+        for answer in answers:
+            if answer["id"] in seen:
+                continue
+            seen.add(answer["id"])
+            pooled.append((answer, repo))
+    return pooled
 
 
 @on(
@@ -123,6 +423,16 @@ def relayed_text(evt: BaseHookEvent) -> str:
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
+            tool="SendMessage",
+            tool_input={"to": "replica-premise", "message": "He ruled the slower option out."},
+            env={"HOOKS_CCN_REPOS": os.pathsep.join(("/repos/one", "/repos/two"))},
+            commands={
+                f"{MATCH_ARGV_BASE} --repo /repos/one --": OTHER_RULING,
+                f"{MATCH_ARGV_BASE} --repo /repos/two --": SLOWER_RULING,
+            },
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=r"(?s)`cc-notes --repo /repos/two answer show <id>`[^\n]*\n```\n02550b0 2026-12-08 21:55 PST if ite slower[^\n]*\n```$"),
+        Input(
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}, {"label": "Drop it"}]}]},
             commands={"cc-notes answer match": SLOWER_RULING},
@@ -149,7 +459,27 @@ def relayed_text(evt: BaseHookEvent) -> str:
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            file=FileFixture(content='{"title": "Slower?", "blocks": []}'),
+            command='ccu decide ask-1 "$(cat {file})" --replace dec-2',
+            commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            file=FileFixture(content='{"title": "Slower?", "blocks": []}'),
+            command="ccu decide ask-1 $(cat {file}) --replace dec-2",
+            commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            file=FileFixture(content='{"title": "Stale?", "blocks": []}'),
+            command='cat > {file} <<\'EOF\'\n{"title": "Slower?", "blocks": []}\nEOF\nccu decide ask-1 "$(cat {file})" --replace dec-2',
+            commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING, f"{MATCH_ARGV} Stale?": "[]"},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
         Input(command='ccu task ask-7 "$(cat brief.md)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command='ccu task ask-7 "$(echo Drop the slower S3 Express)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command="ccu task ask-7 $(echo Drop the slower S3 Express) --role research", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
         Input(command='ccu steer drive-a "keep going"', commands={"cc-notes answer match": "[]"}): Allow(),
         Input(
             tool="SendMessage",
@@ -163,20 +493,14 @@ def relayed_text(evt: BaseHookEvent) -> str:
 def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
     if not (text := relayed_text(evt).strip()):
         return None
-    out = evt.ctx.call_cli(
-        [
-            "cc-notes", "answer", "match", "--json",
-            "--label", "scope:durable",
-            "--limit", str(RELAY_POOL), "--", text[:LLM_INPUT_CAP],
-        ],
-        timeout=RELAY_MATCH_TIMEOUT,
-        env={"PATH": cc_notes_search_path()},
-        throw=False,
-    )
-    if not (answers := parse_answers(out)):
+    matched = match_answers(evt, text, configured_repos())
+    if not matched:
         return None
+    answers = [answer for answer, _ in matched]
+    by_id = {answer["id"]: (answer, repo) for answer, repo in matched}
     asked = {"answer": Label(RELAY_PICK_QUESTION, answer_options(answers, "No recorded answer bears directly on this message."))}
     match (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) and decision.answers["answer"]:
-        case LabelAnswer(choice=choice) if choice != NO_ANSWER:
-            return evt.warn(RELAY_HEADER, "```", *(ruling_line(a) for a in answers if a["id"] == choice), "```")
+        case LabelAnswer(choice=choice) if choice != NO_ANSWER and choice in by_id:
+            answer, repo = by_id[choice]
+            return evt.warn(relay_header(repo), "```", ruling_line(answer), "```")
     return None

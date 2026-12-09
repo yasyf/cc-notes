@@ -1087,10 +1087,14 @@ def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
     Event.SessionStart,
     tests={
         Input(source="startup"): Warn(pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"),
+        Input(source="startup", env={"HOOKS_CCN_LEDGER_NOTE": "off"}): Allow(),
+        Input(source="startup", env={"HOOKS_CCN_LEDGER_NOTE": "on"}): Warn(
+            pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"
+        ),
         Input(source="compact"): Allow(),
     },
 )
 def steer_session_commitments(evt: SessionStartEvent) -> HookResult | None:
-    if evt.source == "compact" or evt.is_subagent:
+    if evt.source == "compact" or evt.is_subagent or reqenv.getenv("HOOKS_CCN_LEDGER_NOTE") == "off":
         return None
     return evt.warn(COMMITMENT_STEERING, _fence(COMMITMENT_COMMANDS))
