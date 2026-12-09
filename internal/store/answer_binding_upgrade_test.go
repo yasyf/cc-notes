@@ -1,13 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -17,7 +16,7 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-func dropAnswerBinding(t *testing.T, s *Store) queryMetadataSource {
+func dropAnswerBinding(t *testing.T, s *Store, keepLegacyActive bool) queryMetadataSource {
 	t.Helper()
 	q, err := queryMetadataIdentity(t.Context(), s, model.KindAnswer)
 	if err != nil {
@@ -29,13 +28,18 @@ func dropAnswerBinding(t *testing.T, s *Store) queryMetadataSource {
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
 		atom := queryMetadataAtom(q.binding)
-		if root := tx.Bucket(queryMetadataRootBucket); root != nil && root.Bucket(atom) != nil {
-			if err := root.DeleteBucket(atom); err != nil {
+		if generations := tx.Bucket(queryGenerationsBucket); generations != nil && generations.Bucket(atom) != nil {
+			if keepLegacyActive {
+				if err := copyBoltBucket(generations, generations.Bucket(atom), queryMetadataAtom("legacy-v10-answer-binding")); err != nil {
+					return err
+				}
+			}
+			if err := generations.DeleteBucket(atom); err != nil {
 				return err
 			}
 		}
-		if generations := tx.Bucket(queryGenerationsBucket); generations != nil && generations.Bucket(atom) != nil {
-			if err := generations.DeleteBucket(atom); err != nil {
+		if root := tx.Bucket(queryMetadataRootBucket); root != nil && root.Bucket(atom) != nil {
+			if err := root.DeleteBucket(atom); err != nil {
 				return err
 			}
 		}
@@ -53,6 +57,19 @@ func dropAnswerBinding(t *testing.T, s *Store) queryMetadataSource {
 	return q
 }
 
+func copyBoltBucket(parent, src *bolt.Bucket, name []byte) error {
+	dst, err := parent.CreateBucketIfNotExists(name)
+	if err != nil {
+		return err
+	}
+	return src.ForEach(func(k, v []byte) error {
+		if sub := src.Bucket(k); sub != nil {
+			return copyBoltBucket(dst, sub, bytes.Clone(k))
+		}
+		return dst.Put(bytes.Clone(k), bytes.Clone(v))
+	})
+}
+
 func TestAnswerReadsBuildAMissingBindingAfterAVersionBump(t *testing.T) {
 	s := initStore(t)
 	for i := range 3 {
@@ -68,7 +85,7 @@ func TestAnswerReadsBuildAMissingBindingAfterAVersionBump(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dropAnswerBinding(t, s)
+	dropAnswerBinding(t, s, true)
 
 	got, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, asked)
 	if err != nil {
@@ -77,12 +94,13 @@ func TestAnswerReadsBuildAMissingBindingAfterAVersionBump(t *testing.T) {
 	if len(got.Answers) != 3 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("rebuilt corpus differs:\n got %+v\nwant %+v", got, want)
 	}
-	if _, _, err := s.StatusMetadata(t.Context(), model.KindAnswer); err != nil {
-		t.Fatalf("status after a version bump: %v", err)
+	status, hit, err := s.StatusMetadata(t.Context(), model.KindAnswer)
+	if err != nil || !hit || len(status.Records) != 3 {
+		t.Fatalf("status after a version bump = %d, %t, %v; want 3, true, nil", len(status.Records), hit, err)
 	}
 }
 
-func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testing.T) {
+func TestAnswerBindingRebuildUnlocksDuringBuildAndIncludesConcurrentWrites(t *testing.T) {
 	s := initStore(t)
 	note, err := s.Create(t.Context(), noteOps("existing note"))
 	if err != nil {
@@ -101,25 +119,29 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 			firstAnswer = created
 		}
 	}
-	dropAnswerBinding(t, s)
+	asked := answermatch.Tokenize("restart the daemon")
+	if _, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, asked); err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := s.StatusMetadata(t.Context(), model.KindNote); err != nil || !hit {
+		t.Fatalf("initial note status = %t, %v", hit, err)
+	}
+	dropAnswerBinding(t, s, true)
 
-	var totalFolds atomic.Int64
-	var foldsBeforeSwap atomic.Int64
-	var foldsAtSwapStart atomic.Int64
-	var foldsAtSwapEnd atomic.Int64
-	var lockFreeDuringFold atomic.Bool
+	var rebuilds atomic.Int64
+	var lockFreeDuringBuild atomic.Bool
 	var lockHeldDuringSwap atomic.Bool
-	folding := make(chan struct{})
+	built := make(chan struct{})
 	resume := make(chan struct{})
 
-	hooks := &sourceSyncHooks{
-		afterFold: func() {
+	buildCtx := context.WithValue(t.Context(), rebuildHookKey{}, &rebuildHooks{
+		onRebuild: func() { rebuilds.Add(1) },
+		afterBuild: func() {
 			if lock, err := managed.TryLock(s.recordsCommonDir, true); err == nil && lock != nil {
-				lockFreeDuringFold.Store(true)
+				lockFreeDuringBuild.Store(true)
 				_ = lock.Close()
 			}
-			foldsBeforeSwap.Store(totalFolds.Load())
-			close(folding)
+			close(built)
 			<-resume
 		},
 		beforeSwap: func() {
@@ -128,16 +150,8 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 			} else if lock != nil {
 				_ = lock.Close()
 			}
-			foldsAtSwapStart.Store(totalFolds.Load())
 		},
-		afterSwap: func() {
-			foldsAtSwapEnd.Store(totalFolds.Load())
-		},
-	}
-
-	buildCtx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &totalFolds)
-	buildCtx = context.WithValue(buildCtx, sourceSyncHookKey{}, hooks)
-	asked := answermatch.Tokenize("restart the daemon")
+	})
 
 	type matchResult struct {
 		corpus AnswerMatchCorpus
@@ -149,10 +163,10 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 		done <- matchResult{corpus: corpus, err: err}
 	}()
 
-	<-folding
-	if !lockFreeDuringFold.Load() {
+	<-built
+	if !lockFreeDuringBuild.Load() {
 		close(resume)
-		t.Fatal("exclusive authority lock was held while folding answer rows")
+		t.Fatal("exclusive authority lock was held while building reindex")
 	}
 
 	notes, hit, err := s.StatusMetadata(t.Context(), model.KindNote)
@@ -184,10 +198,27 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 	}
 
 	t.Setenv(managed.LockWaitEnv, "100ms")
-	if _, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, asked); !errors.Is(err, managed.ErrBusy) {
+	var concurrentRebuilds atomic.Int64
+	concurrentCtx := context.WithValue(t.Context(), rebuildHookKey{}, &rebuildHooks{
+		onRebuild: func() { concurrentRebuilds.Add(1) },
+	})
+	fallback, err := s.IndexedAnswerMatches(concurrentCtx, []string{"scope:durable"}, answermatch.Tokenize("concurrent"))
+	if err != nil {
 		t.Setenv(managed.LockWaitEnv, "")
 		close(resume)
-		t.Fatalf("answer reader behind active build with short wait = %v; want ErrBusy", err)
+		t.Fatalf("concurrent answer match during rebuild failed: %v", err)
+	}
+	if len(fallback.Answers) != 4 {
+		t.Setenv(managed.LockWaitEnv, "")
+		close(resume)
+		t.Fatalf("concurrent answer match fallback returned %d answers; want 4", len(fallback.Answers))
+	}
+	assertSingleTermMatch(t, fallback, "concurrent", added.EntityID())
+	statusDuring, statusHit, err := s.StatusMetadata(concurrentCtx, model.KindAnswer)
+	if err != nil || statusHit || statusDuring.Captured == nil {
+		t.Setenv(managed.LockWaitEnv, "")
+		close(resume)
+		t.Fatalf("concurrent answer StatusMetadata during rebuild = hit=%t captured=%v err=%v; want false, non-nil, nil", statusHit, statusDuring.Captured != nil, err)
 	}
 	t.Setenv(managed.LockWaitEnv, "")
 
@@ -199,8 +230,8 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 	if !lockHeldDuringSwap.Load() {
 		t.Fatal("exclusive authority lock was not held during swap")
 	}
-	if foldsBeforeSwap.Load() != 3 || foldsAtSwapStart.Load() != 3 || foldsAtSwapEnd.Load() != 3 {
-		t.Fatalf("fold counts beforeSwap=%d swapStart=%d swapEnd=%d; want 3, 3, 3", foldsBeforeSwap.Load(), foldsAtSwapStart.Load(), foldsAtSwapEnd.Load())
+	if rebuilds.Load() != 1 || concurrentRebuilds.Load() != 0 {
+		t.Fatalf("rebuild counts builder=%d concurrent=%d; want 1, 0", rebuilds.Load(), concurrentRebuilds.Load())
 	}
 	if len(result.corpus.Answers) != 4 {
 		t.Fatalf("built binding has %d answers; want 4", len(result.corpus.Answers))
@@ -216,16 +247,21 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 		t.Fatalf("built binding missing concurrently added answer %s: %+v", added.EntityID(), result.corpus.Answers)
 	}
 
-	concurrentMatch, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, answermatch.Tokenize("concurrent"))
+	var postLoads atomic.Int64
+	postCtx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &postLoads)
+	concurrentMatch, err := s.IndexedAnswerMatches(postCtx, []string{"scope:durable"}, answermatch.Tokenize("concurrent"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertSingleTermMatch(t, concurrentMatch, "concurrent", added.EntityID())
-	editedMatch, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, answermatch.Tokenize("edited"))
+	editedMatch, err := s.IndexedAnswerMatches(postCtx, []string{"scope:durable"}, answermatch.Tokenize("edited"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertSingleTermMatch(t, editedMatch, "edited", firstAnswer.EntityID())
+	if postLoads.Load() != 0 {
+		t.Fatalf("indexed reads after rebuild folded %d rows; want 0", postLoads.Load())
+	}
 	if _, err := s.Append(t.Context(), refs.For(model.KindAnswer, added.EntityID()), []model.Op{
 		model.SetBody{Body: "followup after build"},
 	}); err != nil {
@@ -233,7 +269,7 @@ func TestAnswerBindingBuildUnlocksDuringFoldAndIncludesConcurrentWrites(t *testi
 	}
 }
 
-func TestAnswerBindingBuildRunsOnceAndSecondSwapIsNoOp(t *testing.T) {
+func TestAnswerBindingRebuildRacingBuildersBuildOnce(t *testing.T) {
 	s := initStore(t)
 	for i := range 3 {
 		if _, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
@@ -243,21 +279,23 @@ func TestAnswerBindingBuildRunsOnceAndSecondSwapIsNoOp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	q := dropAnswerBinding(t, s)
+	q := dropAnswerBinding(t, s, false)
 
-	var loads1 atomic.Int64
-	var loads2 atomic.Int64
-	folding := make(chan struct{})
+	var rebuilds1 atomic.Int64
+	var rebuilds2 atomic.Int64
+	built := make(chan struct{})
 	resume := make(chan struct{})
 
-	ctx1 := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &loads1)
-	ctx1 = context.WithValue(ctx1, sourceSyncHookKey{}, &sourceSyncHooks{
-		afterFold: func() {
-			close(folding)
+	ctx1 := context.WithValue(t.Context(), rebuildHookKey{}, &rebuildHooks{
+		onRebuild: func() { rebuilds1.Add(1) },
+		afterBuild: func() {
+			close(built)
 			<-resume
 		},
 	})
-	ctx2 := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &loads2)
+	ctx2 := context.WithValue(t.Context(), rebuildHookKey{}, &rebuildHooks{
+		onRebuild: func() { rebuilds2.Add(1) },
+	})
 	asked := answermatch.Tokenize("restart the daemon")
 
 	type matchResult struct {
@@ -265,136 +303,122 @@ func TestAnswerBindingBuildRunsOnceAndSecondSwapIsNoOp(t *testing.T) {
 		err    error
 	}
 	done1 := make(chan matchResult, 1)
-	done2 := make(chan matchResult, 1)
 	go func() {
 		corpus, err := s.IndexedAnswerMatches(ctx1, []string{"scope:durable"}, asked)
 		done1 <- matchResult{corpus: corpus, err: err}
 	}()
-	<-folding
-	go func() {
-		corpus, err := s.IndexedAnswerMatches(ctx2, []string{"scope:durable"}, asked)
-		done2 <- matchResult{corpus: corpus, err: err}
-	}()
-	select {
-	case res := <-done2:
+
+	<-built
+	res2, err := s.IndexedAnswerMatches(ctx2, []string{"scope:durable"}, asked)
+	if err != nil {
 		close(resume)
-		t.Fatalf("second answer reader returned before build finished: %+v, %v", res.corpus, res.err)
-	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("racing answer reader during rebuild failed: %v", err)
 	}
-	close(resume)
-	res1 := <-done1
-	res2 := <-done2
-	if res1.err != nil || res2.err != nil {
-		t.Fatalf("concurrent readers failed: first=%v second=%v", res1.err, res2.err)
+	if len(res2.Answers) != 3 {
+		close(resume)
+		t.Fatalf("racing answer reader returned %d answers; want 3", len(res2.Answers))
 	}
-	if len(res1.corpus.Answers) != 3 || len(res2.corpus.Answers) != 3 {
-		t.Fatalf("concurrent readers returned %d and %d answers; want 3, 3", len(res1.corpus.Answers), len(res2.corpus.Answers))
-	}
-	if loads1.Load() != 3 || loads2.Load() != 0 {
-		t.Fatalf("fold counts first=%d second=%d; want 3, 0", loads1.Load(), loads2.Load())
+	if rebuilds2.Load() != 0 {
+		close(resume)
+		t.Fatalf("racing answer reader started %d rebuilds while first held rebuild lock; want 0", rebuilds2.Load())
 	}
 
-	dropAnswerBinding(t, s)
-	snap1, needed1, err := q.snapshotSourceSync(t.Context())
-	if err != nil || !needed1 {
-		t.Fatalf("snapshot1 = %t, %v; want true, nil", needed1, err)
+	close(resume)
+	res1 := <-done1
+	if res1.err != nil {
+		t.Fatalf("first builder failed: %v", res1.err)
 	}
-	built1, err := q.buildSourceSync(t.Context(), snap1)
-	if err != nil {
-		t.Fatal(err)
+	if len(res1.corpus.Answers) != 3 || rebuilds1.Load() != 1 {
+		t.Fatalf("first builder answers=%d rebuilds=%d; want 3, 1", len(res1.corpus.Answers), rebuilds1.Load())
 	}
-	snap2, needed2, err := q.snapshotSourceSync(t.Context())
-	if err != nil || !needed2 {
-		t.Fatalf("snapshot2 = %t, %v; want true, nil", needed2, err)
-	}
-	built2, err := q.buildSourceSync(t.Context(), snap2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := q.swapSourceSync(t.Context(), snap1, built1); err != nil {
-		t.Fatal(err)
-	}
-	seq1, txID1 := queryIndexGeneration(t, q)
-	var secondSwapLoads atomic.Int64
-	secondSwapCtx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &secondSwapLoads)
-	if err := q.swapSourceSync(secondSwapCtx, snap2, built2); err != nil {
-		t.Fatal(err)
-	}
-	seq2, txID2 := queryIndexGeneration(t, q)
-	if seq2 != seq1 || txID2 != txID1 || secondSwapLoads.Load() != 0 {
-		t.Fatalf("second swap was not a no-op: seq %s->%s txID %d->%d loads=%d", seq1, seq2, txID1, txID2, secondSwapLoads.Load())
+
+	rebuilt, err := q.rebuildMissingBinding(ctx2)
+	if err != nil || !rebuilt || rebuilds2.Load() != 0 {
+		t.Fatalf("second rebuildMissingBinding after first finished = rebuilt=%t rebuilds=%d err=%v; want true, 0, nil", rebuilt, rebuilds2.Load(), err)
 	}
 }
 
-func TestAnswerBindingSwapFoldsOnlyDeltaUnderExclusiveLock(t *testing.T) {
-	s := initStore(t)
-	for i := range 3 {
-		if _, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
-			Nonce: model.NewNonce(), Title: fmt.Sprintf("restart the daemon %d", i), Body: "yes, restart it",
-			Tags: []string{"scope:durable"},
-		}}); err != nil {
+func TestAnswerBindingSwapRowWritesConstantAtOneAndHundred(t *testing.T) {
+	measure := func(t *testing.T, n int, concurrentWrite bool) (buildWrites, swapWrites int64) {
+		t.Helper()
+		s := initStore(t)
+		if _, err := s.Create(t.Context(), noteOps("existing note")); err != nil {
 			t.Fatal(err)
 		}
-	}
-	q := dropAnswerBinding(t, s)
-
-	var buildLoads atomic.Int64
-	buildCtx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &buildLoads)
-	snap, needed, err := q.snapshotSourceSync(buildCtx)
-	if err != nil || !needed {
-		t.Fatalf("snapshot = %t, %v; want true, nil", needed, err)
-	}
-	built, err := q.buildSourceSync(buildCtx, snap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if buildLoads.Load() != 3 {
-		t.Fatalf("unlocked build folded %d answers; want 3", buildLoads.Load())
-	}
-
-	added, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
-		Nonce: model.NewNonce(), Title: "restart the daemon delta", Body: "changed after snapshot",
-		Tags: []string{"scope:durable"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	dropAnswerBinding(t, s)
-
-	var swapLoads atomic.Int64
-	var lockHeld atomic.Bool
-	swapCtx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &swapLoads)
-	swapCtx = context.WithValue(swapCtx, sourceSyncHookKey{}, &sourceSyncHooks{
-		beforeSwap: func() {
-			if lock, err := managed.TryLock(s.recordsCommonDir, true); err == nil && lock == nil {
-				lockHeld.Store(true)
-			} else if lock != nil {
-				_ = lock.Close()
+		for i := range n {
+			if _, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
+				Nonce: model.NewNonce(), Title: fmt.Sprintf("restart daemon question %d", i), Body: fmt.Sprintf("answer body %d", i),
+				Tags: []string{"scope:durable"},
+			}}); err != nil {
+				t.Fatal(err)
 			}
-		},
-	})
-	if err := q.swapSourceSync(swapCtx, snap, built); err != nil {
-		t.Fatal(err)
-	}
-	if !lockHeld.Load() {
-		t.Fatal("exclusive authority lock was not held during swap")
-	}
-	if swapLoads.Load() != 1 {
-		t.Fatalf("swap folded %d answers under exclusive lock; want 1", swapLoads.Load())
+		}
+		asked := answermatch.Tokenize("restart daemon")
+		if _, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, asked); err != nil {
+			t.Fatal(err)
+		}
+		if _, hit, err := s.StatusMetadata(t.Context(), model.KindNote); err != nil || !hit {
+			t.Fatalf("initial note status = %t, %v", hit, err)
+		}
+		dropAnswerBinding(t, s, true)
+
+		var writes atomic.Int64
+		var writesAtSwapStart atomic.Int64
+		var writesAtSwapEnd atomic.Int64
+		ctx := context.WithValue(t.Context(), managedRowWriteWorkKey{}, &writes)
+		ctx = context.WithValue(ctx, rebuildHookKey{}, &rebuildHooks{
+			afterBuild: func() {
+				if !concurrentWrite {
+					return
+				}
+				if _, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
+					Nonce: model.NewNonce(), Title: "restart daemon concurrent delta", Body: "added during build",
+					Tags: []string{"scope:durable"},
+				}}); err != nil {
+					t.Errorf("concurrent write during build: %v", err)
+				}
+			},
+			beforeSwap: func() { writesAtSwapStart.Store(writes.Load()) },
+			afterSwap:  func() { writesAtSwapEnd.Store(writes.Load()) },
+		})
+
+		got, err := s.IndexedAnswerMatches(ctx, []string{"scope:durable"}, asked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAnswers := n
+		if concurrentWrite {
+			wantAnswers++
+		}
+		if len(got.Answers) != wantAnswers {
+			t.Fatalf("N=%d concurrent=%t: got %d answers; want %d", n, concurrentWrite, len(got.Answers), wantAnswers)
+		}
+		buildWrites = writesAtSwapStart.Load()
+		swapWrites = writesAtSwapEnd.Load() - buildWrites
+		return buildWrites, swapWrites
 	}
 
-	got, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, answermatch.Tokenize("restart the daemon"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got.Answers) != 4 {
-		t.Fatalf("built corpus has %d answers; want 4", len(got.Answers))
-	}
-	deltaMatch, err := s.IndexedAnswerMatches(t.Context(), []string{"scope:durable"}, answermatch.Tokenize("delta"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertSingleTermMatch(t, deltaMatch, "delta", added.EntityID())
+	t.Run("no concurrent writes", func(t *testing.T) {
+		build1, swap1 := measure(t, 1, false)
+		build100, swap100 := measure(t, 100, false)
+		if build100-build1 < 99 {
+			t.Fatalf("unlocked build writes did not grow with corpus: N=1 wrote %d, N=100 wrote %d", build1, build100)
+		}
+		if swap1 != 0 || swap100 != 0 || swap1 != swap100 {
+			t.Fatalf("exclusive-lock swap writes grew or were non-zero: N=1 wrote %d, N=100 wrote %d; want 0, 0", swap1, swap100)
+		}
+	})
+
+	t.Run("one concurrent write", func(t *testing.T) {
+		build1, swap1 := measure(t, 1, true)
+		build100, swap100 := measure(t, 100, true)
+		if build100-build1 < 99 {
+			t.Fatalf("unlocked build writes did not grow with corpus: N=1 wrote %d, N=100 wrote %d", build1, build100)
+		}
+		if swap1 != 1 || swap100 != 1 || swap1 != swap100 {
+			t.Fatalf("exclusive-lock swap writes must match delta only: N=1 wrote %d, N=100 wrote %d; want 1, 1", swap1, swap100)
+		}
+	})
 }
 
 func assertSingleTermMatch(t *testing.T, corpus AnswerMatchCorpus, term string, want model.EntityID) {

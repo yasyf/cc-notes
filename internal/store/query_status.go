@@ -110,6 +110,16 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 	if err != nil {
 		return StatusMetadata{}, false, err
 	}
+	if !hit && result.Captured == nil {
+		if s.pins != nil {
+			result.Captured = s.Pinned(maps.Clone(s.pins))
+		} else {
+			result.Captured, err = s.PinnedKinds(ctx, kinds...)
+			if err != nil {
+				return StatusMetadata{}, false, err
+			}
+		}
+	}
 	return result, hit, nil
 }
 

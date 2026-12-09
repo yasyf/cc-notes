@@ -130,16 +130,16 @@ func Lock(ctx context.Context, commonDir string, exclusive bool) (*os.File, erro
 	return lockAt(ctx, authorityLockPath(commonDir), false, 2*lockWait)
 }
 
+// TryLockRebuild takes the rebuild lock without waiting, returning a nil file
+// when another rebuild already holds it.
+func TryLockRebuild(commonDir string) (*os.File, error) {
+	return tryLockAt(rebuildLockPath(commonDir), true)
+}
+
 // LockRebuild serializes authority rebuilds, which build without the authority
 // lock, failing with ErrBusy once another rebuild has kept it past Wait(lockWait).
 func LockRebuild(ctx context.Context, commonDir string) (*os.File, error) {
 	return lockAt(ctx, rebuildLockPath(commonDir), true, lockWait)
-}
-
-// WaitRebuild serializes background authority builds with the read wait,
-// failing with ErrBusy once another build has kept it past Wait(2*lockWait).
-func WaitRebuild(ctx context.Context, commonDir string) (*os.File, error) {
-	return lockAt(ctx, rebuildLockPath(commonDir), true, 2*lockWait)
 }
 
 // AwaitRebuild takes the rebuild lock once any rebuild holding it finishes,

@@ -252,22 +252,34 @@ func (q queryMetadataSource) walk(tx *bolt.Tx, index, prefix []byte, includeDele
 func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read func(*bolt.Tx, queryMetadataSource) (T, error)) (value T, hit bool, err error) {
 	for {
 		activate := false
-		needSync := false
+		needRebuild := false
 		run := func(tx *bolt.Tx, writable bool) error {
 			if queryMetadataBinding(tx, q.binding) != nil {
 				if err := validateQueryMetadataBinding(tx, q); err != nil {
 					return err
 				}
 			}
-			synchronized, err := q.sourceSynchronized(tx)
+			state, err := q.answerSourceState(tx)
 			if err != nil {
 				return err
 			}
-			if !synchronized {
+			switch state {
+			case answerSourceMissingBinding:
 				if !q.skipSourceSync {
-					needSync = true
+					needRebuild = true
 				}
 				return nil
+			case answerSourceStale:
+				if q.skipSourceSync {
+					return nil
+				}
+				if !writable {
+					activate = true
+					return nil
+				}
+				if err := q.synchronizeSource(ctx, tx); err != nil {
+					return err
+				}
 			}
 			if err := validateQueryMetadataBinding(tx, q); err != nil {
 				return err
@@ -329,9 +341,10 @@ func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read fu
 			return nil
 		}
 		err = q.store.managedView(ctx, func(tx *bolt.Tx) error { return run(tx, false) })
-		if err == nil && needSync {
-			err = q.syncSource(ctx)
-			if err == nil {
+		if err == nil && needRebuild {
+			var rebuilt bool
+			rebuilt, err = q.rebuildMissingBinding(ctx)
+			if err == nil && rebuilt {
 				continue
 			}
 		}
@@ -339,9 +352,10 @@ func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read fu
 			err = q.store.withManagedExclusive(ctx, func(db *bolt.DB) error {
 				return db.Update(func(tx *bolt.Tx) error { return run(tx, true) })
 			})
-			if err == nil && needSync {
-				err = q.syncSource(ctx)
-				if err == nil {
+			if err == nil && needRebuild {
+				var rebuilt bool
+				rebuilt, err = q.rebuildMissingBinding(ctx)
+				if err == nil && rebuilt {
 					continue
 				}
 			}

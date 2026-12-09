@@ -187,7 +187,12 @@ func (s *Store) managedView(ctx context.Context, read func(*bolt.Tx) error) (err
 	return errors.Join(err, s.CheckRecords(), ctx.Err())
 }
 
+type managedRowWriteWorkKey struct{}
+
 func (s *Store) withManagedExclusive(ctx context.Context, fn func(*bolt.DB) error) (err error) {
+	if err := s.CheckRecords(); err != nil {
+		return err
+	}
 	lock, err := managed.Lock(ctx, s.recordsCommonDir, true)
 	if err != nil {
 		return err
@@ -777,6 +782,7 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
 	initialize := cursor == "" && !bytes.HasPrefix(first, prefix)
+	writes, _ := ctx.Value(managedRowWriteWorkKey{}).(*atomic.Int64)
 	batch := make(queryGenerationBatch)
 	for _, update := range intent.Updates {
 		parsed, err := refs.Parse(update.Ref)
@@ -794,6 +800,9 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 			if err := batch.deleteMetadata(tx, binding, parsed.ID); err != nil {
 				return err
 			}
+			if writes != nil {
+				writes.Add(1)
+			}
 		} else if err := tips.Put([]byte(update.Ref), []byte(update.New)); err != nil {
 			return err
 		}
@@ -804,6 +813,9 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 		}
 		if err := batch.replaceMetadata(tx, row); err != nil {
 			return err
+		}
+		if writes != nil {
+			writes.Add(1)
 		}
 	}
 	if err := batch.flush(ctx, tx); err != nil {
