@@ -493,6 +493,7 @@ jobs:
         with:
           name: web-dist
           path: web/dist
+          retention-days: 3
 
   webui:
     runs-on: ubuntu-latest

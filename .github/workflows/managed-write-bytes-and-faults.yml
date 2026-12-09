@@ -38,3 +38,4 @@ jobs:
           name: managed-write-bytes-and-faults
           path: ${{ runner.temp }}/write-cost-*-artifacts
           if-no-files-found: error
+          retention-days: 3
