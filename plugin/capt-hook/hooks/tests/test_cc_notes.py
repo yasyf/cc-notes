@@ -48,6 +48,8 @@ from hooks.answers import (
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
     CapturedAnswers,
+    NO_ANSWER_OPTION,
+    PROMPT_ANSWER_INSTRUCTIONS,
     RetrievalText,
     SupersedeTriage,
     SupersedeVerdict,
@@ -55,6 +57,7 @@ from hooks.answers import (
     extract_owner_text,
     float_prompt_answers,
     heuristic_scope,
+    pick_prompt_answer,
     populate_answer_retrieval_text,
     record_chat_orders,
     record_user_answers,
@@ -197,6 +200,7 @@ from hooks.compact import (
 from hooks.relay import (
     OTHER_RULING,
     RELAY_HEADER,
+    RELAY_PICK_QUESTION,
     SLOWER_RULING,
     relayed_text,
     surface_owner_rulings_before_relay,
@@ -5149,7 +5153,11 @@ def test_branch_answers_scope_the_floats_to_the_current_branch(monkeypatch, tmp_
     stage_prompt_answers(evt)
     options = offered(asked, "answer")
     check("branch scope: the pick sees only the branch answer", list(options) == ["none", "auth001aaaa"], repr(options))
-    check("branch scope: the pick sees the chosen answer, not just the question", options.get("auth001aaaa") == "Session store? → Redis", repr(options))
+    check(
+        "branch scope: the pick sees the chosen answer, not just the question",
+        options.get("auth001aaaa") == "Question it settled: Session store? | Recorded answer: Redis",
+        repr(options),
+    )
     check("branch scope: the pick reads the prompt", asked and asked[0][0] == "apply the incident fix", repr(asked))
     check("branch scope: a picked id outside the candidates floats nothing", float_prompt_answers(prompt_event(monkeypatch, tmp_path / "prompt", rows)) is None)
 
@@ -7902,18 +7910,20 @@ def test_answer_options_uses_retrieval_text_and_hydrates_ccx_pool(monkeypatch, t
     opts = common.answer_options([with_rt, without_rt, blank_rt], "None fits.")
     check("answer_options: none option kept", opts[NO_ANSWER] == "None fits.", repr(opts))
     check(
-        "answer_options: uses retrieval_text when present without chopping Answer:",
-        opts["ansrt001aaaa"] == " ".join(long_retrieval.split()) and "ya no hand tiner" not in (opts["ansrt001aaaa"] or ""),
+        "answer_options: pairs title and retrieval_text side by side without chopping Answer:",
+        opts["ansrt001aaaa"]
+        == f"Question it settled: 2026-12-08, chat: ya no hand tiner | Recorded answer: {' '.join(long_retrieval.split())}"
+        and "ya no hand tiner bullshit" not in (opts["ansrt001aaaa"] or ""),
         repr(opts["ansrt001aaaa"]),
     )
     check(
-        "answer_options: falls back to title + body when retrieval_text absent",
-        opts["ansno002bbbb"] == "Which cache backend? → Redis",
+        "answer_options: falls back to body when retrieval_text absent",
+        opts["ansno002bbbb"] == "Question it settled: Which cache backend? | Recorded answer: Redis",
         repr(opts["ansno002bbbb"]),
     )
     check(
-        "answer_options: falls back to title + body when retrieval_text whitespace-only",
-        opts["ansbl003cccc"] == "Indent style? → Tabs",
+        "answer_options: falls back to body when retrieval_text whitespace-only",
+        opts["ansbl003cccc"] == "Question it settled: Indent style? | Recorded answer: Tabs",
         repr(opts["ansbl003cccc"]),
     )
 
@@ -7949,6 +7959,60 @@ def test_answer_options_uses_retrieval_text_and_hydrates_ccx_pool(monkeypatch, t
         == ["Clean BM25 retrieval text.", "Hydrated dense retrieval text.", "Already clean dense text."]
         and sum(1 for c in cli_calls if "show" in c) == 1,
         repr((pooled, cli_calls)),
+    )
+
+
+def test_answer_pick_side_by_side_and_equal_none(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    answer = durable_answer(
+        "side001aaaa",
+        title="Which cache backend?",
+        body="raw redis body",
+    ) | {"retrieval_text": "Cache backend choice: use Redis."}
+    want_option = "Question it settled: Which cache backend? | Recorded answer: Cache backend choice: use Redis."
+
+    evt = prompt_event(monkeypatch, tmp_path / "prompt", [answer], prompt="what is the deploy status?")
+    asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(evt.ctx, "decide", stub_decide(PICK_NONE, asked))
+    picked = pick_prompt_answer(evt, "what is the deploy status?", [answer])
+    check("side-by-side prompt: choosing none returns None", picked is None, repr(picked))
+    check(
+        "side-by-side prompt: offers equal none option with shared instructions",
+        len(asked) == 1
+        and asked[0][1]["answer"].instructions == PROMPT_ANSWER_INSTRUCTIONS
+        and asked[0][1]["answer"].options[NO_ANSWER] == NO_ANSWER_OPTION
+        and asked[0][1]["answer"].options["side001aaaa"] == want_option,
+        repr(asked),
+    )
+
+    stage_evt = prompt_event(monkeypatch, tmp_path / "stage", [answer], prompt="what is the deploy status?")
+    monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide(PICK_NONE))
+    stage_prompt_answers(stage_evt)
+    check(
+        "side-by-side prompt: choosing none stages nothing to float",
+        float_prompt_answers(prompt_event(monkeypatch, tmp_path / "stage", [answer])) is None,
+    )
+
+    relay_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": "what is the deploy status?"},
+        cwd=str(tmp_path),
+        session_dir=tmp_path / "relay",
+    )
+    relay_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(relay_evt.ctx, "call_cli", lambda *_a, **_kw: json.dumps([answer]))
+    monkeypatch.setattr(relay_evt.ctx, "decide", stub_decide(PICK_NONE, relay_asked))
+    with reqenv.use_request(reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="relay-none")):
+        relay_res = surface_owner_rulings_before_relay(relay_evt)
+    check("side-by-side relay: choosing none shows nothing", relay_res is None, repr(relay_res))
+    check(
+        "side-by-side relay: shares instructions, equal none option, and side-by-side option text",
+        RELAY_PICK_QUESTION == PROMPT_ANSWER_INSTRUCTIONS
+        and len(relay_asked) == 1
+        and relay_asked[0][1]["answer"].instructions == PROMPT_ANSWER_INSTRUCTIONS
+        and relay_asked[0][1]["answer"].options[NO_ANSWER] == NO_ANSWER_OPTION
+        and relay_asked[0][1]["answer"].options["side001aaaa"] == want_option,
+        repr(relay_asked),
     )
 
 

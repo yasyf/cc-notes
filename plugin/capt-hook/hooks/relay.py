@@ -28,7 +28,7 @@ from captain_hook.cmd import Call, Cmd
 from captain_hook.util import reqenv
 from spawnllm import Label, LabelAnswer
 
-from .answers import PROMPT_ANSWER_INSTRUCTIONS
+from .answers import NO_ANSWER_OPTION, PROMPT_ANSWER_INSTRUCTIONS
 from .common import (
     LLM_INPUT_CAP,
     NO_ANSWER,
@@ -497,7 +497,7 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
         return None
     answers = [answer for answer, _ in matched]
     by_id = {answer["id"]: (answer, repo) for answer, repo in matched}
-    asked = {"answer": Label(RELAY_PICK_QUESTION, answer_options(answers, "No recorded answer bears directly on this message."))}
+    asked = {"answer": Label(RELAY_PICK_QUESTION, answer_options(answers, NO_ANSWER_OPTION))}
     match (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) and decision.answers["answer"]:
         case LabelAnswer(choice=choice) if choice != NO_ANSWER and choice in by_id:
             answer, repo = by_id[choice]
