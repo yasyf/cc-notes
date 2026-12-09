@@ -912,7 +912,7 @@ def _restore_parts(sections: Sequence[Sequence[str]]) -> list[str]:
 
 
 def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
-    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+    with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         queued = pending.parts.get(agent_key(evt), [])
         part = queued.pop(0) if queued else None
     return evt.warn(part) if part else None
