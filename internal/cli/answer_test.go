@@ -13,6 +13,7 @@ type answerSummaryJSON struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
 	Body           string   `json:"body"`
+	RetrievalText  string   `json:"retrieval_text"`
 	Tags           []string `json:"tags"`
 	Author         string   `json:"author"`
 	UpdatedAt      string   `json:"updated_at"`
@@ -250,5 +251,40 @@ func TestAnswerRetrievalTextRoundTrip(t *testing.T) {
 	superseded := mustJSON[answerFullJSON](t, mustRun(t, dir, "answer", "show", first.ID, "--json"))
 	if superseded.RetrievalText != edited.RetrievalText || !slices.Equal(superseded.SupersededBy, []string{second.ID}) {
 		t.Fatalf("after supersede answer show --json = %+v", superseded)
+	}
+}
+
+func TestAnswerMatchJSONCarriesRetrievalText(t *testing.T) {
+	dir := initRepo(t)
+	withRT := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--label", "scope:durable",
+		"--body", "do hubrid dense + sparse",
+		"--retrieval-text", "Retrieval method: use hybrid dense plus sparse retrieval.",
+		"--", "2026-12-08, chat: do hubrid dense + sparse"))
+	withoutRT := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--label", "scope:durable",
+		"--body", "keep hybrid index warm",
+		"--", "Should the hybrid index stay warm?"))
+
+	raw := mustRun(t, dir, "answer", "match", "hybrid", "--json", "--label", "scope:durable")
+	matched := mustJSON[[]map[string]any](t, raw)
+	byID := make(map[string]map[string]any, len(matched))
+	for _, row := range matched {
+		byID[row["id"].(string)] = row
+	}
+	if got := byID[withRT.ID]["retrieval_text"]; got != "Retrieval method: use hybrid dense plus sparse retrieval." {
+		t.Fatalf("answer match --json with retrieval_text = %#v", byID[withRT.ID])
+	}
+	if _, ok := byID[withoutRT.ID]["retrieval_text"]; ok {
+		t.Fatalf("answer match --json without retrieval_text unexpectedly included key: %#v", byID[withoutRT.ID])
+	}
+
+	listed := mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "list", "--json", "--label", "scope:durable"))
+	listByID := make(map[string]answerSummaryJSON, len(listed))
+	for _, row := range listed {
+		listByID[row.ID] = row
+	}
+	if listByID[withRT.ID].RetrievalText != "Retrieval method: use hybrid dense plus sparse retrieval." || listByID[withoutRT.ID].RetrievalText != "" {
+		t.Fatalf("answer list --json retrieval_text = %+v", listByID)
 	}
 }

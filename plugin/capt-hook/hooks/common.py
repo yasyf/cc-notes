@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
 from itertools import takewhile
@@ -38,7 +40,7 @@ ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
 NO_ANSWER = "none"
-OPTION_DESCRIPTION_CAP = 400
+OPTION_DESCRIPTION_CAP = 1000
 COMPACT_DIGEST_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
 RULING_QUESTION_CAP = 160
@@ -612,8 +614,14 @@ def queued_owner_raw(event: Any) -> str | None:
     return None
 
 
+def answer_option_text(answer: dict[str, Any]) -> str:
+    if retrieval := (answer.get("retrieval_text") or "").strip():
+        return flat_clip(retrieval, OPTION_DESCRIPTION_CAP)
+    return flat_clip(f"{answer_question(answer)} → {answer_text(answer)}", OPTION_DESCRIPTION_CAP)
+
+
 def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:
-    return {NO_ANSWER: none, **{a["id"]: flat_clip(f"{answer_question(a)} → {answer_text(a)}", OPTION_DESCRIPTION_CAP) for a in answers}}
+    return {NO_ANSWER: none, **{a["id"]: answer_option_text(a) for a in answers}}
 
 
 def answer_line(answer: dict[str, Any]) -> str:
@@ -813,6 +821,66 @@ def ccx_match_answers(query: str, repo: Path, pool: int, *, env: dict[str, str] 
     return [a for a in answers if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"]]
 
 
+def _show_answer(
+    evt: BaseHookEvent,
+    answer_id: str,
+    *,
+    repo: str | None = None,
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    if repo is None and timeout is None and env is None:
+        raw = read_answers(evt, "answer", "show", answer_id, "--json")
+    else:
+        argv = [
+            "cc-notes",
+            *(("--repo", repo) if repo else ()),
+            "answer",
+            "show",
+            answer_id,
+            "--json",
+        ]
+        raw = evt.ctx.call_cli(argv, timeout=timeout or 10, env=env or {"PATH": cc_notes_search_path()}, throw=False)
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and parsed.get("id") == answer_id else None
+
+
+def _hydrate_dense_answers(
+    evt: BaseHookEvent,
+    answers: list[dict[str, Any]],
+    *,
+    repo: str | None = None,
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    missing = [a for a in answers if not (a.get("retrieval_text") or "").strip()]
+    if not missing:
+        return answers
+    if len(missing) == 1:
+        hydrated = {missing[0]["id"]: _show_answer(evt, missing[0]["id"], repo=repo, timeout=timeout, env=env)}
+    else:
+        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+            futures = {
+                a["id"]: pool.submit(
+                    contextvars.copy_context().run,
+                    _show_answer,
+                    evt,
+                    a["id"],
+                    repo=repo,
+                    timeout=timeout,
+                    env=env,
+                )
+                for a in missing
+            }
+            hydrated = {aid: future.result() for aid, future in futures.items()}
+    return [hydrated.get(a["id"]) or a for a in answers]
+
+
 def match_answer_pool(
     evt: BaseHookEvent,
     text: str,
@@ -845,12 +913,21 @@ def match_answer_pool(
     dense = ccx_match_answers(query, target_repo(repo), limit or DEFAULT_MATCH_POOL, env=env)
     seen: set[str] = set()
     pooled: list[dict[str, Any]] = []
-    for answer in (*bm25, *dense):
+    for answer in bm25:
         aid = answer["id"]
         if aid in seen:
             continue
         seen.add(aid)
         pooled.append(answer)
+    dense_only: list[dict[str, Any]] = []
+    for answer in dense:
+        aid = answer["id"]
+        if aid in seen:
+            continue
+        seen.add(aid)
+        dense_only.append(answer)
+    if dense_only:
+        pooled.extend(_hydrate_dense_answers(evt, dense_only, repo=repo, timeout=timeout, env=env))
     return pooled
 
 
