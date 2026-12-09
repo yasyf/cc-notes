@@ -5,8 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # macOS is the thing under test here (the darwin file set, FUSE-T and the
-  # signed helper), so it runs weekly and on demand, never per PR or push.
+  # The weekly run grades what no PR run does: the macOS helper leg (the darwin
+  # file set, FUSE-T and the signed helper), the strace cost budgets, the
+  # scale-work tests and govulncheck against new advisories. Main itself was
+  # graded on its PR, so the Linux suite and checks skip it.
   schedule:
     - cron: "17 9 * * 1"
   workflow_dispatch:
@@ -21,8 +23,8 @@ permissions:
 
 jobs:
   # One full CI per merge: a push to main whose tree is exactly a PR head that
-  # already passed CI skips the jobs that PR run covered. Any lookup failure
-  # leaves both outputs empty, so the push run falls back to everything.
+  # already passed CI skips everything. Any lookup failure leaves the output
+  # empty, so the push run falls back to running test and checks.
   pr-verified:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -33,7 +35,6 @@ jobs:
       pull-requests: read
     outputs:
       subset: ${{ steps.check.outputs.subset }}
-      full: ${{ steps.check.outputs.full }}
     steps:
       - id: check
         env:
@@ -59,41 +60,31 @@ jobs:
             exit 0
           fi
           echo "subset=true" >> "$GITHUB_OUTPUT"
-          full=$(gh api "repos/$REPO/actions/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.name == "bounded-cache-cost" and .conclusion == "success")] | length')
-          if [ "$full" -gt 0 ]; then
-            echo "full=true" >> "$GITHUB_OUTPUT"
-          fi
-          echo "PR head $head passed CI run $run with the same tree (full=$full)"
+          echo "PR head $head passed CI run $run with the same tree"
 
-  bounded-cache-cost:
-    needs: pr-verified
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && needs.pr-verified.outputs.full != 'true' }}
+  # Fresh-process syscall budgets (strace), old-writer compatibility and the
+  # 10000-record scale-work tests. Every correctness sibling runs in `test`;
+  # these are perf budgets plus the tests `test` skips, so they run weekly, on
+  # Run workflow, and on a PR labelled full-ci. Never on push.
+  cost:
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
       - name: Install syscall tracer
         run: sudo apt-get update && sudo apt-get install -y strace
-      - name: Fresh-process cache cost and crash contracts
-        run: ./scripts/test.sh -count=1 -v -run '^(TestLRUDir|TestCacheReader|TestCacheHint|TestCacheInline)' ./internal/store
-      - name: Exact-parent load semantics and native request cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestLoad(CachedParent|Parent)' ./internal/store
-      - name: Reused fallback head semantics and native request cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestLoadFallback' ./internal/store
-      - name: State-independent document edit semantics and logical read cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestDocEditSnapshotReadCost$' ./notes
-      - name: Answer term projection, posting transactions and tokenizer equivalence
-        run: ./scripts/test.sh -race -count=1 -v -run '^Test(AnswerMatchTerms|MatchTermsScanner|IndexedAnswerMatch(Reference|SelectedBodies|Transitions|CapturedGeneration))' ./internal/store ./internal/answermatch ./notes
-      - name: Indexed answer ranking equivalence and allocation comparison
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestIndexedAnswerMatchReference$' ./notes
-      - name: Exact duplicate contract with cold caches
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestCreateExactDuplicateAfterColdCache$' ./internal/store
-      - name: Labeled ledger semantics and logical read cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestLedgerLabels' ./notes
-      - name: Keyed duplicate content, survivors and held-index fallback
-        run: ./scripts/test.sh -race -count=1 -v -run '^Test(DuplicateFingerprint|IndexedDuplicate)' ./internal/store
+      - name: Fresh-process LRU cache cost
+        run: ./scripts/test.sh -count=1 -v -run '^TestLRUDir(FreshProcessCost|DefaultCapacityHitRate)$' ./internal/store
+      - name: Exact-parent load native request cost
+        if: ${{ !cancelled() }}
+        run: ./scripts/test.sh -race -count=1 -v -run '^TestLoadParentFreshProcessCost$' ./internal/store
+      - name: Reused fallback head native request cost
+        if: ${{ !cancelled() }}
+        run: ./scripts/test.sh -race -count=1 -v -run '^TestLoadFallbackFreshProcessCost$' ./internal/store
       - name: Prior32 metadata and external writer duplicate authority
+        if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
           baseline="$RUNNER_TEMP/ccn-prior32-query-writer"
@@ -103,121 +94,31 @@ jobs:
           (cd "$baseline" && go test -c -o "$RUNNER_TEMP/ccn-prior32-query-writer.test" ./internal/store)
           CCN_PRIOR_QUERY_WRITER="$RUNNER_TEMP/ccn-prior32-query-writer.test" \
             ./scripts/test.sh -race -count=1 -v -run '^TestIndexedDuplicatePriorSchemaAndWriter$' ./internal/store
-      - name: Anchored doc complete DTO semantics and logical read cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestDocAnchors' ./notes
-      - name: Query metadata semantic generation contracts
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestQueryMetadata(ExecutableIndependentReuse|SemanticGenerationIsolation)$' ./internal/store
-      - name: Labeled doc complete DTO semantics and logical read cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestDocLabels' ./notes
-
-  release-monotonic:
-    needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - name: Verify standard release version ordering
-        run: ./scripts/test.sh -race -count=1 ./scripts/release-version
-      - name: Build the release version comparator
-        run: go build -o "$RUNNER_TEMP/release-version" ./scripts/release-version
-      - name: Verify real Git publication races and latest promotion policy
-        run: |
-          set -euo pipefail
-          ruby -ryaml -rjson -e 'workflow = YAML.load_file(ARGV[0]); job = workflow.fetch("jobs").fetch("sync-plugin-version"); File.write(ARGV[1], job.fetch("steps").find { |step| step["name"] == "Sync plugin.json version to the released tag" }.fetch("run")); File.write(ARGV[2], JSON.generate(workflow))' \
-            .github/workflows/release.yml "$RUNNER_TEMP/sync-plugin.sh" "$RUNNER_TEMP/release-workflow.json"
-          SYNC_PLUGIN_SCRIPT="$RUNNER_TEMP/sync-plugin.sh" \
-          RELEASE_WORKFLOW_JSON="$RUNNER_TEMP/release-workflow.json" \
-          RELEASE_VERSION_COMPARE="$RUNNER_TEMP/release-version" \
-            python3 scripts/test_release_monotonic.py
-
-
-  task-dedupe-cost:
-    needs: pr-verified
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && needs.pr-verified.outputs.full != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - name: Install syscall accounting
-        run: sudo apt-get update && sudo apt-get install -y strace
+      - name: Query metadata executable-independent reuse
+        if: ${{ !cancelled() }}
+        run: ./scripts/test.sh -race -count=1 -v -run '^TestQueryMetadataExecutableIndependentReuse$' ./internal/store
       - name: Fresh CLI task deduplication payload, metadata and full-list costs
+        if: ${{ !cancelled() }}
         run: ./scripts/test.sh -count=1 -v -run '^TestTaskDedupeFreshCLI(Cost|MetadataCost)$' ./internal/cli
       - name: Selected-task JSON blocking cost
         if: ${{ !cancelled() }}
         run: ./scripts/test.sh -count=1 -v -run '^TestTaskBlockingFreshCLICost$' ./internal/cli
-      - name: Selected-task reverse-posting work
+      - name: Selected answer show fixed work
         if: ${{ !cancelled() }}
-        run: ./scripts/test.sh -count=1 -v -run '^TestQueryTaskBlockingBatchWork$' ./internal/store
-      - name: Query metadata cardinality contracts and work
-        if: ${{ !cancelled() }}
-        run: ./scripts/test.sh -count=1 -v -run '^TestQueryMetadataCardinality' ./internal/store
-      - name: Selected answer supersession contracts and fixed work
-        if: ${{ !cancelled() }}
-        run: ./scripts/test.sh -count=1 -v -run '^Test(Supersession|IndexedSupersession|AnswerShowFreshCLICost|Resolve|BoundStoreFailsAfterBackendReplaced|PackedReference|SortedPackedReference|UnsortedPackedReference|NativeReferences|NativeMultiplePrefixes|ReferencePrefix)' ./notes ./internal/store ./internal/cli ./internal/gitobj
-      - name: Native packed read ownership and corpus contracts
-        if: ${{ !cancelled() }}
-        run: ./scripts/test.sh -race -count=1 -v -run '^Test(Native|ObjectBatch)' ./internal/gitobj ./internal/gitcmd
+        run: ./scripts/test.sh -count=1 -v -run '^TestAnswerShowFreshCLICost$' ./internal/cli
       - name: Fresh CLI packed ledger read beside a legacy object-index writer
         if: ${{ !cancelled() }}
         run: ./scripts/test.sh -count=1 -v -run '^TestPackedObjectIndexFreshCLICost$' ./internal/cli
-
-  scale-work:
-    needs: pr-verified
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && needs.pr-verified.outputs.full != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
+      # `test` skips these four; this step is their only cover.
       - name: Selected work stays flat at 10000 unrelated records
+        if: ${{ !cancelled() }}
         run: ./scripts/test.sh -count=1 -timeout 8m -v -run '^(TestAnswerCorpusWarmAndChangedPayloadWork|TestQueryDuplicateSelectedWork|TestTaskRelationsDoNotReadUnrelatedBodies|TestRelevantCachedWarmHitIsConstantWork)$' ./internal/store ./notes
-
-  attachment-ref-passes:
-    needs: pr-verified
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')) && needs.pr-verified.outputs.full != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - name: Attachment reference enumeration cost
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestReferencedAttachmentsPackedRefPasses$' ./internal/store
-
-  answer-match-acceptance:
-    needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-
-      - name: Mixed-version answer edits and deletion preserve indexed matching
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          prior="$RUNNER_TEMP/ccn-answer-v8"
-          git fetch --no-tags --depth=1 origin f7965dac1e02bbec6b5f33d71c437220b67e9c3a
-          git worktree add --detach "$prior" f7965dac1e02bbec6b5f33d71c437220b67e9c3a
-          cp internal/store/answer_prior_writer_process_test.go "$prior/internal/store/"
-          (cd "$prior" && go test -c -o "$RUNNER_TEMP/ccn-answer-v8-writer.test" ./internal/store)
-          CCN_ANSWER_V8_WRITER="$RUNNER_TEMP/ccn-answer-v8-writer.test" ./scripts/test.sh -race -count=1 -v -run '^TestIndexedAnswerMatchesPriorV8Writer$' ./internal/store
-
-      - name: Indexed answer matching regressions and selected-body reads
-        run: ./scripts/test.sh -race -count=1 -v -run '^Test(AnswerMatchTerms|MatchTermsScanner|IndexedAnswerMatch(Reference|SelectedBodies|Transitions|CapturedGeneration))' ./internal/store ./internal/answermatch ./notes
-
-      - name: Full indexed answer query CPU, IO and allocation comparison
-        if: runner.os == 'Linux'
-        run: ./scripts/test.sh -count=1 -v -run '^TestIndexedAnswerMatchQueryCost$' ./notes
 
   test:
     needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
-    runs-on: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'macos-latest' || 'ubuntu-latest' }}
-    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 45 || 25 }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.pr-verified.outputs.subset != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -225,19 +126,6 @@ jobs:
 
       - name: go vet
         run: go vet ./...
-
-      - name: Guardian protocol, delayed drains, and active race detection
-        run: ./scripts/test.sh -race -count=1 -v ./internal/gitguard
-
-      - name: Answer matching reads only selected bodies
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestLabeledListsReadOnlySelectedBodies/answer$' ./notes
-
-      - name: Answer tokenizer equivalence and allocation cost
-        run: ./scripts/test.sh -count=1 -v -run '^TestMatchTermsScanner' -bench '^BenchmarkMatchTermsScanner$' -benchtime=100x ./internal/answermatch
-
-      - name: Indexed listings reuse per-tip bodies without full-list writes
-        if: runner.os == 'Linux'
-        run: ./scripts/test.sh -count=1 -v -run '^TestIndexedListFreshProcessWriteCost$' ./internal/store
 
       - name: Test (race, via the process-cap harness)
         run: ./scripts/test.sh -race -count=1 -timeout 30m -v -skip '^(TestAnswerCorpusWarmAndChangedPayloadWork|TestQueryDuplicateSelectedWork|TestTaskRelationsDoNotReadUnrelatedBodies|TestRelevantCachedWarmHitIsConstantWork|TestQueryMetadataExecutableIndependentReuse|TestLoadFallbackFreshProcessCost|TestAnswerShowFreshCLICost|TestTaskDedupeFreshCLICost|TestTaskDedupeFreshCLIMetadataCost|TestTaskBlockingFreshCLICost|TestPackedObjectIndexFreshCLICost)$' ./...
@@ -274,6 +162,10 @@ jobs:
         run: ./scripts/test.sh -race -count=1 -v -run '^Test(Reference|Query|Settled)' ./internal/gitobj ./internal/store
       - name: Native answer corpus snapshots and payload costs
         run: ./scripts/test.sh -race -count=1 -v -run '^TestAnswerCorpus' ./internal/store ./notes
+      # These packages build only for darwin, so the ubuntu suite never runs
+      # them; this leg is their only cover.
+      - name: Darwin-only packages
+        run: ./scripts/test.sh -race -count=1 ./cmd/cc-notes-helper-package ./internal/fusefs ./internal/helperapp ./internal/helperclient ./internal/helperdeployment ./internal/helperpackage
       - name: Prove the ordinary CLI has no FuseKit child dispatcher
         run: |
           CGO_ENABLED=0 go build -o /tmp/cc-notes ./cmd/cc-notes
@@ -283,27 +175,148 @@ jobs:
             exit 1
           fi
 
-  # Static analysis type-checks the tree, so it runs for darwin. GOOS/GOARCH
-  # keep it on a cheap linux runner instead of billing macOS minutes 10x.
-  lint:
+  # Every check other than the suite, in one job: each was 10-90 s but billed a
+  # full minute plus its own checkout and setup. Each step runs even when an
+  # earlier one failed, so one run reports every red check. Static analysis
+  # type-checks the darwin file set from Linux (GOOS/GOARCH on the step).
+  checks:
     needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.pr-verified.outputs.subset != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
     env:
-      GOOS: darwin
-      GOARCH: arm64
+      CAPT_HOOK_VERSION: "12.89.1"
     steps:
       - uses: actions/checkout@v7
+
       - uses: ./.github/actions/setup
+
       - name: golangci-lint
+        env:
+          GOOS: darwin
+          GOARCH: arm64
         uses: golangci/golangci-lint-action@v9
         with:
           version: latest
 
+      - name: govulncheck
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        run: |
+          GOOS= GOARCH= go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Verify standard release version ordering
+        if: ${{ !cancelled() }}
+        run: ./scripts/test.sh -race -count=1 ./scripts/release-version
+      - name: Build the release version comparator
+        if: ${{ !cancelled() }}
+        run: go build -o "$RUNNER_TEMP/release-version" ./scripts/release-version
+      - name: Verify real Git publication races and latest promotion policy
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          ruby -ryaml -rjson -e 'workflow = YAML.load_file(ARGV[0]); job = workflow.fetch("jobs").fetch("sync-plugin-version"); File.write(ARGV[1], job.fetch("steps").find { |step| step["name"] == "Sync plugin.json version to the released tag" }.fetch("run")); File.write(ARGV[2], JSON.generate(workflow))' \
+            .github/workflows/release.yml "$RUNNER_TEMP/sync-plugin.sh" "$RUNNER_TEMP/release-workflow.json"
+          SYNC_PLUGIN_SCRIPT="$RUNNER_TEMP/sync-plugin.sh" \
+          RELEASE_WORKFLOW_JSON="$RUNNER_TEMP/release-workflow.json" \
+          RELEASE_VERSION_COMPARE="$RUNNER_TEMP/release-version" \
+            python3 scripts/test_release_monotonic.py
+
+      - name: Mixed-version answer edits and deletion preserve indexed matching
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          prior="$RUNNER_TEMP/ccn-answer-v8"
+          git fetch --no-tags --depth=1 origin f7965dac1e02bbec6b5f33d71c437220b67e9c3a
+          git worktree add --detach "$prior" f7965dac1e02bbec6b5f33d71c437220b67e9c3a
+          cp internal/store/answer_prior_writer_process_test.go "$prior/internal/store/"
+          (cd "$prior" && go test -c -o "$RUNNER_TEMP/ccn-answer-v8-writer.test" ./internal/store)
+          CCN_ANSWER_V8_WRITER="$RUNNER_TEMP/ccn-answer-v8-writer.test" ./scripts/test.sh -race -count=1 -v -run '^TestIndexedAnswerMatchesPriorV8Writer$' ./internal/store
+
+      - uses: actions/setup-node@v6
+        if: ${{ !cancelled() }}
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Web install deps
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm ci
+
+      - name: Web typecheck
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm run typecheck
+
+      - name: Web build
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm run build
+
+      - name: Web test
+        if: ${{ !cancelled() }}
+        working-directory: web
+        run: npm test
+
+      - name: Verify embedded dist present
+        if: ${{ !cancelled() }}
+        run: test -f web/dist/index.html
+
+      - name: go vet (webui)
+        if: ${{ !cancelled() }}
+        run: go vet -tags webui ./...
+
+      - name: Build (webui)
+        if: ${{ !cancelled() }}
+        run: go build -tags webui ./...
+
+      - name: Test web package (webui)
+        if: ${{ !cancelled() }}
+        run: go test -tags webui -timeout 300s -count=1 ./web
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.13"
+
+      - name: Build cc-notes binary onto PATH
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          go build -o "$HOME/.local/bin/cc-notes" ./cmd/cc-notes
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Cache NLP resources
+        if: ${{ !cancelled() }}
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/spacy/models
+            ~/.wn_data
+          key: capt-hook-${{ env.CAPT_HOOK_VERSION }}-nlp-v5
+
+      - name: Provision NLP resources (spaCy en_core_web_sm + oewn:2025 lexicon)
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run --no-project --with "capt-hook==$CAPT_HOOK_VERSION" python -c "from captain_hook.util.model_cache import ensure_nlp_resources; ensure_nlp_resources()"
+
+      - name: capt-hook pack test
+        if: ${{ !cancelled() }}
+        run: uvx --isolated "capt-hook==$CAPT_HOOK_VERSION" pack test plugin
+
+      - name: pack unit tests
+        if: ${{ !cancelled() }}
+        run: uv run plugin/capt-hook/hooks/tests/test_cc_notes.py
+
+  # A new advisory can turn main red with no code change.
   vuln:
-    needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -316,107 +329,3 @@ jobs:
         run: |
           GOOS= GOARCH= go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
-
-  hook-tests:
-    needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    env:
-      CAPT_HOOK_VERSION: "12.89.1"
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v8.2.0
-        with:
-          python-version: "3.13"
-
-      - uses: ./.github/actions/setup
-
-      - name: Build cc-notes binary onto PATH
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          go build -o "$HOME/.local/bin/cc-notes" ./cmd/cc-notes
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Cache NLP resources
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/spacy/models
-            ~/.wn_data
-          key: capt-hook-${{ env.CAPT_HOOK_VERSION }}-nlp-v5
-
-      - name: Provision NLP resources (spaCy en_core_web_sm + oewn:2025 lexicon)
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-project --with "capt-hook==$CAPT_HOOK_VERSION" python -c "from captain_hook.util.model_cache import ensure_nlp_resources; ensure_nlp_resources()"
-
-      - name: capt-hook pack test
-        run: uvx --isolated "capt-hook==$CAPT_HOOK_VERSION" pack test plugin
-
-      - name: pack unit tests
-        run: uv run plugin/capt-hook/hooks/tests/test_cc_notes.py
-
-  web:
-    needs: pr-verified
-    if: ${{ !cancelled() && needs.pr-verified.outputs.subset != 'true' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install deps
-        working-directory: web
-        run: npm ci
-
-      - name: Typecheck
-        working-directory: web
-        run: npm run typecheck
-
-      - name: Build
-        working-directory: web
-        run: npm run build
-
-      - name: Test
-        working-directory: web
-        run: npm test
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: web-dist
-          path: web/dist
-          retention-days: 3
-
-  webui:
-    needs: [pr-verified, web]
-    if: ${{ !cancelled() && needs.web.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: ./.github/actions/setup
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: web-dist
-          path: web/dist
-
-      - name: Verify embedded dist present
-        run: test -f web/dist/index.html
-
-      - name: go vet (webui)
-        run: go vet -tags webui ./...
-
-      - name: Build (webui)
-        run: go build -tags webui ./...
-
-      - name: Test web package (webui)
-        run: go test -tags webui -timeout 300s -count=1 ./web
