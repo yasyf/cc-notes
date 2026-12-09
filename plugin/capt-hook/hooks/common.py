@@ -47,7 +47,7 @@ PACIFIC = ZoneInfo("America/Los_Angeles")
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
 DEFAULT_MATCH_POOL = 5
-CCX_MATCH_TIMEOUT = 10
+CCX_MATCH_TIMEOUT = 3
 CC_NOTES_KEY_DOMAIN = "cc-notes.index.v1\x00"
 CC_NOTES_KEY_LEN = 32
 AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
@@ -267,7 +267,7 @@ def file_stamp(path: Path) -> FileStamp:
     return info.st_ino, info.st_mtime_ns, info.st_size
 
 
-def target_repo(repo: str | None = None) -> Path:
+def target_repo(repo: str | Path | None = None) -> Path:
     return Path(repo) if repo else Path(resolve_project_dir() or reqenv.cwd()) / (reqenv.getenv("CCN_REPO") or "")
 
 
@@ -725,12 +725,39 @@ def remember_first_prompt(evt: BaseHookEvent, text: str) -> bool:
     return repeated
 
 
+def build_answer_index(repo: str | Path | None = None, *, env: dict[str, str] | None = None) -> None:
+    resolved = target_repo(repo)
+    argv = [
+        "ccx",
+        "code",
+        "match-answers",
+        "--build-only",
+        "--repo",
+        os.fspath(resolved),
+        "--corpus-dir",
+        os.fspath(answer_corpus_dir(resolved)),
+        "--label",
+        "scope:durable",
+    ]
+    proc_env = os.environ | {"PATH": cc_notes_search_path()} | (env or {})
+    with suppress(OSError):
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=proc_env,
+        )
+
+
 def ccx_match_answers(query: str, repo: Path, pool: int, *, env: dict[str, str] | None = None) -> list[dict[str, Any]]:
     argv = [
         "ccx",
         "code",
         "match-answers",
         "--json-session",
+        "--no-build",
         "--repo",
         os.fspath(repo),
         "--corpus-dir",

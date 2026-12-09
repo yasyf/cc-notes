@@ -45,6 +45,7 @@ from .common import (
     answer_options,
     answer_question,
     branch_answers,
+    build_answer_index,
     cc_notes_mcp_tool,
     clamp_title,
     current_branch,
@@ -83,6 +84,7 @@ CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
 RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
+INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent", "CC_NOTES_HOME": "/dev/null"}
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
 
@@ -529,6 +531,7 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
         old = superseded_id(verdict, candidates)
         if old and old != answer_id:
             run_cc_notes(evt, "answer", "supersede", old, "--by", answer_id, "--json")
+    build_answer_index()
 
 
 @on(
@@ -543,6 +546,7 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
             output='{"answers": {"Which cache backend?": "Redis"}}',
+            env=INLINE_REPO_ENV,
             state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
             decide={"durable": BinaryAnswer(p_yes=0.1, confidence=0.9)},
             llm={"retrieval_text": "Cache backend choice: use Redis."},
@@ -556,6 +560,7 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
             output='{"answers": {"Which cache backend?": "Redis"}}',
+            env=INLINE_REPO_ENV,
             state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
             decide={"durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"error": TimeoutError("timed out")},
@@ -795,6 +800,7 @@ def _record_staged_and_queued(evt: UserPromptSubmitEvent) -> None:
         anchors = _drain_chat_orders(evt, queued, added, updated_ids, anchors)
     finally:
         if added or updated_ids:
+            build_answer_index()
             defer(evt, evt.warn(_chat_order_notice(added, updated_ids)))
 
 
@@ -871,6 +877,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
     tests={
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[
                 ChatOrderState(
                     seen_prompt=True,
@@ -902,6 +909,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[
                 ChatOrderState(
                     seen_prompt=True,
@@ -925,6 +933,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[ChatOrderState(seen_prompt=True)],
             transcript=[
                 {
@@ -942,6 +951,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[ChatOrderState(seen_prompt=True)],
             transcript=[
                 {
@@ -955,6 +965,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[ChatOrderState(seen_prompt=True)],
             transcript=[
                 {
@@ -1068,6 +1079,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[ChatOrderState(seen_prompt=True)],
             transcript=[
                 {
@@ -1097,6 +1109,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
         Input(
             prompt="",
+            env=INLINE_REPO_ENV,
             state=[
                 ChatOrderState(
                     seen_prompt=True,
@@ -1133,11 +1146,20 @@ def record_chat_orders(evt: UserPromptSubmitEvent) -> None:
         _record_staged_and_queued(evt)
 
 
+ANSWER_MUTATION_VERBS = ("add", "edit", "supersede")
+ANSWER_MUTATION_MCP_TOOLS = ("answer_add", "answer_edit", "answer_supersede")
 ANSWER_ADD_EXCLUDED_FLAGS = frozenset({"-h", "--help", "--checkout", "--abort"})
 ANSWER_ADDED = Or(
     CcNotesMcpTool("answer_add"),
     CommandFamily(
         tuple((program, "answer", "add") for program in sorted(CC_NOTES_EXECUTABLES)),
+        ANSWER_ADD_EXCLUDED_FLAGS,
+    ),
+)
+ANSWER_MUTATED = Or(
+    CcNotesMcpTool(*ANSWER_MUTATION_MCP_TOOLS),
+    CommandFamily(
+        tuple((program, "answer", verb) for program in sorted(CC_NOTES_EXECUTABLES) for verb in ANSWER_MUTATION_VERBS),
         ANSWER_ADD_EXCLUDED_FLAGS,
     ),
 )
@@ -1177,20 +1199,25 @@ def _added_answer_id(evt: BaseHookEvent) -> str:
     return stripped.split()[0] if stripped else ""
 
 
-def _answer_add_repo_args(evt: PostToolUseEvent) -> list[str]:
-    if cc_notes_mcp_tool(evt.tool_name) == "answer_add":
-        return []
+def _answer_mutation(evt: PostToolUseEvent) -> tuple[str | None, str | None]:
+    if (mcp_tool := cc_notes_mcp_tool(evt.tool_name)) in ANSWER_MUTATION_MCP_TOOLS:
+        return mcp_tool.removeprefix("answer_"), None
+    found: tuple[str, str | None] | None = None
     for call in evt.cmd.calls():
         argv, repos = invocation(call)
         if (
             call.name in CC_NOTES_EXECUTABLES
-            and argv[1:3] == ("answer", "add")
+            and len(argv) >= 3
+            and argv[1] == "answer"
+            and argv[2] in ANSWER_MUTATION_VERBS
             and ANSWER_ADD_EXCLUDED_FLAGS.isdisjoint(call.args)
         ):
-            if repos and repos[-1]:
-                return ["-R", repos[-1]]
-            return []
-    return []
+            repo = repos[-1] if repos and repos[-1] else None
+            if argv[2] == "add":
+                return "add", repo
+            if found is None:
+                found = (argv[2], repo)
+    return found if found is not None else (None, None)
 
 
 def _parse_answer_row(out: str | None) -> dict[str, Any] | None:
@@ -1203,59 +1230,13 @@ def _parse_answer_row(out: str | None) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) and isinstance(parsed.get("id"), str) and parsed["id"] else None
 
 
-@on(
-    Event.PostToolUse,
-    only_if=[ANSWER_ADDED, CcNotesAvailable()],
-    max_fires=None,
-    async_=True,
-    tests={
-        Input(
-            command='cc-notes answer add --json --label scope:durable --body "Redis\nOptions: Redis | Memcached" -- "Which cache backend?"',
-            output='{"id":"ans0009aaaa"}',
-            llm={"retrieval_text": "Cache backend choice: use Redis."},
-            commands={
-                "cc-notes answer show ans0009aaaa --json": json.dumps(
-                    {
-                        "id": "ans0009aaaa",
-                        "title": "Which cache backend?",
-                        "body": "Redis\nOptions: Redis | Memcached",
-                    }
-                ),
-                "cc-notes answer edit ans0009aaaa --json --retrieval-text": '{"id":"ans0009aaaa"}',
-            },
-        ): Allow(),
-        Input(
-            tool="mcp__plugin_cc-notes_cc-notes__answer_add",
-            tool_input={"title": "Which cache backend?", "body": "Redis", "labels": ["scope:durable"]},
-            output='{"id":"ans0010aaaa"}',
-            llm={"retrieval_text": "Cache backend choice: use Redis."},
-            commands={
-                "cc-notes answer show ans0010aaaa --json": json.dumps(
-                    {"id": "ans0010aaaa", "title": "Which cache backend?", "body": "Redis"}
-                ),
-                "cc-notes answer edit ans0010aaaa --json --retrieval-text": '{"id":"ans0010aaaa"}',
-            },
-        ): Allow(),
-        Input(
-            command="cc-notes answer list --json",
-            llm={"error": AssertionError("must not fire on answer list")},
-        ): Allow(),
-        Input(
-            tool="mcp__plugin_cc-notes_cc-notes__answer_list",
-            llm={"error": AssertionError("must not fire on answer_list")},
-        ): Allow(),
-        Input(command="cc-notes answer add --checkout"): Allow(),
-        Input(tool="Edit", file="m.py"): Allow(),
-    },
-)
-def populate_answer_retrieval_text(evt: PostToolUseEvent) -> None:
+def _populate_retrieval_text(evt: PostToolUseEvent, repo_args: list[str]) -> None:
     if cc_notes_mcp_tool(evt.tool_name) == "answer_add":
         existing = evt.input.raw.get("retrieval_text")
         if isinstance(existing, str) and existing.strip():
             return
     if not (answer_id := _added_answer_id(evt)):
         return
-    repo_args = _answer_add_repo_args(evt)
     row = _parse_answer_row(run_cc_notes(evt, *repo_args, "answer", "show", answer_id, "--json"))
     if row is None or (row.get("retrieval_text") or "").strip():
         return
@@ -1272,3 +1253,81 @@ def populate_answer_retrieval_text(evt: PostToolUseEvent) -> None:
     )
     if retrieval:
         run_cc_notes(evt, *repo_args, "answer", "edit", row["id"], "--json", "--retrieval-text", retrieval)
+
+
+@on(
+    Event.PostToolUse,
+    only_if=[ANSWER_MUTATED, CcNotesAvailable()],
+    max_fires=None,
+    async_=True,
+    tests={
+        Input(
+            command='cc-notes answer add --json --label scope:durable --body "Redis\nOptions: Redis | Memcached" -- "Which cache backend?"',
+            output='{"id":"ans0009aaaa"}',
+            env=INLINE_REPO_ENV,
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer show ans0009aaaa --json": json.dumps(
+                    {
+                        "id": "ans0009aaaa",
+                        "title": "Which cache backend?",
+                        "body": "Redis\nOptions: Redis | Memcached",
+                    }
+                ),
+                "cc-notes answer edit ans0009aaaa --json --retrieval-text": '{"id":"ans0009aaaa"}',
+            },
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+            tool_input={"title": "Which cache backend?", "body": "Redis", "labels": ["scope:durable"]},
+            output='{"id":"ans0010aaaa"}',
+            env=INLINE_REPO_ENV,
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer show ans0010aaaa --json": json.dumps(
+                    {"id": "ans0010aaaa", "title": "Which cache backend?", "body": "Redis"}
+                ),
+                "cc-notes answer edit ans0010aaaa --json --retrieval-text": '{"id":"ans0010aaaa"}',
+            },
+        ): Allow(),
+        Input(
+            command='cc-notes answer edit ans0009aaaa --body "Valkey"',
+            env=INLINE_REPO_ENV,
+            llm={"error": AssertionError("must not call llm on answer edit")},
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_edit",
+            tool_input={"id": "ans0009aaaa", "body": "Valkey"},
+            env=INLINE_REPO_ENV,
+            llm={"error": AssertionError("must not call llm on answer_edit")},
+        ): Allow(),
+        Input(
+            command="cc-notes answer supersede ans0001aaaa --by ans0009aaaa",
+            env=INLINE_REPO_ENV,
+            llm={"error": AssertionError("must not call llm on answer supersede")},
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_supersede",
+            tool_input={"id": "ans0001aaaa", "by": "ans0009aaaa"},
+            env=INLINE_REPO_ENV,
+            llm={"error": AssertionError("must not call llm on answer_supersede")},
+        ): Allow(),
+        Input(
+            command="cc-notes answer list --json",
+            llm={"error": AssertionError("must not fire on answer list")},
+        ): Allow(),
+        Input(
+            tool="mcp__plugin_cc-notes_cc-notes__answer_list",
+            llm={"error": AssertionError("must not fire on answer_list")},
+        ): Allow(),
+        Input(command="cc-notes answer add --checkout"): Allow(),
+        Input(tool="Edit", file="m.py"): Allow(),
+    },
+)
+def populate_answer_retrieval_text(evt: PostToolUseEvent) -> None:
+    verb, repo = _answer_mutation(evt)
+    if verb is None:
+        return
+    if verb == "add":
+        _populate_retrieval_text(evt, ["-R", repo] if repo else [])
+    build_answer_index(repo)
