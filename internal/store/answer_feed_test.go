@@ -15,9 +15,9 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-func openAnswerMetadataDB(t *testing.T, s *Store, readOnly bool) (queryMetadataSource, *bolt.DB) {
+func openAnswerMetadataDB(ctx context.Context, t *testing.T, s *Store, readOnly bool) (queryMetadataSource, *bolt.DB) {
 	t.Helper()
-	q, err := queryMetadataIdentity(t.Context(), s, model.KindAnswer)
+	q, err := queryMetadataIdentity(ctx, s, model.KindAnswer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,6 +26,14 @@ func openAnswerMetadataDB(t *testing.T, s *Store, readOnly bool) (queryMetadataS
 		t.Fatal(err)
 	}
 	return q, db
+}
+
+func writeAsOldBinary(t *testing.T, fn func()) {
+	t.Helper()
+	orig := writeAnswerFeed
+	writeAnswerFeed = func(*bolt.Bucket, []model.EntityID, uint64, uint64) error { return nil }
+	defer func() { writeAnswerFeed = orig }()
+	fn()
 }
 
 func answerChangeIDs(changes []AnswerChange) []string {
@@ -44,10 +52,12 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 	b := corpusAnswer(t, s, "second", "body two", labels, nil)
 	corpusAnswer(t, s, "other", "body three", []string{"scope:durable", "program:other"}, nil)
 
-	q, db := openAnswerMetadataDB(t, s, true)
+	q, db := openAnswerMetadataDB(ctx, t, s, true)
 	var initialEpoch string
 	var writer []byte
 	var entrySeq uint64
+	var stamp uint64
+	var hasStamp bool
 	if err := db.View(func(tx *bolt.Tx) error {
 		bucket := queryMetadataBinding(tx, q.binding)
 		feed := bucket.Bucket(queryMetadataAnswerFeedBucket)
@@ -56,6 +66,7 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 		}
 		initialEpoch = string(feed.Get(answerFeedEpochKey))
 		writer = bytes.Clone(feed.Get(answerFeedWriterKey))
+		stamp, hasStamp = readAnswerFeedGeneration(feed)
 		entries := feed.Bucket(answerFeedEntriesBucket)
 		if entries == nil {
 			t.Fatal("answer-feed entries bucket missing")
@@ -68,8 +79,8 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(initialEpoch) != 32 || !bytes.Equal(writer, answerFeedWriterVersion) || entrySeq != 3 {
-		t.Fatalf("feed header = epoch %q writer %q seq %d; want 32-hex, %q, 3", initialEpoch, writer, entrySeq, answerFeedWriterVersion)
+	if len(initialEpoch) != 32 || !bytes.Equal(writer, answerFeedWriterVersion) || entrySeq != 3 || !hasStamp || stamp != 3 {
+		t.Fatalf("feed header = epoch %q writer %q seq %d stamp %d (%t); want 32-hex, %q, 3, 3 (true)", initialEpoch, writer, entrySeq, stamp, hasStamp, answerFeedWriterVersion)
 	}
 
 	changes, cursor, reset, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
@@ -82,7 +93,7 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 		t.Fatalf("initial reset = reset:%t cursor:%+v changes:%+v", reset, cursor, changes)
 	}
 
-	_, db = openAnswerMetadataDB(t, s, false)
+	_, db = openAnswerMetadataDB(ctx, t, s, false)
 	if err := db.Update(func(tx *bolt.Tx) error {
 		return queryMetadataBinding(tx, q.binding).DeleteBucket(queryMetadataAnswerFeedBucket)
 	}); err != nil {
@@ -108,7 +119,7 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 	if _, txAfter := queryIndexGeneration(t, q); txAfter != txBefore {
 		t.Fatalf("missing feed bucket read wrote bbolt: tx %d -> %d", txBefore, txAfter)
 	}
-	_, db = openAnswerMetadataDB(t, s, true)
+	_, db = openAnswerMetadataDB(ctx, t, s, true)
 	if err := db.View(func(tx *bolt.Tx) error {
 		if queryMetadataBinding(tx, q.binding).Bucket(queryMetadataAnswerFeedBucket) != nil {
 			t.Fatal("missing feed bucket was created during read")
@@ -145,7 +156,8 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, db := openAnswerMetadataDB(t, s, false)
+			subCtx := t.Context()
+			_, db := openAnswerMetadataDB(subCtx, t, s, false)
 			if err := db.Update(func(tx *bolt.Tx) error {
 				feed, err := queryMetadataBinding(tx, q.binding).CreateBucketIfNotExists(queryMetadataAnswerFeedBucket)
 				if err != nil {
@@ -162,7 +174,7 @@ func TestAnswerFeedLazyCreationMissingBucketAndMissingEpoch(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, before := queryIndexGeneration(t, q)
-			got, gotNext, gotReset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+			got, gotNext, gotReset, err := s.AnswerChanges(subCtx, "", "", labels, cursor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +312,7 @@ func TestAnswerFeedStaleBindingCatchUpViaSynchronizeSource(t *testing.T) {
 	labels := []string{"scope:durable", "program:test"}
 	corpusAnswer(t, s, "before", "one", labels, nil)
 
-	q, db := openAnswerMetadataDB(t, s, true)
+	q, db := openAnswerMetadataDB(ctx, t, s, true)
 	var beforeToken []byte
 	if err := db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
@@ -322,7 +334,7 @@ func TestAnswerFeedStaleBindingCatchUpViaSynchronizeSource(t *testing.T) {
 	}
 	caught := corpusAnswer(t, s, "caught up", "synced via source", labels, nil)
 
-	_, db = openAnswerMetadataDB(t, s, false)
+	_, db = openAnswerMetadataDB(ctx, t, s, false)
 	if err := db.Update(func(tx *bolt.Tx) error {
 		if err := deleteQueryMetadata(ctx, tx, q.binding, caught.ID); err != nil {
 			return err
@@ -377,7 +389,7 @@ func TestAnswerFeedPruningAtDefaultCapAndEndToEnd(t *testing.T) {
 				return err
 			}
 			for i := range 10005 {
-				if err := appendAnswerFeed(binding, model.EntityID(fmt.Sprintf("%040d", i))); err != nil {
+				if err := appendAnswerFeed(binding, []model.EntityID{model.EntityID(fmt.Sprintf("%040d", i))}, uint64(i), uint64(i+1)); err != nil {
 					return err
 				}
 			}
@@ -386,9 +398,9 @@ func TestAnswerFeedPruningAtDefaultCapAndEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		if err := db.View(func(tx *bolt.Tx) error {
-			epoch, entries := readAnswerFeedHeader(queryMetadataBinding(tx, "binding"))
-			if epoch == "" || entries == nil {
-				t.Fatalf("header = epoch %q entries %v", epoch, entries)
+			epoch, entries, gen, hasGen := readAnswerFeedHeader(queryMetadataBinding(tx, "binding"))
+			if epoch == "" || entries == nil || !hasGen || gen != 10005 {
+				t.Fatalf("header = epoch %q entries %v gen %d (%t)", epoch, entries, gen, hasGen)
 			}
 			c := entries.Cursor()
 			firstKey, _ := c.First()
@@ -522,5 +534,351 @@ func TestAnswerFeedValidationEmptyStoreAndCancellation(t *testing.T) {
 	cancel()
 	if _, _, _, err := s.AnswerChanges(canceled, "test", "main", nil, AnswerFeedCursor{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled context err = %v; want context.Canceled", err)
+	}
+}
+
+func TestAnswerFeedOldWriterGapAndEpochRotation(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	labels := []string{"scope:durable", "program:test"}
+	a := corpusAnswer(t, s, "first", "body one", labels, nil)
+	b := corpusAnswer(t, s, "second", "body two", labels, nil)
+
+	_, preGap, reset, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
+	if err != nil || !reset || preGap.Epoch == "" || preGap.Seq != 2 {
+		t.Fatalf("initial = cursor:%+v reset:%t err:%v", preGap, reset, err)
+	}
+
+	var oldWritten model.Answer
+	writeAsOldBinary(t, func() {
+		oldWritten = corpusAnswer(t, s, "old writer", "bypassed feed", labels, nil)
+	})
+
+	q, db := openAnswerMetadataDB(ctx, t, s, true)
+	var liveGen, stamp uint64
+	var hasStamp bool
+	var sourceHead, querySource []byte
+	if err := db.View(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		sourceHead = bytes.Clone(root.Get(sourceHeadKey))
+		querySource = bytes.Clone(root.Get(querySourceKey(q.binding)))
+		gen, err := readQueryGeneration(queryGenerationBinding(tx, q.binding), queryCurrentRoot)
+		if err != nil {
+			return err
+		}
+		liveGen = gen.Number
+		_, _, stamp, hasStamp = readAnswerFeedHeader(queryMetadataBinding(tx, q.binding))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(sourceHead, querySource) || liveGen != 3 || !hasStamp || stamp != 2 {
+		t.Fatalf("post-old-write state = synced:%t liveGen:%d stamp:%d (%t); want true, 3, 2 (true)", bytes.Equal(sourceHead, querySource), liveGen, stamp, hasStamp)
+	}
+
+	wantWithOld := []string{string(a.ID), string(b.ID), string(oldWritten.ID)}
+	slices.Sort(wantWithOld)
+	_, txBefore := queryIndexGeneration(t, q)
+	changes, gapCursor, reset, err := s.AnswerChanges(ctx, "", "", labels, preGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reset || gapCursor != preGap || !slices.Equal(answerChangeIDs(changes), wantWithOld) {
+		t.Fatalf("after old write = reset:%t cursor:%+v changes:%+v", reset, gapCursor, changes)
+	}
+	wantOldText := render.AnswerMarkdown("old writer", "bypassed feed", "")
+	foundOld := false
+	for _, change := range changes {
+		if change.ID == string(oldWritten.ID) {
+			foundOld = true
+			wantChange := AnswerChange{
+				ID:         string(oldWritten.ID),
+				Member:     true,
+				TextDigest: answerCorpusDigest([]byte(wantOldText)),
+				Title:      "old writer",
+				Body:       "bypassed feed",
+				Text:       wantOldText,
+			}
+			if change != wantChange {
+				t.Fatalf("old writer change = %+v; want %+v", change, wantChange)
+			}
+		}
+	}
+	if !foundOld {
+		t.Fatalf("old writer answer %s missing from reset changes", oldWritten.ID)
+	}
+	if _, txAfter := queryIndexGeneration(t, q); txAfter != txBefore {
+		t.Fatalf("gap read wrote bbolt: tx %d -> %d", txBefore, txAfter)
+	}
+
+	again, againCursor, againReset, err := s.AnswerChanges(ctx, "", "", labels, gapCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !againReset || againCursor != preGap || !slices.Equal(answerChangeIDs(again), wantWithOld) {
+		t.Fatalf("repeat gap read = reset:%t cursor:%+v changes:%+v", againReset, againCursor, again)
+	}
+	if _, txAfter := queryIndexGeneration(t, q); txAfter != txBefore {
+		t.Fatalf("repeat gap read wrote bbolt: tx %d -> %d", txBefore, txAfter)
+	}
+
+	fresh := corpusAnswer(t, s, "after gap", "feed-aware write", labels, nil)
+
+	_, db = openAnswerMetadataDB(ctx, t, s, true)
+	var rotatedEpoch string
+	var rotatedSeq uint64
+	if err := db.View(func(tx *bolt.Tx) error {
+		gen, err := readQueryGeneration(queryGenerationBinding(tx, q.binding), queryCurrentRoot)
+		if err != nil {
+			return err
+		}
+		liveGen = gen.Number
+		var entries *bolt.Bucket
+		rotatedEpoch, entries, stamp, hasStamp = readAnswerFeedHeader(queryMetadataBinding(tx, q.binding))
+		if entries != nil {
+			rotatedSeq = entries.Sequence()
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if rotatedEpoch == "" || rotatedEpoch == preGap.Epoch || rotatedSeq != 1 || !hasStamp || stamp != liveGen || liveGen != 4 {
+		t.Fatalf("rotated feed = epoch:%q (old %q) seq:%d stamp:%d (%t) liveGen:%d", rotatedEpoch, preGap.Epoch, rotatedSeq, stamp, hasStamp, liveGen)
+	}
+
+	wantAll := []string{string(a.ID), string(b.ID), string(oldWritten.ID), string(fresh.ID)}
+	slices.Sort(wantAll)
+	changes, postGap, reset, err := s.AnswerChanges(ctx, "", "", labels, preGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reset || postGap.Epoch != rotatedEpoch || postGap.Seq != 1 || !slices.Equal(answerChangeIDs(changes), wantAll) {
+		t.Fatalf("pre-gap cursor after rotation = reset:%t cursor:%+v changes:%+v", reset, postGap, changes)
+	}
+
+	empty, same, reset, err := s.AnswerChanges(ctx, "", "", labels, postGap)
+	if err != nil || reset || same != postGap || len(empty) != 0 {
+		t.Fatalf("caught up after rotation = reset:%t cursor:%+v changes:%+v err:%v", reset, same, empty, err)
+	}
+
+	writeAsOldBinary(t, func() {
+		if err := s.PublishRef(ctx, answerRef(b.ID), "", b.Head); err != nil {
+			t.Fatal(err)
+		}
+	})
+	wantAfterDelete := []string{string(a.ID), string(oldWritten.ID), string(fresh.ID)}
+	slices.Sort(wantAfterDelete)
+	changes, afterDelCursor, reset, err := s.AnswerChanges(ctx, "", "", labels, postGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reset || afterDelCursor != postGap || !slices.Equal(answerChangeIDs(changes), wantAfterDelete) {
+		t.Fatalf("after old delete = reset:%t cursor:%+v changes:%+v", reset, afterDelCursor, changes)
+	}
+
+	appendOps(t, s, answerRef(a.ID), model.SetBody{Body: "body one v2"})
+	changes, postDelCursor, reset, err := s.AnswerChanges(ctx, "", "", labels, postGap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reset || postDelCursor.Epoch == "" || postDelCursor.Epoch == postGap.Epoch || postDelCursor.Seq != 1 || !slices.Equal(answerChangeIDs(changes), wantAfterDelete) {
+		t.Fatalf("after feed-aware edit post-old-delete = reset:%t cursor:%+v changes:%+v", reset, postDelCursor, changes)
+	}
+}
+
+func TestAnswerFeedMissingStampAndNeverFeedAwareStore(t *testing.T) {
+	labels := []string{"scope:durable", "program:test"}
+
+	t.Run("missing stamp on existing feed", func(t *testing.T) {
+		s := initStore(t)
+		ctx := t.Context()
+		a := corpusAnswer(t, s, "first", "one", labels, nil)
+		b := corpusAnswer(t, s, "second", "two", labels, nil)
+
+		_, cursor, reset, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
+		if err != nil || !reset || cursor.Epoch == "" || cursor.Seq != 2 {
+			t.Fatalf("initial = cursor:%+v reset:%t err:%v", cursor, reset, err)
+		}
+
+		q, db := openAnswerMetadataDB(ctx, t, s, false)
+		if err := db.Update(func(tx *bolt.Tx) error {
+			return queryMetadataBinding(tx, q.binding).Bucket(queryMetadataAnswerFeedBucket).Delete(answerFeedGenerationKey)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		wantIDs := []string{string(a.ID), string(b.ID)}
+		slices.Sort(wantIDs)
+		_, txBefore := queryIndexGeneration(t, q)
+		changes, next, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reset || next != cursor || !slices.Equal(answerChangeIDs(changes), wantIDs) {
+			t.Fatalf("missing stamp = reset:%t next:%+v changes:%+v", reset, next, changes)
+		}
+		if _, txAfter := queryIndexGeneration(t, q); txAfter != txBefore {
+			t.Fatalf("missing stamp read wrote bbolt: tx %d -> %d", txBefore, txAfter)
+		}
+
+		again, againNext, againReset, err := s.AnswerChanges(ctx, "", "", labels, next)
+		if err != nil || !againReset || againNext != cursor || !slices.Equal(answerChangeIDs(again), wantIDs) {
+			t.Fatalf("repeat missing stamp = reset:%t next:%+v changes:%+v err:%v", againReset, againNext, again, err)
+		}
+
+		c := corpusAnswer(t, s, "third", "three", labels, nil)
+		wantAll := append(slices.Clone(wantIDs), string(c.ID))
+		slices.Sort(wantAll)
+		changes, rotated, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reset || rotated.Epoch == "" || rotated.Epoch == cursor.Epoch || rotated.Seq != 1 || !slices.Equal(answerChangeIDs(changes), wantAll) {
+			t.Fatalf("after write on missing stamp = reset:%t cursor:%+v changes:%+v", reset, rotated, changes)
+		}
+		empty, same, reset, err := s.AnswerChanges(ctx, "", "", labels, rotated)
+		if err != nil || reset || same != rotated || len(empty) != 0 {
+			t.Fatalf("caught up after missing stamp rotation = reset:%t cursor:%+v changes:%+v err:%v", reset, same, empty, err)
+		}
+	})
+
+	t.Run("store with only old writes", func(t *testing.T) {
+		s := initStore(t)
+		ctx := t.Context()
+		var old1, old2 model.Answer
+		writeAsOldBinary(t, func() {
+			old1 = corpusAnswer(t, s, "old one", "body one", labels, nil)
+			old2 = corpusAnswer(t, s, "old two", "body two", labels, nil)
+		})
+
+		q, err := queryMetadataIdentity(ctx, s, model.KindAnswer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantOld := []string{string(old1.ID), string(old2.ID)}
+		slices.Sort(wantOld)
+
+		_, txBefore := queryIndexGeneration(t, q)
+		changes, next, reset, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reset || next != (AnswerFeedCursor{}) || !slices.Equal(answerChangeIDs(changes), wantOld) {
+			t.Fatalf("only old writes = reset:%t next:%+v changes:%+v", reset, next, changes)
+		}
+		if _, txAfter := queryIndexGeneration(t, q); txAfter != txBefore {
+			t.Fatalf("only old writes read wrote bbolt: tx %d -> %d", txBefore, txAfter)
+		}
+
+		fresh := corpusAnswer(t, s, "first feed-aware", "body three", labels, nil)
+		wantAll := append(slices.Clone(wantOld), string(fresh.ID))
+		slices.Sort(wantAll)
+		changes, cursor, reset, err := s.AnswerChanges(ctx, "", "", labels, next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reset || cursor.Epoch == "" || cursor.Seq != 1 || !slices.Equal(answerChangeIDs(changes), wantAll) {
+			t.Fatalf("after first feed-aware write = reset:%t cursor:%+v changes:%+v", reset, cursor, changes)
+		}
+		empty, same, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+		if err != nil || reset || same != cursor || len(empty) != 0 {
+			t.Fatalf("caught up after first feed-aware write = reset:%t cursor:%+v changes:%+v err:%v", reset, same, empty, err)
+		}
+	})
+}
+
+func TestAnswerFeedManyWritesNeverResetAndCaughtUpReadsZeroRows(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	labels := []string{"scope:durable", "program:test"}
+	seed := corpusAnswer(t, s, "seed", "initial", labels, nil)
+
+	_, cursor, reset, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
+	if err != nil || !reset || cursor.Epoch == "" {
+		t.Fatalf("initial = cursor:%+v reset:%t err:%v", cursor, reset, err)
+	}
+	initialEpoch := cursor.Epoch
+
+	created := make([]model.Answer, 0, 21)
+	created = append(created, seed)
+	for i := range 20 {
+		ans := corpusAnswer(t, s, fmt.Sprintf("item-%d", i), fmt.Sprintf("body-%d", i), labels, nil)
+		created = append(created, ans)
+		changes, next, gotReset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotReset || next.Epoch != initialEpoch || next.Seq != cursor.Seq+1 || !slices.Equal(answerChangeIDs(changes), []string{string(ans.ID)}) {
+			t.Fatalf("write %d = reset:%t next:%+v changes:%+v", i, gotReset, next, changes)
+		}
+		cursor = next
+	}
+
+	appendOps(t, s, answerRef(created[0].ID), model.SetBody{Body: "seed v2"})
+	appendOps(t, s, answerRef(created[1].ID), model.SetTitle{Title: "item-0 v2"})
+	if err := s.PublishRef(ctx, answerRef(created[2].ID), "", created[2].Head); err != nil {
+		t.Fatal(err)
+	}
+	wantBatch := []string{string(created[0].ID), string(created[1].ID), string(created[2].ID)}
+	slices.Sort(wantBatch)
+	changes, next, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reset || next.Epoch != initialEpoch || next.Seq != cursor.Seq+3 || !slices.Equal(answerChangeIDs(changes), wantBatch) {
+		t.Fatalf("batch delta = reset:%t next:%+v changes:%+v", reset, next, changes)
+	}
+	cursor = next
+
+	q, db := openAnswerMetadataDB(ctx, t, s, false)
+	if err := db.Update(func(tx *bolt.Tx) error {
+		rows := queryMetadataBinding(tx, q.binding).Bucket(queryMetadataRowsBucket)
+		var keys [][]byte
+		if err := rows.ForEach(func(k, _ []byte) error {
+			keys = append(keys, bytes.Clone(k))
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if err := rows.Put(k, []byte("{corrupt")); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	genBefore, txBefore := queryIndexGeneration(t, q)
+	empty, same, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+	if err != nil {
+		t.Fatalf("caught-up read unexpectedly read rows: %v", err)
+	}
+	if reset || same != cursor || len(empty) != 0 {
+		t.Fatalf("caught-up read = reset:%t next:%+v changes:%+v", reset, same, empty)
+	}
+	genAfter, txAfter := queryIndexGeneration(t, q)
+	if genAfter != genBefore || txAfter != txBefore {
+		t.Fatalf("caught-up read wrote bbolt: gen %s->%s tx %d->%d", genBefore, genAfter, txBefore, txAfter)
+	}
+
+	if _, _, _, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{}); err == nil {
+		t.Fatal("reset read on corrupted rows unexpectedly succeeded")
 	}
 }

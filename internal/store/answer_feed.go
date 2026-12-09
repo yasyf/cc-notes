@@ -23,9 +23,11 @@ import (
 var (
 	answerFeedEpochKey      = []byte("epoch")
 	answerFeedWriterKey     = []byte("writer")
+	answerFeedGenerationKey = []byte("generation")
 	answerFeedEntriesBucket = []byte("entries")
 	answerFeedWriterVersion = []byte("11.1")
 	answerFeedCap           = uint64(10000)
+	writeAnswerFeed         = appendAnswerFeed
 )
 
 // AnswerFeedCursor marks a position in the answer change feed.
@@ -223,13 +225,17 @@ func captureAnswerFeedSnapshot(ctx context.Context, tx *bolt.Tx, source queryMet
 	if bucket == nil {
 		return answerFeedSnapshot{reset: true}, nil
 	}
-	epoch, entries := readAnswerFeedHeader(bucket)
+	epoch, entries, stamp, hasStamp := readAnswerFeedHeader(bucket)
+	current, err := readQueryGeneration(queryGenerationBinding(tx, source.binding), queryCurrentRoot)
+	if err != nil {
+		return answerFeedSnapshot{}, err
+	}
 	lastSeq, retained := feedCursorRetained(epoch, entries, since)
 	var next AnswerFeedCursor
 	if epoch != "" {
 		next = AnswerFeedCursor{Epoch: epoch, Seq: lastSeq}
 	}
-	if retained {
+	if hasStamp && stamp == current.Number && retained {
 		if since.Seq == lastSeq {
 			return answerFeedSnapshot{next: next}, nil
 		}
@@ -246,20 +252,33 @@ func captureAnswerFeedSnapshot(ctx context.Context, tx *bolt.Tx, source queryMet
 	return answerFeedSnapshot{entries: members, next: next, reset: true}, nil
 }
 
-func readAnswerFeedHeader(bucket *bolt.Bucket) (epoch string, entries *bolt.Bucket) {
+func readAnswerFeedHeader(bucket *bolt.Bucket) (epoch string, entries *bolt.Bucket, generation uint64, hasGeneration bool) {
 	feed := bucket.Bucket(queryMetadataAnswerFeedBucket)
 	if feed == nil {
-		return "", nil
+		return "", nil, 0, false
 	}
 	rawEpoch := feed.Get(answerFeedEpochKey)
 	if len(rawEpoch) == 0 || !bytes.Equal(feed.Get(answerFeedWriterKey), answerFeedWriterVersion) {
-		return "", nil
+		return "", nil, 0, false
 	}
 	entries = feed.Bucket(answerFeedEntriesBucket)
 	if entries == nil {
-		return "", nil
+		return "", nil, 0, false
 	}
-	return string(rawEpoch), entries
+	generation, hasGeneration = readAnswerFeedGeneration(feed)
+	return string(rawEpoch), entries, generation, hasGeneration
+}
+
+func readAnswerFeedGeneration(feed *bolt.Bucket) (uint64, bool) {
+	raw := feed.Get(answerFeedGenerationKey)
+	if len(raw) != 8 {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(raw), true
+}
+
+func writeAnswerFeedGeneration(feed *bolt.Bucket, generation uint64) error {
+	return feed.Put(answerFeedGenerationKey, binary.BigEndian.AppendUint64(nil, generation))
 }
 
 func feedCursorRetained(epoch string, entries *bolt.Bucket, since AnswerFeedCursor) (lastSeq uint64, retained bool) {
@@ -413,44 +432,53 @@ func answerFeedMatchesFilter(row answerFeedMetadataRow, program, branch string, 
 	return slices.Contains(row.Labels, "program:"+program) || (branch != "" && slices.Contains(row.Anchors, model.Anchor{Kind: model.AnchorBranch, Value: branch}))
 }
 
-func ensureAnswerFeedBucket(binding *bolt.Bucket) (*bolt.Bucket, error) {
-	feed, err := binding.CreateBucketIfNotExists(queryMetadataAnswerFeedBucket)
-	if err != nil {
+func rotateAnswerFeed(feed *bolt.Bucket) (*bolt.Bucket, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
 	}
-	if len(feed.Get(answerFeedEpochKey)) == 0 || !bytes.Equal(feed.Get(answerFeedWriterKey), answerFeedWriterVersion) {
-		var raw [16]byte
-		if _, err := rand.Read(raw[:]); err != nil {
-			return nil, err
-		}
-		if feed.Bucket(answerFeedEntriesBucket) != nil {
-			if err := feed.DeleteBucket(answerFeedEntriesBucket); err != nil {
-				return nil, err
-			}
-		}
-		if err := feed.Put(answerFeedEpochKey, []byte(hex.EncodeToString(raw[:]))); err != nil {
-			return nil, err
-		}
-		if err := feed.Put(answerFeedWriterKey, answerFeedWriterVersion); err != nil {
+	if feed.Bucket(answerFeedEntriesBucket) != nil {
+		if err := feed.DeleteBucket(answerFeedEntriesBucket); err != nil {
 			return nil, err
 		}
 	}
-	return feed.CreateBucketIfNotExists(answerFeedEntriesBucket)
+	if err := feed.Put(answerFeedEpochKey, []byte(hex.EncodeToString(raw[:]))); err != nil {
+		return nil, err
+	}
+	if err := feed.Put(answerFeedWriterKey, answerFeedWriterVersion); err != nil {
+		return nil, err
+	}
+	return feed.CreateBucket(answerFeedEntriesBucket)
 }
 
-func appendAnswerFeed(binding *bolt.Bucket, id model.EntityID) error {
-	entries, err := ensureAnswerFeedBucket(binding)
+func appendAnswerFeed(binding *bolt.Bucket, ids []model.EntityID, beforeGen, afterGen uint64) error {
+	feed, err := binding.CreateBucketIfNotExists(queryMetadataAnswerFeedBucket)
 	if err != nil {
 		return err
 	}
-	seq, err := entries.NextSequence()
-	if err != nil {
+	entries := feed.Bucket(answerFeedEntriesBucket)
+	stamp, hasStamp := readAnswerFeedGeneration(feed)
+	if len(feed.Get(answerFeedEpochKey)) == 0 || !bytes.Equal(feed.Get(answerFeedWriterKey), answerFeedWriterVersion) || entries == nil || !hasStamp || stamp != beforeGen {
+		entries, err = rotateAnswerFeed(feed)
+		if err != nil {
+			return err
+		}
+	}
+	var lastSeq uint64
+	for _, id := range ids {
+		var err error
+		lastSeq, err = entries.NextSequence()
+		if err != nil {
+			return err
+		}
+		if err := entries.Put(binary.BigEndian.AppendUint64(nil, lastSeq), []byte(id)); err != nil {
+			return err
+		}
+	}
+	if err := pruneAnswerFeed(entries, lastSeq); err != nil {
 		return err
 	}
-	if err := entries.Put(binary.BigEndian.AppendUint64(nil, seq), []byte(id)); err != nil {
-		return err
-	}
-	return pruneAnswerFeed(entries, seq)
+	return writeAnswerFeedGeneration(feed, afterGen)
 }
 
 func pruneAnswerFeed(entries *bolt.Bucket, lastSeq uint64) error {

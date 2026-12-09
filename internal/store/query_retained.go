@@ -121,12 +121,17 @@ func queryPostingChanges(previous, next []sourcegraph.Mutation) []sourcegraph.Mu
 }
 
 type queryGenerationDelta struct {
-	mutations map[string]sourcegraph.Mutation
-	added     uint64
-	removed   uint64
+	mutations  map[string]sourcegraph.Mutation
+	added      uint64
+	removed    uint64
+	answerFeed []model.EntityID
 }
 
 type queryGenerationBatch map[string]*queryGenerationDelta
+
+func (b queryGenerationBatch) recordAnswerFeed(binding string, id model.EntityID) {
+	b[binding].answerFeed = append(b[binding].answerFeed, id)
+}
 
 func (b queryGenerationBatch) replace(binding string, id model.EntityID, previous, next []byte) error {
 	delta := b[binding]
@@ -178,7 +183,24 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 			return err
 		}
 		delta := b[binding]
+		var before queryGeneration
+		if len(delta.answerFeed) > 0 {
+			before, err = readQueryGeneration(bucket, queryCurrentRoot)
+			if err != nil {
+				return err
+			}
+		}
 		if err := advanceQueryGeneration(ctx, bucket, slices.Collect(maps.Values(delta.mutations)), delta.added, delta.removed); err != nil {
+			return err
+		}
+		if len(delta.answerFeed) == 0 {
+			continue
+		}
+		after, err := readQueryGeneration(bucket, queryCurrentRoot)
+		if err != nil {
+			return err
+		}
+		if err := writeAnswerFeed(queryMetadataBinding(tx, binding), delta.answerFeed, before.Number, after.Number); err != nil {
 			return err
 		}
 	}

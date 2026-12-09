@@ -3,6 +3,7 @@ package notes
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -476,4 +477,80 @@ func TestAnswerChangesMatchesOpenAnswerCorpusDigestsAndMembership(t *testing.T) 
 			t.Fatalf("incremental digest/text = %+v; corpus digest=%s text=%q", changes[0], matched.TextDigest, wantText)
 		}
 	})
+}
+
+func TestAnswerChangesManyWritesNeverReset(t *testing.T) {
+	c, _ := newWBClient(t)
+	ctx := t.Context()
+	filter := AnswerCorpusFilter{Labels: []string{"from:owner", "scope:durable"}}
+	tags := []string{"from:owner", "scope:durable"}
+
+	seed, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "seed", Body: "body", Tags: tags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, cursor, reset, err := c.AnswerChanges(ctx, filter, AnswerFeedCursor{})
+	if err != nil || !reset || cursor.Epoch == "" {
+		t.Fatalf("initial = reset:%t cursor:%+v err:%v", reset, cursor, err)
+	}
+	initialEpoch := cursor.Epoch
+
+	ids := make([]model.EntityID, 0, 21)
+	ids = append(ids, seed.ID)
+	for i := range 20 {
+		created, _, err := c.CreateAnswer(ctx, AnswerSpec{
+			Title: fmt.Sprintf("q-%d", i),
+			Body:  fmt.Sprintf("a-%d", i),
+			Tags:  tags,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, created.ID)
+		changes, next, gotReset, err := c.AnswerChanges(ctx, filter, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotReset || next.Epoch != initialEpoch || next.Seq <= cursor.Seq || len(changes) != 1 || changes[0].ID != string(created.ID) || !changes[0].Member {
+			t.Fatalf("create %d = reset:%t next:%+v changes:%+v", i, gotReset, next, changes)
+		}
+		cursor = next
+	}
+
+	editedBody := "updated seed body"
+	if _, err := c.EditAnswer(ctx, ids[0], AnswerEdit{Body: &editedBody}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RemoveAnswer(ctx, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SupersedeAnswer(ctx, ids[2], ids[3]); err != nil {
+		t.Fatal(err)
+	}
+	wantIDs := []string{string(ids[0]), string(ids[1]), string(ids[2])}
+	slices.Sort(wantIDs)
+	changes, next, reset, err := c.AnswerChanges(ctx, filter, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := make([]string, len(changes))
+	for i, change := range changes {
+		gotIDs[i] = change.ID
+	}
+	if reset || next.Epoch != initialEpoch || next.Seq <= cursor.Seq || !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("multi-op delta = reset:%t next:%+v gotIDs:%v want:%v", reset, next, gotIDs, wantIDs)
+	}
+	byID := indexAnswerChanges(t, changes)
+	assertMemberChange(t, byID[string(ids[0])], ids[0], "seed", editedBody, "")
+	if byID[string(ids[1])] != (AnswerChange{ID: string(ids[1])}) {
+		t.Fatalf("removed change = %+v; want non-member", byID[string(ids[1])])
+	}
+	if byID[string(ids[2])] != (AnswerChange{ID: string(ids[2])}) {
+		t.Fatalf("superseded change = %+v; want non-member", byID[string(ids[2])])
+	}
+
+	empty, same, reset, err := c.AnswerChanges(ctx, filter, next)
+	if err != nil || reset || same != next || len(empty) != 0 {
+		t.Fatalf("caught up = reset:%t next:%+v changes:%+v err:%v", reset, same, empty, err)
+	}
 }

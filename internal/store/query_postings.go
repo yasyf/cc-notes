@@ -77,7 +77,13 @@ func (b queryGenerationBatch) replaceMetadata(tx *bolt.Tx, row queryMetadata) er
 	if err := b.replace(row.Binding, row.ID, binding.Bucket(queryMetadataRowsBucket).Get([]byte(row.ID)), data); err != nil {
 		return err
 	}
-	return putQueryMetadata(binding, row, data)
+	if err := putQueryMetadata(binding, row, data); err != nil {
+		return err
+	}
+	if row.Kind == model.KindAnswer {
+		b.recordAnswerFeed(row.Binding, row.ID)
+	}
+	return nil
 }
 
 func putQueryMetadata(binding *bolt.Bucket, row queryMetadata, data []byte) error {
@@ -99,13 +105,7 @@ func putQueryMetadata(binding *bolt.Bucket, row queryMetadata, data []byte) erro
 	if err := applyQueryPostingChanges(binding, queryPostingChanges(before, queryRowPostings(row))); err != nil {
 		return err
 	}
-	if err := putQueryMetadataTip(binding, row); err != nil {
-		return err
-	}
-	if row.Kind == model.KindAnswer {
-		return appendAnswerFeed(binding, row.ID)
-	}
-	return nil
+	return putQueryMetadataTip(binding, row)
 }
 
 func applyQueryPostingChanges(binding *bolt.Bucket, changes []sourcegraph.Mutation) error {
@@ -147,7 +147,7 @@ func (b queryGenerationBatch) deleteMetadata(tx *bolt.Tx, binding string, id mod
 		return err
 	}
 	if kind == model.KindAnswer {
-		return appendAnswerFeed(bucket, id)
+		b.recordAnswerFeed(binding, id)
 	}
 	return nil
 }

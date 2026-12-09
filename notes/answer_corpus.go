@@ -47,10 +47,9 @@ func (c *Client) OpenAnswerCorpus(ctx context.Context, f AnswerCorpusFilter) (*A
 // AnswerChanges returns answer membership and rendered text changes written
 // since since under f, along with the current feed cursor read in the same
 // transaction. When since has a zero or mismatched epoch, its sequence has
-// been pruned, or the feed bucket has not been initialized yet, reset is true
-// and changes holds every current member. Every writer to the store must be a
-// feed-aware binary; older writers append nothing to the feed and readers
-// cannot detect their writes.
+// been pruned, the feed bucket has not been initialized yet, or a writer
+// bypassed the feed and moved the answer generation past the feed's stamp,
+// reset is true and changes holds every current member.
 func (c *Client) AnswerChanges(ctx context.Context, f AnswerCorpusFilter, since AnswerFeedCursor) (changes []AnswerChange, next AnswerFeedCursor, reset bool, err error) {
 	return c.s.AnswerChanges(ctx, f.Program, f.Branch, f.Labels, since)
 }
