@@ -52,6 +52,8 @@ from hooks.answers import (
     PROMPT_ANSWER_INSTRUCTIONS,
     PROMPT_PICK_POOL,
     RANK_ANSWER_INSTRUCTIONS,
+    RANK_EXCERPT_CAP,
+    RANK_QUERY_CAP,
     RetrievalText,
     SupersedeTriage,
     SupersedeVerdict,
@@ -7970,6 +7972,26 @@ def test_answer_options_uses_retrieval_text_and_hydrates_ccx_pool(monkeypatch, t
         and sum(1 for c in cli_calls if "show" in c) == 1,
         repr((pooled, cli_calls)),
     )
+
+
+def test_prompt_rank_sends_jev_only_the_clipped_prompt_and_short_summaries(monkeypatch, tmp_path) -> None:
+    summarized = [durable_answer(f"sum{i:03d}aaaa", title=f"Which rule {i}?", body="b" * 900) | {"retrieval_text": f"rule {i} " + "r" * 900} for i in range(PROMPT_PICK_POOL)]
+    bare = durable_answer("bare000aaaa", title="Which bare rule?", body="the bare answer " + "z" * 900)
+    answers = [*summarized, bare]
+    prompt = "which rule applies? " + "p" * 3000
+    asked: list[tuple[object, dict]] = []
+    evt = prompt_event(monkeypatch, tmp_path, answers, prompt=prompt)
+    monkeypatch.setattr(evt.ctx, "decide", stub_decide(PICK_NONE, asked))
+    pick_prompt_answer(evt, prompt, answers)
+    state, questions = asked[0]
+    options = dict(questions["answer"].options)
+    check("rank context: the state is the prompt clipped to RANK_QUERY_CAP", len(state) == RANK_QUERY_CAP and state.startswith("which rule applies?"), repr(state[:60]))
+    check(
+        "rank context: each option is the retrieval summary clipped to RANK_EXCERPT_CAP",
+        all(options[a["id"]].startswith(a["retrieval_text"][:20]) and len(options[a["id"]]) == RANK_EXCERPT_CAP for a in summarized),
+        repr({k: v[:30] for k, v in options.items()}),
+    )
+    check("rank context: an answer with no summary falls back to its body", options["bare000aaaa"].startswith("the bare answer") and len(options["bare000aaaa"]) == RANK_EXCERPT_CAP, repr(options["bare000aaaa"][:40]))
 
 
 def test_prompt_pick_sees_only_the_reranked_top(monkeypatch, tmp_path) -> None:
