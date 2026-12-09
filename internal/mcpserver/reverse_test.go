@@ -64,6 +64,7 @@ var excludedFlags = map[string]bool{
 	"append-file": true,
 	"entry-file":  true, // CLI-only file source; MCP writes the entry inline
 	"text-file":   true, // CLI-only file source; MCP writes the step text inline
+	"session":     true, // the compaction hook has agents run `ledger row set --session` through the CLI, which carries their session id
 }
 
 var positionalAliasFlags = map[string]bool{
