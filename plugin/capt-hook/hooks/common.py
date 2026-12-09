@@ -36,6 +36,8 @@ AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_
 ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "Time: ")
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
+NO_ANSWER = "none"
+OPTION_DESCRIPTION_CAP = 400
 COMPACT_DIGEST_BUDGET = 1200
 COMPACT_OWNER_ORDERS_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
@@ -588,6 +590,10 @@ def queued_owner_raw(event: Any) -> str | None:
     ):
         return event.text
     return None
+
+
+def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:
+    return {NO_ANSWER: none, **{a["id"]: flat_clip(f"{answer_question(a)} → {answer_text(a)}", OPTION_DESCRIPTION_CAP) for a in answers}}
 
 
 def answer_line(answer: dict[str, Any]) -> str:

@@ -26,27 +26,25 @@ from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
 
 from .common import (
-    is_agent_launched,
     LLM_INPUT_CAP,
+    NO_ANSWER,
     PROMPT_ANSWER_BUDGET,
     SECRET_RE,
-    CcNotesAvailable,
-    SessionAnswers,
     agent_key,
     answer_line,
-    answer_question,
-    answer_text,
+    answer_options,
     branch_answers,
-    matched_answers,
+    CcNotesAvailable,
     clamp_title,
     current_branch,
     durable_answers,
     extract_owner_text,
     fit_lines,
-    flat_clip,
+    is_agent_launched,
     json_field,
     keep_session_answers,
     local_timestamp,
+    matched_answers,
     normalize_owner_text,
     normalize_question_answer,
     parse_answers,
@@ -56,6 +54,7 @@ from .common import (
     ruling_line,
     run_cc_notes,
     seen_answer_ids,
+    SessionAnswers,
     short_id,
     unseen_answers,
     utf8_len,
@@ -73,8 +72,6 @@ CHAT_ORDER_FLOOR = 0.5
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
 
-NO_ANSWER = "none"
-OPTION_DESCRIPTION_CAP = 400
 DURABLE_FLOOR = 0.4
 ANSWER_SCOPE_QUESTION = Binary(
     "Does the user's answer set a preference, convention, or decision that should hold beyond the task at hand?",
@@ -231,10 +228,6 @@ def answer_body(pair: AnsweredQuestion) -> str:
     if pair.preview:
         lines.append(f"Preview: {pair.preview}")
     return "\n".join(lines)
-
-
-def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:
-    return {NO_ANSWER: none, **{a["id"]: flat_clip(f"{answer_question(a)} → {answer_text(a)}", OPTION_DESCRIPTION_CAP) for a in answers}}
 
 
 def answered_state(pair: AnsweredQuestion) -> str:
