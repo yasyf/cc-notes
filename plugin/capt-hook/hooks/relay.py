@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 from captain_hook import (
@@ -49,6 +50,19 @@ SLOWER_RULING = json.dumps(
     ]
 )
 SLOWER_FIRES = r"(?s)```\n02550b0 2026-12-08 21:55 PST if ite slower.*\n1882534 2026-11-19 19:02 PST Fleet replica .* → re-seed"
+MATCH_ARGV = "cc-notes answer match --nearest --json --label from:owner --label scope:durable --limit 3 --"
+
+
+def doc_strings(node: object) -> Iterator[str]:
+    match node:
+        case str():
+            yield node
+        case dict():
+            for value in node.values():
+                yield from doc_strings(value)
+        case list():
+            for item in node:
+                yield from doc_strings(item)
 
 
 def relayed_text(evt: BaseHookEvent) -> str:
@@ -62,7 +76,8 @@ def relayed_text(evt: BaseHookEvent) -> str:
                 for q in evt.input.raw.get("questions", [])
             )
     if call := evt.command.call("ccu"):
-        return call.args[-1]
+        said = max((arg for arg in call.args[2:] if not arg.startswith(("-", "$("))), key=len, default="")
+        return " ".join(doc_strings(json.loads(said))) if said.startswith("{") else said
     call = evt.command.call("cc-present")
     if call.args[1] == "-":
         return evt.command.raw
@@ -78,6 +93,8 @@ def relayed_text(evt: BaseHookEvent) -> str:
             Tool("AskUserQuestion"),
             Runs("ccu", "steer"),
             Runs("ccu", "ask"),
+            Runs("ccu", "decide"),
+            Runs("ccu", "task"),
             Runs("cc-present", "ask"),
             Runs("cc-present", "push"),
         )
@@ -108,6 +125,15 @@ def relayed_text(evt: BaseHookEvent) -> str:
             agent_id="lane-1",
             commands={"cc-notes answer match": SLOWER_RULING},
         ): Allow(),
+        Input(
+            command="ccu task ask-7 Drop-the-slower-S3-Express --role builder",
+            commands={f"{MATCH_ARGV} Drop-the-slower-S3-Express": SLOWER_RULING},
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            command='ccu decide ask-7 \'{"title": "Slower?", "blocks": []}\' --apart',
+            commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(command='ccu task ask-7 "$(cat brief.md)"', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
         Input(command='ccu steer drive-a "keep going"', commands={"cc-notes answer match": "[]"}): Allow(),
         Input(command="ccu status drive-a", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
     },

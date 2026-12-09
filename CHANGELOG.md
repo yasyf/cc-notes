@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `push`, the pack matches the outgoing text against his `from:owner`
   durable answers and adds the top three, with id, time and his words, as
   context. It never blocks the call.
+- **A coordinator's `ccu decide` card and `ccu task` brief get the same
+  answers.** The relay now reads the brief or the card's text, skipping
+  trailing options such as `--role` or `--apart` and the doc's JSON keys, so a
+  card or brief that reverses one of his rulings shows it first. A brief passed
+  as `"$(cat file)"` is skipped.
 
 ### Removed
 - **Dispatches and messages are no longer refused over a durable answer.**
