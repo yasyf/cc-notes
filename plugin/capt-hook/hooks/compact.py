@@ -6,6 +6,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import takewhile
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from captain_hook import (
@@ -43,6 +44,7 @@ from .common import (
     current_answers,
     extract_owner_text,
     fit_lines,
+    flat_clip,
     ids_match,
     is_single_command,
     keep_session_answers,
@@ -267,6 +269,9 @@ COMPACT_RESTORE_HEADER = (
 )
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
+WRITE_TOOLS = frozenset({"Write", "Edit"})
+WRITTEN_NOTES_LEAD = "Markdown files this session wrote, newest first; reopen any that holds pending work:"
+WRITTEN_LINE_CAP = 120
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
@@ -836,6 +841,54 @@ def _digest(entries: list[TouchedEntity]) -> list[str]:
     return [*kept, _digest_pointer(len(entries) - len(kept))]
 
 
+def _written_notes(events: Sequence[Any]) -> list[tuple[str, datetime]]:
+    pending: dict[str, tuple[str, datetime]] = {}
+    written: dict[str, datetime] = {}
+    for event in events:
+        if isinstance(event, AssistantEvent) and not event.meta.is_sidechain:
+            for block in event.blocks:
+                if (
+                    isinstance(block, ToolUseBlock)
+                    and block.name in WRITE_TOOLS
+                    and (path := str(block.input.get("file_path", ""))).lower().endswith(".md")
+                ):
+                    pending[str(block.id)] = (path, event.meta.timestamp)
+        elif isinstance(event, UserEvent):
+            for block in event.blocks:
+                if (
+                    isinstance(block, ToolResultBlock)
+                    and (entry := pending.pop(str(block.tool_use_id), None)) is not None
+                    and not block.is_error
+                ):
+                    path, at = entry
+                    written.pop(path, None)
+                    written[path] = at
+    return list(reversed(written.items()))
+
+
+def _written_note_line(path: str, at: datetime) -> str | None:
+    try:
+        fh = Path(path).open(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    with fh:
+        first = next((stripped for line in fh if (stripped := line.strip())), "")
+    parts = (path, local_timestamp(at), flat_clip(first, WRITTEN_LINE_CAP))
+    return " | ".join(part for part in parts if part)
+
+
+def _written_notes_section(evt: BaseHookEvent) -> list[str]:
+    lines = [line for path, at in _written_notes(evt.ctx.t.events) if (line := _written_note_line(path, at)) is not None]
+    if not lines:
+        return []
+    reserved = utf8_len(WRITTEN_NOTES_LEAD) + utf8_len(f"+{len(lines)} older.") + 10
+    kept = fit_lines(lines, COMPACT_DIGEST_BUDGET - reserved)
+    section = [WRITTEN_NOTES_LEAD, *kept]
+    if hidden := len(lines) - len(kept):
+        section.append(f"+{hidden} older.")
+    return section
+
+
 def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = False) -> HookResult | None:
     agent = agent_key(evt)
     summary = _latest_compact_summary(evt)
@@ -863,6 +916,8 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
     if include_full and not evt.is_subagent:
+        if written_notes := _written_notes_section(evt):
+            sections.append(written_notes)
         commitments = _session_commitments(evt)
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
