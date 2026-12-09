@@ -5,15 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # The weekly run grades what no PR run does: the macOS helper leg (the darwin
-  # file set, FUSE-T and the signed helper), the strace cost budgets, the
+  # The weekly run grades what no PR run does: the strace cost budgets, the
   # scale-work tests and govulncheck against new advisories. Main itself was
   # graded on its PR, so the Linux suite and checks skip it.
   schedule:
     - cron: "17 9 * * 1"
   workflow_dispatch:
 
-# The event is in the group so a merge never cancels the weekly macOS run.
+# The event is in the group so a merge never cancels the weekly run. The macOS
+# helper leg runs from macos.yml.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -138,42 +138,6 @@ jobs:
 
       - name: Cross-compile smoke (darwin/arm64)
         run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/cc-notes_darwin_arm64 ./cmd/cc-notes
-
-  helper:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - name: Install FUSE-T headers
-        run: brew install macos-fuse-t/cask/fuse-t
-      - name: Build the dedicated signed-helper target
-        run: CGO_ENABLED=1 go build -tags fuse ./cmd/cc-notes-helper
-      # The home-discipline pins scan the host's file set, so every _darwin.go
-      # file is invisible to the ubuntu test job.
-      - name: Home-discipline contract over the darwin file set
-        run: ./scripts/test.sh -race -count=1 ./internal/homeguard
-      - name: Guardian protocol, delayed drains, and active race detection
-        run: ./scripts/test.sh -race -count=1 -v ./internal/gitguard
-      - name: Native reference generations and rapid query authority
-        env:
-          CCN_REQUIRE_NATIVE_REF_COUNTER: "1"
-        run: ./scripts/test.sh -race -count=1 -v -run '^Test(Reference|Query|Settled)' ./internal/gitobj ./internal/store
-      - name: Native answer corpus snapshots and payload costs
-        run: ./scripts/test.sh -race -count=1 -v -run '^TestAnswerCorpus' ./internal/store ./notes
-      # These packages build only for darwin, so the ubuntu suite never runs
-      # them; this leg is their only cover.
-      - name: Darwin-only packages
-        run: ./scripts/test.sh -race -count=1 ./cmd/cc-notes-helper-package ./internal/fusefs ./internal/helperapp ./internal/helperclient ./internal/helperdeployment ./internal/helperpackage
-      - name: Prove the ordinary CLI has no FuseKit child dispatcher
-        run: |
-          CGO_ENABLED=0 go build -o /tmp/cc-notes ./cmd/cc-notes
-          strings -a /tmp/cc-notes > /tmp/cc-notes.strings
-          if grep -E -- '--fusekit-(broker-child|catalog-worker-v1|daemon-socket|source-driver-v1|source-observer-child|source-task-child)' /tmp/cc-notes.strings; then
-            echo "::error::ordinary cc-notes CLI still embeds a FuseKit child mode"
-            exit 1
-          fi
 
   # Every check other than the suite, in one job: each was 10-90 s but billed a
   # full minute plus its own checkout and setup. Each step runs even when an
