@@ -111,6 +111,7 @@ jobs:
             ${{ runner.temp }}/helper-*-artifacts
             ${{ runner.temp }}/helper-*.log
           if-no-files-found: error
+          retention-days: 3
 
   helper-driver-oracle:
     runs-on: macos-latest

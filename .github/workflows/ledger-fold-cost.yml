@@ -64,3 +64,4 @@ jobs:
           name: ledger-fold-cost
           path: ${{ runner.temp }}/ledger-fold-cost
           if-no-files-found: error
+          retention-days: 3
