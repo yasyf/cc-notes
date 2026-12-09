@@ -17,6 +17,7 @@ from captain_hook import (
     Warn,
     on,
 )
+from spawnllm import Binary, BinaryAnswer
 
 from .common import (
     LLM_INPUT_CAP,
@@ -25,11 +26,16 @@ from .common import (
     ruling_line,
 )
 
-RELAY_MATCH_LIMIT = 3
+RELAY_POOL = 10
+RELAY_SHOWN = 3
 RELAY_MATCH_TIMEOUT = 2
 RELAY_HEADER = (
-    "Before relaying what the owner wants, check his recorded answers closest to this message and pass on his words, "
+    "Before relaying what the owner wants, check his recorded answers that bear on this message and pass on his words, "
     "never your framing. `cc-notes answer show <id>` reads one:"
+)
+RELAY_CLOSE_QUESTION = (
+    "The owner recorded this answer earlier: {answer}\n"
+    "Does it bear directly on what the message says, asks or decides, so the sender should reread it before sending?"
 )
 SLOWER_RULING = json.dumps(
     [
@@ -49,8 +55,13 @@ SLOWER_RULING = json.dumps(
         },
     ]
 )
-SLOWER_FIRES = r"(?s)```\n02550b0 2026-12-08 21:55 PST if ite slower.*\n1882534 2026-11-19 19:02 PST Fleet replica .* → re-seed"
-MATCH_ARGV = "cc-notes answer match --nearest --json --label from:owner --label scope:durable --limit 3 --"
+SLOWER_FIRES = r"(?s)```\n02550b0 2026-12-08 21:55 PST if ite slower[^\n]*\n```$"
+SLOWER_CLOSE = {
+    "02550b0f0d8e7c39149df307059edb3a5a601985": BinaryAnswer(p_yes=0.9, confidence=0.9),
+    "1882534af63ebc238761e76d7308ad31def2042c": BinaryAnswer(p_yes=0.1, confidence=0.9),
+}
+NONE_CLOSE = {id: BinaryAnswer(p_yes=0.1, confidence=0.9) for id in SLOWER_CLOSE}
+MATCH_ARGV = "cc-notes answer match --nearest --json --label from:owner --label scope:durable --limit 10 --"
 
 
 def doc_strings(node: object) -> Iterator[str]:
@@ -104,22 +115,25 @@ def relayed_text(evt: BaseHookEvent) -> str:
     skip_if=[FromSubagent()],
     max_fires=None,
     tests={
-        Input(command='ccu steer drive-a "S3 Express is out because it is slower"', commands={"cc-notes answer match": SLOWER_RULING}): Warn(
+        Input(command='ccu steer drive-a "S3 Express is out because it is slower"', commands={"cc-notes answer match": SLOWER_RULING}, decide=SLOWER_CLOSE): Warn(
             pattern=SLOWER_FIRES
         ),
         Input(
             tool="SendMessage",
             tool_input={"to": "replica-premise", "message": "He ruled the slower option out."},
             commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}, {"label": "Drop it"}]}]},
             commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             command="cc-present ask - <<'EOF'\nKeep the slower option with its cost?\nEOF",
             commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             tool="SendMessage",
@@ -130,13 +144,21 @@ def relayed_text(evt: BaseHookEvent) -> str:
         Input(
             command="ccu task ask-7 Drop-the-slower-S3-Express --role builder",
             commands={f"{MATCH_ARGV} Drop-the-slower-S3-Express": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(
             command='ccu decide ask-7 \'{"title": "Slower?", "blocks": []}\' --apart',
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
         Input(command='ccu task ask-7 "$(cat brief.md)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
         Input(command='ccu steer drive-a "keep going"', commands={"cc-notes answer match": "[]"}): Allow(),
+        Input(
+            tool="SendMessage",
+            tool_input={"to": "fix-lane", "message": "Your PR is up; hand it to fix-landing now and report."},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=NONE_CLOSE,
+        ): Allow(),
         Input(command="ccu status drive-a", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
     },
 )
@@ -147,7 +169,7 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
         [
             "cc-notes", "answer", "match", "--nearest", "--json",
             "--label", "from:owner", "--label", "scope:durable",
-            "--limit", str(RELAY_MATCH_LIMIT), "--", text[:LLM_INPUT_CAP],
+            "--limit", str(RELAY_POOL), "--", text[:LLM_INPUT_CAP],
         ],
         timeout=RELAY_MATCH_TIMEOUT,
         env={"PATH": cc_notes_search_path()},
@@ -155,4 +177,11 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
     )
     if not (answers := parse_answers(out)):
         return None
-    return evt.warn(RELAY_HEADER, "```", *map(ruling_line, answers), "```")
+    asked = {a["id"]: Binary(RELAY_CLOSE_QUESTION.format(answer=ruling_line(a))) for a in answers}
+    if (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) is None:
+        return None
+    close = {a["id"]: p for a in answers if isinstance(answer := decision.answers[a["id"]], BinaryAnswer) and (p := answer.p_yes) >= 0.5}
+    if not close:
+        return None
+    shown = sorted((a for a in answers if a["id"] in close), key=lambda a: -close[a["id"]])[:RELAY_SHOWN]
+    return evt.warn(RELAY_HEADER, "```", *map(ruling_line, shown), "```")
