@@ -6,9 +6,10 @@ name: cc-notes
 
 on:
   push:
+    branches: [main]
 
 concurrency:
-  group: cc-notes-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -19,6 +20,7 @@ jobs:
     # Only run on the default branch, whatever it is named.
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
