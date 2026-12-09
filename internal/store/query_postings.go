@@ -28,6 +28,7 @@ var (
 	queryMetadataRunTasksBucket      = []byte("run-tasks")
 	queryMetadataAnswerTermsBucket   = []byte("answer-terms")
 	queryMetadataAnswerRankingBucket = []byte("answer-ranking")
+	queryMetadataAnswerFeedBucket    = []byte("answer-feed")
 	queryMetadataDuplicatesBucket    = []byte("duplicate-content")
 )
 
@@ -98,7 +99,13 @@ func putQueryMetadata(binding *bolt.Bucket, row queryMetadata, data []byte) erro
 	if err := applyQueryPostingChanges(binding, queryPostingChanges(before, queryRowPostings(row))); err != nil {
 		return err
 	}
-	return putQueryMetadataTip(binding, row)
+	if err := putQueryMetadataTip(binding, row); err != nil {
+		return err
+	}
+	if row.Kind == model.KindAnswer {
+		return appendAnswerFeed(binding, row.ID)
+	}
+	return nil
 }
 
 func applyQueryPostingChanges(binding *bolt.Bucket, changes []sourcegraph.Mutation) error {
@@ -132,25 +139,32 @@ func (b queryGenerationBatch) deleteMetadata(tx *bolt.Tx, binding string, id mod
 	if err := b.replace(binding, id, bucket.Bucket(queryMetadataRowsBucket).Get([]byte(id)), nil); err != nil {
 		return err
 	}
-	if err := removeQueryMetadataPostings(bucket, id); err != nil {
+	kind, err := removeQueryMetadataPostings(bucket, id)
+	if err != nil {
 		return err
 	}
-	return bucket.Bucket(queryMetadataRowsBucket).Delete([]byte(id))
+	if err := bucket.Bucket(queryMetadataRowsBucket).Delete([]byte(id)); err != nil {
+		return err
+	}
+	if kind == model.KindAnswer {
+		return appendAnswerFeed(bucket, id)
+	}
+	return nil
 }
 
-func removeQueryMetadataPostings(binding *bolt.Bucket, id model.EntityID) error {
+func removeQueryMetadataPostings(binding *bolt.Bucket, id model.EntityID) (model.Kind, error) {
 	data := binding.Bucket(queryMetadataRowsBucket).Get([]byte(id))
 	if data == nil {
-		return nil
+		return "", nil
 	}
 	var previous queryMetadata
 	if err := json.Unmarshal(data, &previous); err != nil {
-		return err
+		return "", err
 	}
 	if err := applyQueryPostingChanges(binding, queryPostingChanges(queryRowPostings(previous), nil)); err != nil {
-		return err
+		return "", err
 	}
-	return deleteQueryMetadataTip(binding, previous)
+	return previous.Kind, deleteQueryMetadataTip(binding, previous)
 }
 
 func readQueryMetadata(tx *bolt.Tx, binding string, id model.EntityID) []byte {
