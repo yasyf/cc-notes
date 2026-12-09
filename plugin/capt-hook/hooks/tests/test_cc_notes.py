@@ -7859,7 +7859,7 @@ def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
     check_detached_build("AskUserQuestion refine_user_answers", spawned, repo, hot_corpus)
 
     spawned.clear()
-    chat_evt = mock_event("UserPromptSubmit", prompt="", transcript=[], session_dir=tmp_path / "chat-build")
+    chat_evt = mock_event("UserPromptSubmit", prompt="", transcript=fixture_session([]), session_dir=tmp_path / "chat-build")
     with chat_evt.ctx.s[ChatOrderState].mutate() as st:
         st.seen_prompt = True
         st.pending = [StagedChatOrder(text="always keep the hybrid index warm", at="2026-12-09T12:00:00+00:00")]
@@ -7877,6 +7877,79 @@ def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
     ):
         record_chat_orders(chat_evt)
     check_detached_build("UserPromptSubmit record_chat_orders", spawned, repo, hot_corpus)
+
+
+def test_answer_options_uses_retrieval_text_and_hydrates_ccx_pool(monkeypatch, tmp_path) -> None:
+    long_retrieval = "Replying to: " + ("context " * 70) + "Answer: use hybrid dense plus sparse retrieval."
+    with_rt = {
+        "id": "ansrt001aaaa",
+        "title": "2026-12-08, chat: ya no hand tiner",
+        "body": "ya no hand tiner bullshit\nTime: 2026-12-08 22:34 PST",
+        "retrieval_text": long_retrieval,
+    }
+    without_rt = {
+        "id": "ansno002bbbb",
+        "title": "Which cache backend?",
+        "body": "Redis\nOptions: Redis | Memcached",
+    }
+    blank_rt = {
+        "id": "ansbl003cccc",
+        "title": "Indent style?",
+        "body": "Tabs",
+        "retrieval_text": "   \n\t ",
+    }
+
+    opts = common.answer_options([with_rt, without_rt, blank_rt], "None fits.")
+    check("answer_options: none option kept", opts[NO_ANSWER] == "None fits.", repr(opts))
+    check(
+        "answer_options: uses retrieval_text when present without chopping Answer:",
+        opts["ansrt001aaaa"] == " ".join(long_retrieval.split()) and "ya no hand tiner" not in (opts["ansrt001aaaa"] or ""),
+        repr(opts["ansrt001aaaa"]),
+    )
+    check(
+        "answer_options: falls back to title + body when retrieval_text absent",
+        opts["ansno002bbbb"] == "Which cache backend? → Redis",
+        repr(opts["ansno002bbbb"]),
+    )
+    check(
+        "answer_options: falls back to title + body when retrieval_text whitespace-only",
+        opts["ansbl003cccc"] == "Indent style? → Tabs",
+        repr(opts["ansbl003cccc"]),
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bm25_hit = durable_answer("bm25rt01aaaa", title="Raw bm25", body="raw") | {"retrieval_text": "Clean BM25 retrieval text."}
+    dense_missing = {"id": "densrt02bbbb", "title": "Raw dense", "body": "garbled"}
+    dense_ready = {"id": "densrt03cccc", "title": "Raw ready", "body": "garbled", "retrieval_text": "Already clean dense text."}
+    hydrated_dense = dense_missing | {"retrieval_text": "Hydrated dense retrieval text."}
+
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [dense_missing, dense_ready])
+    evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": "hybrid retrieval"},
+        cwd=str(repo),
+        session_dir=tmp_path / "hydrate",
+    )
+    cli_calls: list[list[str]] = []
+
+    def fake_cli(cmd, **_kwargs):
+        cli_calls.append(list(cmd))
+        if "match" in cmd:
+            return json.dumps([bm25_hit])
+        if "show" in cmd and "densrt02bbbb" in cmd:
+            return json.dumps(hydrated_dense)
+        return None
+
+    monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+    pooled = common.match_answer_pool(evt, "hybrid retrieval", repo=str(repo), limit=10, timeout=2)
+    check(
+        "match_answer_pool: hydrates only dense-only entries missing retrieval_text",
+        [a.get("retrieval_text") for a in pooled]
+        == ["Clean BM25 retrieval text.", "Hydrated dense retrieval text.", "Already clean dense text."]
+        and sum(1 for c in cli_calls if "show" in c) == 1,
+        repr((pooled, cli_calls)),
+    )
 
 
 def main() -> int:

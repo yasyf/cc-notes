@@ -28,6 +28,7 @@ from captain_hook.cmd import Call, Cmd
 from captain_hook.util import reqenv
 from spawnllm import Label, LabelAnswer
 
+from .answers import PROMPT_ANSWER_INSTRUCTIONS
 from .common import (
     LLM_INPUT_CAP,
     NO_ANSWER,
@@ -44,10 +45,7 @@ RELAY_HEADER_LEAD = (
     "never your framing."
 )
 RELAY_HEADER = f"{RELAY_HEADER_LEAD} `cc-notes answer show <id>` reads one:"
-RELAY_PICK_QUESTION = (
-    "Which recorded owner answer bears directly on what the message says, asks or decides, so the sender should reread it before sending? "
-    "Pick none unless one clearly does."
-)
+RELAY_PICK_QUESTION = PROMPT_ANSWER_INSTRUCTIONS
 CCU_RELAY_VERBS = frozenset({"steer", "ask", "decide", "task"})
 REDIRECT_OPS = frozenset({"<", ">", ">>", "<<<", "&>"})
 HEREDOC_OPS = frozenset({"<<", "<<-"})

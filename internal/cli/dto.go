@@ -147,6 +147,7 @@ type answerSummaryDTO struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
 	Body           string   `json:"body,omitempty"`
+	RetrievalText  string   `json:"retrieval_text,omitempty"`
 	Tags           []string `json:"tags,omitempty"`
 	Author         string   `json:"author,omitempty"`
 	UpdatedAt      string   `json:"updated_at"`
@@ -669,6 +670,7 @@ func newAnswerSummaryDTO(a model.Answer, drift string) answerSummaryDTO {
 		ID:             string(a.ID),
 		Title:          a.Title,
 		Body:           a.Body,
+		RetrievalText:  a.RetrievalText,
 		Tags:           a.Tags,
 		Author:         string(a.Author),
 		UpdatedAt:      render.RFC3339(a.UpdatedAt),
