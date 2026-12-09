@@ -115,6 +115,30 @@ type docSummaryDTO struct {
 	StaleReason    string   `json:"stale_reason,omitempty"`
 }
 
+type answerDTO struct {
+	ID             string          `json:"id"`
+	Title          string          `json:"title"`
+	Body           string          `json:"body,omitempty"`
+	RetrievalText  string          `json:"retrieval_text,omitempty"`
+	Tags           []string        `json:"tags,omitempty"`
+	Anchors        []anchorDTO     `json:"anchors,omitempty"`
+	Author         string          `json:"author,omitempty"`
+	CreatedAt      string          `json:"created_at"`
+	UpdatedAt      string          `json:"updated_at"`
+	VerifiedAt     *string         `json:"verified_at,omitempty"`
+	VerifiedBy     *string         `json:"verified_by,omitempty"`
+	VerifiedCommit *string         `json:"verified_commit,omitempty"`
+	SupersededBy   []string        `json:"superseded_by,omitempty"`
+	Supersedes     []string        `json:"supersedes,omitempty"`
+	LiveHead       []string        `json:"live_head,omitempty"`
+	Drift          *string         `json:"drift,omitempty"`
+	Deleted        bool            `json:"deleted,omitempty"`
+	StaleAt        *string         `json:"stale_at,omitempty"`
+	StaleBy        *string         `json:"stale_by,omitempty"`
+	StaleReason    *string         `json:"stale_reason,omitempty"`
+	Attachments    []attachmentDTO `json:"attachments,omitempty"`
+}
+
 // answerSummaryDTO is one answer in a listing or write acknowledgement: the
 // noteSummaryDTO shape plus the answer body, the supersede edge, and the expiry
 // stamp, because a reader renders the question and its answer together straight
@@ -607,10 +631,30 @@ func newDocSummaryDTO(d model.Doc, drift string) docSummaryDTO {
 	}
 }
 
-// newAnswerDTO renders an answer snapshot into its full DTO. An answer carries
-// exactly a note's fields, so it shares noteDTO's shape and conversion.
-func newAnswerDTO(a model.Answer, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) noteDTO {
-	return newNoteDTO(model.Note(a), drift, supersedes, liveHead, atts)
+func newAnswerDTO(a model.Answer, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) answerDTO {
+	return answerDTO{
+		ID:             string(a.ID),
+		Title:          a.Title,
+		Body:           a.Body,
+		RetrievalText:  a.RetrievalText,
+		Tags:           a.Tags,
+		Anchors:        anchorDTOs(a.Anchors, a.Witness),
+		Author:         string(a.Author),
+		CreatedAt:      render.RFC3339(a.CreatedAt),
+		UpdatedAt:      render.RFC3339(a.UpdatedAt),
+		VerifiedAt:     render.OptTime(a.VerifiedAt),
+		VerifiedBy:     render.OptString(string(a.VerifiedBy)),
+		VerifiedCommit: render.OptString(string(a.VerifiedCommit)),
+		SupersededBy:   render.IDStrings(a.SupersededBy),
+		Supersedes:     render.IDStrings(supersedes),
+		LiveHead:       render.IDStrings(liveHead),
+		Drift:          render.OptString(drift),
+		Deleted:        a.Deleted,
+		StaleAt:        render.OptTime(a.StaleAt),
+		StaleBy:        render.OptString(string(a.StaleBy)),
+		StaleReason:    render.OptString(a.StaleReason),
+		Attachments:    atts,
+	}
 }
 
 type answerMatchDTO struct {

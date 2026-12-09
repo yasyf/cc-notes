@@ -88,6 +88,7 @@ func TestDTOGoldens(t *testing.T) {
 		ID:             "answer-full-00000000000000000000000000000",
 		Title:          "Which cache backend?",
 		Body:           "Redis\nOptions: Redis | Memcached\nNotes: already run for queues",
+		RetrievalText:  "Cache backend choice: use Redis, already run for queues.",
 		Tags:           []string{"header:Cache", "scope:durable"},
 		Anchors:        []model.Anchor{fullAnchor, bareAnchor},
 		Author:         ada,

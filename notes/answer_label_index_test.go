@@ -15,7 +15,7 @@ import (
 func TestAnswerLabelsMatchAuthoritativeFiltersAndOrdering(t *testing.T) {
 	c, _ := newWBClient(t)
 	ids := make(map[string]model.EntityID)
-	for _, spec := range []NoteSpec{
+	for _, spec := range []AnswerSpec{
 		{Title: "both", Body: "complete answer", Tags: []string{"a", "b"}, Anchors: AnchorSpec{Branches: []string{"main"}}},
 		{Title: "first", Tags: []string{"a"}},
 		{Title: "second", Tags: []string{"b"}},
@@ -64,7 +64,7 @@ func TestAnswerLabelsMatchAuthoritativeFiltersAndOrdering(t *testing.T) {
 
 func TestAnswerLabelCacheMissPreservesOldAndEmptyPins(t *testing.T) {
 	c, _ := newWBClient(t)
-	a, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "old", Tags: []string{"target"}})
+	a, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "old", Tags: []string{"target"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +76,7 @@ func TestAnswerLabelCacheMissPreservesOldAndEmptyPins(t *testing.T) {
 	if got, err := c.Answers(t.Context(), DocumentFilter{Labels: []string{"target"}}); err != nil || len(got) != 1 {
 		t.Fatalf("warm = %v %v", got, err)
 	}
-	if _, err := c.EditAnswer(t.Context(), a.ID, NoteEdit{RemoveTags: []string{"target"}}); err != nil {
+	if _, err := c.EditAnswer(t.Context(), a.ID, AnswerEdit{RemoveTags: []string{"target"}}); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := c.Answers(t.Context(), DocumentFilter{Labels: []string{"target"}}); err != nil || len(got) != 0 {
@@ -96,7 +96,7 @@ func TestAnswerLabelCacheMissPreservesOldAndEmptyPins(t *testing.T) {
 
 func TestAnswerLabelUnavailableIndexUsesExistingAuthoritativeRead(t *testing.T) {
 	c, _ := newWBClient(t)
-	a, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "selected", Tags: []string{"target"}})
+	a, _, err := c.CreateAnswer(t.Context(), AnswerSpec{Title: "selected", Tags: []string{"target"}})
 	if err != nil {
 		t.Fatal(err)
 	}

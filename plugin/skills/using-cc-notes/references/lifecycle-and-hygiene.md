@@ -185,7 +185,7 @@ Event logs grow without bound — the cost of never clobbering a write. Three me
 
 ### The local fold cache
 
-Folding an entity means replaying its whole op-log into a snapshot. To skip re-folding from scratch on every read, cc-notes caches folded snapshots under the git common dir at `cc-notes/folds-v6/` (so `.git/cc-notes/folds-v6/` in a plain repo, shared across linked worktrees), and keeps list and relevance results beside them in `cc-notes/relevant-v6/`. Both caches are local and never synced. They are pure read accelerators derived entirely from the ODB, so a missing or stale entry is always safe to discard and rebuild. They carry no authority; the log is the truth.
+Folding an entity means replaying its whole op-log into a snapshot. To skip re-folding from scratch on every read, cc-notes caches folded snapshots under the git common dir at `cc-notes/folds-v7/` (so `.git/cc-notes/folds-v7/` in a plain repo, shared across linked worktrees), and keeps list and relevance results beside them in `cc-notes/relevant-v6/`. Both caches are local and never synced. They are pure read accelerators derived entirely from the ODB, so a missing or stale entry is always safe to discard and rebuild. They carry no authority; the log is the truth.
 
 The caches stay near their live working set without any action from you. Each fold-cache entry names the chain tip it folds, and every append, compaction, or merge that caches a new tip erases the entry for the tip it replaced in the same step. Refs that move any other way, such as a fetch fast-forwarding a ref or an older cc-notes binary appending, leave orphans behind, so every `cc-notes sync` that creates, fast-forwards, merges, or pushes a ref ends with the local tidy `cc-notes gc` runs:
 

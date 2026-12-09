@@ -40,15 +40,19 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).parents[2]))
 
 from hooks.answers import (
+    ANSWER_ADDED,
     ChatOrderState,
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
     CapturedAnswers,
+    RetrievalText,
     SupersedeTriage,
     SupersedeVerdict,
+    assistant_before_owner_message,
     extract_owner_text,
     float_prompt_answers,
     heuristic_scope,
+    populate_answer_retrieval_text,
     record_chat_orders,
     record_user_answers,
     refine_user_answers,
@@ -4714,6 +4718,7 @@ def touched_transcript(*paths: str):
 def answer_event(
     monkeypatch, tmp_path, questions: list[dict], response, *,
     candidates: list[dict] | None = None, recent: list[dict] | None = None, triage=None, supersedes: str = "",
+    retrieval_text: str | BaseException = "",
     added: tuple[str, ...] = ("ans0001aaaa",), paths: tuple[str, ...] = (),
 ):
     """An AskUserQuestion PostToolUse with the answer CLI, git, and triage stubbed; returns (evt, calls)."""
@@ -4738,10 +4743,17 @@ def answer_event(
             return "{}"
         return None
 
+    def _call_llm(template, *args, response_model=None, **kwargs):
+        if response_model is RetrievalText:
+            if isinstance(retrieval_text, BaseException):
+                raise retrieval_text
+            return RetrievalText(retrieval_text=retrieval_text)
+        return supersede_triage(supersedes)
+
     monkeypatch.setattr(evt.ctx, "call_cli", _call)
     monkeypatch.setattr(evt.ctx, "git", stub_git(ANSWER_GIT))
     monkeypatch.setattr(evt.ctx, "decide", stub_decide(triage))
-    monkeypatch.setattr(evt.ctx, "call_llm", stub_llm(supersede_triage(supersedes)))
+    monkeypatch.setattr(evt.ctx, "call_llm", _call_llm)
     return evt, calls
 
 
@@ -4899,6 +4911,8 @@ def test_refine_user_answers_prepares_paths_before_model_release(monkeypatch, tm
         assert source.released
         assert source.pins.pending == 0
         prompts.append(prompt)
+        if response_model is RetrievalText:
+            return RetrievalText(retrieval_text="Language choice: use Go.")
         assert response_model is SupersedeTriage
         return supersede_triage("old0001")
 
@@ -4908,10 +4922,35 @@ def test_refine_user_answers_prepares_paths_before_model_release(monkeypatch, tm
         "answer", "edit", "ans0001aaaa", "--json", "--rm-label", "scope:ephemeral", "--add-label", "scope:durable",
         *(arg for i in range(11, 1, -1) for arg in ("--add-path", f"src/p{i}.go")),
     )
-    check("refine lifetime: bounded relative paths survive release", answer_edits(calls) == [expected], repr(calls))
+    retrieval = ("answer", "edit", "ans0001aaaa", "--json", "--retrieval-text", "Language choice: use Go.")
+    check("refine lifetime: bounded relative paths survive release", answer_edits(calls) == [expected, retrieval], repr(calls))
     check("refine lifetime: supersede choice survives release", ("answer", "supersede", "old0001cccc", "--by", "ans0001aaaa", "--json") in calls, repr(calls))
-    check("refine lifetime: one model call", len(prompts) == 1, repr(prompts))
+    check("refine lifetime: two model calls after release", len(prompts) == 2, repr(prompts))
     check("refine lifetime: captured ids consumed", evt.ctx.s.load(CapturedAnswers).ids == {}, repr(evt.ctx.s.load(CapturedAnswers).ids))
+
+
+def test_refine_user_answers_retrieval_text_and_failure(monkeypatch, tmp_path) -> None:
+    evt, calls = answer_event(
+        monkeypatch, tmp_path / "ok",
+        [question("Which cache backend?", labels=("Redis", "Memcached"))],
+        {"answers": {"Which cache backend?": "Redis"}},
+        triage={"durable": binary(0.1)},
+        retrieval_text="Cache backend choice: use Redis.",
+    )
+    captured_then_refined(evt, calls)
+    expected = ("answer", "edit", "ans0001aaaa", "--json", "--retrieval-text", "Cache backend choice: use Redis.")
+    check("refine retrieval: writes retrieval text on edit", answer_edits(calls) == [expected], repr(calls))
+
+    fail_evt, fail_calls = answer_event(
+        monkeypatch, tmp_path / "fail",
+        [question("Which cache backend?", labels=("Redis", "Memcached"))],
+        {"answers": {"Which cache backend?": "Redis"}},
+        triage={"durable": binary(0.95)},
+        retrieval_text=TimeoutError("timed out"),
+    )
+    captured_then_refined(fail_evt, fail_calls)
+    expected_fail = ("answer", "edit", "ans0001aaaa", "--json", "--rm-label", "scope:ephemeral", "--add-label", "scope:durable")
+    check("refine retrieval: failure still applies scope edit", answer_edits(fail_calls) == [expected_fail], repr(fail_calls))
 
 
 def test_refine_user_answers_agreeing_triage_without_paths_edits_nothing(monkeypatch, tmp_path) -> None:
@@ -5846,6 +5885,8 @@ def _chat_order_event(
     transcript=None,
     agent_id: str | None = None,
     decide_fn=None,
+    retrieval_text: str | BaseException = "",
+    llm_fn=None,
     added_ids: tuple[str, ...] = ("ord0001aaaa",),
     branch: str = "feat/x\n",
 ):
@@ -5864,9 +5905,15 @@ def _chat_order_event(
             return json.dumps({"id": args[3]})
         return None
 
+    def fake_llm(template, *args, response_model=None, **kwargs):
+        if isinstance(retrieval_text, BaseException):
+            raise retrieval_text
+        return RetrievalText(retrieval_text=retrieval_text)
+
     monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
     monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): branch}))
     monkeypatch.setattr(evt.ctx, "decide", decide_fn or stub_decide({"order": binary(0.95)}))
+    monkeypatch.setattr(evt.ctx, "call_llm", llm_fn or fake_llm)
     return evt, calls
 
 
@@ -6250,6 +6297,138 @@ def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
         check("stale lease: already-staged foreground candidate still recorded and drained", stale_evt.ctx.s.load(ChatOrderState).pending == [] and len([c for c in stale_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(stale_calls))
         stale_notice = float_deferred_notices(stale_evt)
         check("stale lease: deferred notice for staged candidate still floats", stale_notice is not None and "`stl0001`" in stale_notice.message, repr(stale_notice))
+
+
+def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-ret")
+    with reqenv.use_request(overrides):
+        seen_prompts: list[str] = []
+
+        def capture_llm(template, *args, response_model=None, **kwargs):
+            seen_prompts.append(str(template))
+            return RetrievalText(retrieval_text="Spend cap: no, raise the spend cap by 2500.")
+
+        transcript = fixture_session(
+            [
+                {
+                    "type": "assistant",
+                    "uuid": "asst-1",
+                    "timestamp": "2026-12-05T11:59:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Should I keep the spend cap at 2500?"}]},
+                },
+                {
+                    "type": "attachment",
+                    "uuid": "q-ret-1",
+                    "timestamp": "2026-12-05T12:00:00Z",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": "nonraise it by 2500",
+                    },
+                },
+            ]
+        )
+        evt, calls = _chat_order_event(
+            monkeypatch, tmp_path / "queued", "", transcript=transcript, llm_fn=capture_llm, added_ids=("ret0001aaaa",)
+        )
+        record_chat_orders(evt)
+        add_call = next((c for c in calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        retrieval_edit = next((c for c in calls if c[:4] == ["cc-notes", "answer", "edit", "ret0001aaaa"]), [])
+        check(
+            "chat order retrieval queued: records first, then attaches retrieval text in its own edit",
+            "--retrieval-text" not in add_call
+            and retrieval_edit[retrieval_edit.index("--retrieval-text") + 1 :][:1] == ["Spend cap: no, raise the spend cap by 2500."],
+            repr(calls),
+        )
+        check(
+            "chat order retrieval queued: prompt includes preceding assistant message",
+            len(seen_prompts) == 1 and "Should I keep the spend cap at 2500?" in seen_prompts[0] and "nonraise it by 2500" in seen_prompts[0],
+            repr(seen_prompts),
+        )
+
+        fg_prompts: list[str] = []
+
+        def capture_fg_llm(template, *args, response_model=None, **kwargs):
+            fg_prompts.append(str(template))
+            return RetrievalText(retrieval_text="Implementation: implement the proposed plan.")
+
+        fg_transcript = fixture_session(
+            [
+                {
+                    "type": "assistant",
+                    "uuid": "asst-fg-1",
+                    "timestamp": "2026-12-05T12:04:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Ready to implement the migration plan?"}]},
+                }
+            ]
+        )
+        fg_evt, fg_calls = _chat_order_event(
+            monkeypatch, tmp_path / "fg", "imolenebt", transcript=fg_transcript, llm_fn=capture_fg_llm, added_ids=("ret0002aaaa",)
+        )
+        _run_chat_order_passes(fg_evt)
+        fg_add = next((c for c in fg_calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        retrieval_edit = next((c for c in fg_calls if c[:4] == ["cc-notes", "answer", "edit", "ret0002aaaa"]), [])
+        check(
+            "chat order retrieval fg: records first, then attaches retrieval text in its own edit",
+            "--retrieval-text" not in fg_add
+            and retrieval_edit[retrieval_edit.index("--retrieval-text") + 1 :][:1] == ["Implementation: implement the proposed plan."],
+            repr(fg_calls),
+        )
+        check(
+            "chat order retrieval fg: prompt reads last assistant text from evt.ctx.t",
+            len(fg_prompts) == 1 and "Ready to implement the migration plan?" in fg_prompts[0],
+            repr(fg_prompts),
+        )
+
+        fail_evt, fail_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "fail",
+            "nonraise it by 2500",
+            transcript=fg_transcript,
+            retrieval_text=TimeoutError("timed out"),
+            added_ids=("ret0003aaaa",),
+        )
+        _run_chat_order_passes(fail_evt)
+        fail_add = next((c for c in fail_calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        check(
+            "chat order retrieval failure: still records answer without --retrieval-text",
+            bool(fail_add) and "--retrieval-text" not in fail_add,
+            repr(fail_add),
+        )
+
+        hist = fixture_session(
+            [
+                {
+                    "type": "assistant",
+                    "uuid": "a1",
+                    "timestamp": "2026-12-05T12:00:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Keep cap at 2500?"}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "u1",
+                    "timestamp": "2026-12-05T12:01:00Z",
+                    "message": {"role": "user", "content": "nonraise it by 2500"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a2",
+                    "timestamp": "2026-12-05T12:02:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Done raising cap."}]},
+                },
+            ]
+        )
+        check(
+            "assistant_before_owner_message: matches exact preceding assistant turn",
+            assistant_before_owner_message(hist.events, "nonraise it by 2500") == "Keep cap at 2500?",
+            repr(assistant_before_owner_message(hist.events, "nonraise it by 2500")),
+        )
+        check(
+            "assistant_before_owner_message: unmatched returns empty without fallback",
+            assistant_before_owner_message(hist.events, "never said") == "",
+            repr(assistant_before_owner_message(hist.events, "never said")),
+        )
 
 
 def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) -> None:
@@ -6972,6 +7151,144 @@ def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path)
     record_touched_entities(evt)
     state = evt.ctx.s.load(SessionAnswers)
     check("created answer: kept for the root", state.owners.get("new0001aaaa") == "main", repr(state))
+
+
+def test_populate_answer_retrieval_text_hand_recorded(monkeypatch, tmp_path) -> None:
+    def run_case(
+        *,
+        tool: str = "Bash",
+        tool_input: dict[str, object] | None = None,
+        command: str | None = None,
+        tool_response: object = None,
+        show_row: dict[str, object] | None = None,
+        llm_result: object = "Cache backend choice: use Redis.",
+    ) -> tuple[list[list[str]], list[str]]:
+        calls: list[list[str]] = []
+        prompts: list[str] = []
+        evt = mock_tool_event(
+            tool=tool,
+            event=Event.PostToolUse,
+            tool_input=tool_input,
+            command=command,
+            output=tool_response,
+            session_dir=tmp_path / f"case-{len(calls)}-{abs(hash((tool, command)))}",
+        )
+
+        def fake_cli(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "show" in cmd:
+                return json.dumps(show_row) if show_row is not None else None
+            if "edit" in cmd:
+                return json.dumps({"id": show_row["id"]}) if show_row else "{}"
+            return ""
+
+        def fake_llm(template, *args, response_model=None, **kwargs):
+            prompts.append(str(template))
+            if isinstance(llm_result, Exception):
+                raise llm_result
+            return RetrievalText(retrieval_text=str(llm_result))
+
+        monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+        monkeypatch.setattr(evt.ctx, "call_llm", fake_llm)
+        populate_answer_retrieval_text(evt)
+        return calls, prompts
+
+    mcp_row = {
+        "id": "ansmcp0001",
+        "title": "Which cache backend?",
+        "body": "Redis\nOptions: Redis | Memcached\nNotes: already run Redis for queues",
+    }
+    mcp_calls, mcp_prompts = run_case(
+        tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+        tool_input={"title": "Which cache backend?", "body": mcp_row["body"], "labels": ["scope:durable"]},
+        tool_response=[{"type": "text", "text": json.dumps({"id": "ansmcp0001"})}],
+        show_row=mcp_row,
+    )
+    check(
+        "hand-recorded MCP answer_add: reads answer show and writes retrieval_text",
+        mcp_calls
+        == [
+            ["cc-notes", "answer", "show", "ansmcp0001", "--json"],
+            ["cc-notes", "answer", "edit", "ansmcp0001", "--json", "--retrieval-text", "Cache backend choice: use Redis."],
+        ],
+        repr(mcp_calls),
+    )
+    check(
+        "hand-recorded MCP answer_add: passes question, answer, options, notes to extract_retrieval_text",
+        len(mcp_prompts) == 1
+        and "Which cache backend?" in mcp_prompts[0]
+        and "Redis | Memcached" in mcp_prompts[0]
+        and "already run Redis for queues" in mcp_prompts[0],
+        repr(mcp_prompts),
+    )
+
+    cli_calls, _ = run_case(
+        command='ccn -R /tmp/other-repo answer add --label scope:durable --body "Redis" -- "Which cache backend?"',
+        tool_response={"stdout": "anscli0002\tWhich cache backend?\tRedis\n"},
+        show_row={"id": "anscli0002full", "title": "Which cache backend?", "body": "Redis"},
+    )
+    check(
+        "hand-recorded CLI lean output with -R: resolves short id and preserves -R on edit",
+        cli_calls
+        == [
+            ["cc-notes", "-R", "/tmp/other-repo", "answer", "show", "anscli0002", "--json"],
+            [
+                "cc-notes",
+                "-R",
+                "/tmp/other-repo",
+                "answer",
+                "edit",
+                "anscli0002full",
+                "--json",
+                "--retrieval-text",
+                "Cache backend choice: use Redis.",
+            ],
+        ],
+        repr(cli_calls),
+    )
+
+    skip_mcp_calls, skip_mcp_prompts = run_case(
+        tool="mcp__plugin_cc-notes_cc-notes__answer_add",
+        tool_input={"title": "Q?", "body": "A", "retrieval_text": "Already provided."},
+        tool_response='{"id":"ansskip01"}',
+        show_row={"id": "ansskip01", "title": "Q?", "body": "A"},
+    )
+    check("hand-recorded MCP with retrieval_text: skips show and llm", not skip_mcp_calls and not skip_mcp_prompts, repr(skip_mcp_calls))
+
+    skip_cli_calls, skip_cli_prompts = run_case(
+        command='cc-notes answer add --json --retrieval-text "Already set." --body "A" -- "Q?"',
+        tool_response='{"id":"ansskip02"}',
+        show_row={"id": "ansskip02", "title": "Q?", "body": "A", "retrieval_text": "Already set."},
+    )
+    check(
+        "hand-recorded CLI with existing retrieval_text: skips llm and edit",
+        skip_cli_calls == [["cc-notes", "answer", "show", "ansskip02", "--json"]] and not skip_cli_prompts,
+        repr(skip_cli_calls),
+    )
+
+    fail_calls, _ = run_case(
+        command='cc-notes answer add --json --body "A" -- "Q?"',
+        tool_response='{"id":"ansfail03"}',
+        show_row={"id": "ansfail03", "title": "Q?", "body": "A"},
+        llm_result=TimeoutError("timed out"),
+    )
+    check(
+        "hand-recorded llm failure: leaves answer untouched",
+        fail_calls == [["cc-notes", "answer", "show", "ansfail03", "--json"]],
+        repr(fail_calls),
+    )
+
+    for label, evt, want in [
+        ("CLI answer add", mock_event("PostToolUse", command='cc-notes answer add --body "A" -- "Q?"'), True),
+        ("ccn -R answer add", mock_event("PostToolUse", command='ccn -R /repo answer add --body "A" -- "Q?"'), True),
+        ("MCP answer_add", mock_event("PostToolUse", tool="mcp__plugin_cc-notes_cc-notes__answer_add", tool_input={"title": "Q?"}), True),
+        ("CLI answer list", mock_event("PostToolUse", command="cc-notes answer list --json"), False),
+        ("MCP answer_list", mock_event("PostToolUse", tool="mcp__plugin_cc-notes_cc-notes__answer_list"), False),
+        ("CLI answer edit", mock_event("PostToolUse", command="cc-notes answer edit abc --body x"), False),
+        ("CLI answer add --checkout", mock_event("PostToolUse", command="cc-notes answer add --checkout"), False),
+        ("CLI answer add --help", mock_event("PostToolUse", command="cc-notes answer add --help"), False),
+    ]:
+        check(f"ANSWER_ADDED condition: {label}", bool(check_condition(ANSWER_ADDED, evt)) is want)
 
 
 def main() -> int:

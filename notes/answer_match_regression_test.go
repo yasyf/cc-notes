@@ -65,7 +65,7 @@ func answerMatchBodyReads(t *testing.T, c *Client, dir string, query func(*Clien
 			t.Fatal(err)
 		}
 	}
-	clearClientCache(t, c, "folds-v6")
+	clearClientCache(t, c, "folds-v7")
 	fresh, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestIndexedAnswerMatchSelectedBodies(t *testing.T) {
 				i := slices.IndexFunc(answers, func(a model.Answer) bool { return a.ID == selected })
 				body := "changed body " + answers[i].Body
 				var err error
-				answers[i], err = c.EditAnswer(t.Context(), answers[i].ID, NoteEdit{Body: &body})
+				answers[i], err = c.EditAnswer(t.Context(), answers[i].ID, AnswerEdit{Body: &body})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -129,7 +129,7 @@ func TestIndexedAnswerMatchSelectedBodies(t *testing.T) {
 func TestIndexedAnswerMatchTransitions(t *testing.T) {
 	c, _ := newWBClient(t)
 	answers := make([]model.Answer, 0, 3)
-	for _, spec := range []NoteSpec{
+	for _, spec := range []AnswerSpec{
 		{Title: "quasar quasar orbit", Body: "quasar quasar comet", Tags: []string{"science"}},
 		{Title: "pulsar galaxy", Body: "pulsar galaxy", Tags: []string{"science", "match:phrase only"}},
 		{Title: "nebula", Body: "nebula", Tags: []string{"science"}},
@@ -163,13 +163,15 @@ func TestIndexedAnswerMatchTransitions(t *testing.T) {
 		name  string
 		write func() (model.Answer, error)
 	}{
-		{"title", func() (model.Answer, error) { return c.EditAnswer(t.Context(), answers[0].ID, NoteEdit{Title: &title}) }},
-		{"body", func() (model.Answer, error) { return c.EditAnswer(t.Context(), answers[0].ID, NoteEdit{Body: &body}) }},
+		{"title", func() (model.Answer, error) {
+			return c.EditAnswer(t.Context(), answers[0].ID, AnswerEdit{Title: &title})
+		}},
+		{"body", func() (model.Answer, error) { return c.EditAnswer(t.Context(), answers[0].ID, AnswerEdit{Body: &body}) }},
 		{"add-label", func() (model.Answer, error) {
-			return c.EditAnswer(t.Context(), answers[0].ID, NoteEdit{AddTags: []string{"selected"}})
+			return c.EditAnswer(t.Context(), answers[0].ID, AnswerEdit{AddTags: []string{"selected"}})
 		}},
 		{"remove-label", func() (model.Answer, error) {
-			return c.EditAnswer(t.Context(), answers[0].ID, NoteEdit{RemoveTags: []string{"science"}})
+			return c.EditAnswer(t.Context(), answers[0].ID, AnswerEdit{RemoveTags: []string{"science"}})
 		}},
 		{"stale", func() (model.Answer, error) { return c.ExpireAnswer(t.Context(), answers[0].ID, "changed") }},
 		{"unstale", func() (model.Answer, error) { return c.UnexpireAnswer(t.Context(), answers[0].ID) }},
@@ -206,7 +208,7 @@ func TestIndexedAnswerMatchCapturedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := "nova nova"
-	if _, err := c.EditAnswer(t.Context(), a.ID, NoteEdit{Body: &body, RemoveTags: labels}); err != nil {
+	if _, err := c.EditAnswer(t.Context(), a.ID, AnswerEdit{Body: &body, RemoveTags: labels}); err != nil {
 		t.Fatal(err)
 	}
 	retained, err := pinned.IndexedAnswerMatches(t.Context(), labels, asked)

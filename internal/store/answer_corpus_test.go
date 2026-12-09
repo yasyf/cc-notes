@@ -476,3 +476,32 @@ func TestAnswerCorpusLabelsSelectionAndValidation(t *testing.T) {
 		t.Fatalf("cache files = %v, %v; want 2 distinct files", files, err)
 	}
 }
+
+func TestAnswerCorpusRetrievalTextChangesDigestAndPayload(t *testing.T) {
+	s := initStore(t)
+	a := corpusAnswer(t, s, "Spend cap?", "nonraise it by 2500", []string{"scope:durable", "program:test"}, nil)
+	cache := t.TempDir()
+	before := openCorpus(t, s, cache)
+	if got, err := before.Text(t.Context(), a.ID.Short()); err != nil || got != "# Spend cap?\n\nnonraise it by 2500\n" {
+		t.Fatalf("before text = %q, %v", got, err)
+	}
+	rt := "Spend cap: no, raise the spend cap by 2500."
+	appendOps(t, s, answerRef(a.ID), model.SetBody{Body: a.Body, KeepBody: true, RetrievalText: &rt})
+	after := openCorpus(t, s, cache)
+	if after.Generation == before.Generation || after.Records[0].TextDigest == before.Records[0].TextDigest {
+		t.Fatalf("retrieval text did not invalidate corpus digest: before=%+v after=%+v", before.Records, after.Records)
+	}
+	if !after.Records[0].UpdatedAt.Equal(before.Records[0].UpdatedAt) {
+		t.Fatalf("retrieval-text-only write moved UpdatedAt: before=%s after=%s", before.Records[0].UpdatedAt, after.Records[0].UpdatedAt)
+	}
+	if after.work.canonicalRefreshes.Load() != 1 || after.work.payloadWrites.Load() != 1 {
+		t.Fatalf("backfill work = canonical %d writes %d", after.work.canonicalRefreshes.Load(), after.work.payloadWrites.Load())
+	}
+	if got, err := after.Text(t.Context(), a.ID.Short()); err != nil || got != "# Spend cap?\n\nnonraise it by 2500\n\n"+rt+"\n" {
+		t.Fatalf("after text = %q, %v", got, err)
+	}
+	picked, err := after.Pick(t.Context(), []string{a.ID.Short()})
+	if err != nil || len(picked) != 1 || picked[0].RetrievalText != rt || picked[0].Body != a.Body || picked[0].UpdatedAt != a.UpdatedAt {
+		t.Fatalf("picked = %+v, %v", picked, err)
+	}
+}

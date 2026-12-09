@@ -297,7 +297,7 @@ func TestSupersedeRejectsSelf(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDoc: %v", err)
 	}
-	answer, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: "question?", Body: "yes"})
+	answer, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "question?", Body: "yes"})
 	if err != nil {
 		t.Fatalf("CreateAnswer: %v", err)
 	}

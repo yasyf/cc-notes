@@ -561,6 +561,7 @@ type Answer struct {
 	ID             EntityID        `json:"id"`
 	Title          string          `json:"title"`
 	Body           string          `json:"body"`
+	RetrievalText  string          `json:"retrieval_text,omitempty"`
 	Tags           []string        `json:"tags"`
 	Anchors        []Anchor        `json:"anchors"`
 	Author         Actor           `json:"author"`

@@ -17,6 +17,10 @@ checkouts. It shares a note's fields and freshness lifecycle; it has no `when` r
   labels with `, `. Optional later lines hold `Question: <full question text>` (only when
   the title was clamped), `Options: a | b | c` with every offered label, and
   `Notes: <user annotation text>` with the user's annotation.
+- **Retrieval text** — optional typo-fixed restatement of what was asked or replied to plus
+  the answer (`--retrieval-text` / `retrieval_text`). Used only for matching; the user's own
+  words stay untouched in the title and body, and plain `answer show` never prints it in
+  place of the body. `answer show --json` carries it when set.
 - **Labels** — exactly one of `scope:durable` or `scope:ephemeral`. A question with a header
   also carries `header:<header chip text>`. CLI flags call these labels; JSON uses `tags`.
 - **Anchors** — the current branch through `--branch`, plus up to 10 repo-relative paths
@@ -128,12 +132,12 @@ The CLI and MCP verbs follow the doc equivalents, without `when`:
 
 | CLI | MCP tool | Use for |
 |---|---|---|
-| `answer add --body BODY -- QUESTION` | `answer_add` | Record a reply; `--json` returns its id |
+| `answer add --body BODY -- QUESTION` | `answer_add` | Record a reply (optional `--retrieval-text` / `retrieval_text`); `--json` returns its id |
 | `answer list --limit N` | `answer_list` | Keep the N most recently updated matching answers |
 | `answer show ID` | `answer_show` | Read the full record |
 | `answer search QUERY` | `answer_search` | Search answers |
 | `answer match TEXT` | `answer_match` | Rank live, unexpired answers against TEXT with Okapi BM25 |
-| `answer edit ID` | `answer_edit` | Correct the body, labels, or anchors |
+| `answer edit ID` | `answer_edit` | Correct the body, `--retrieval-text`, labels, or anchors |
 | `answer verify ID` | `answer_verify` | Re-confirm the answer against current code |
 | `answer supersede OLD --by NEW` | `answer_supersede` | Replace an earlier reply to the same question |
 | `answer expire ID --reason TEXT` | `answer_expire` | Flag an answer whose premise no longer holds |

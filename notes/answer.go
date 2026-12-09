@@ -11,6 +11,40 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
+// AnswerSpec is the input to CreateAnswer. It mirrors NoteSpec plus
+// RetrievalText, a typo-fixed restatement of the question and answer used for
+// matching.
+type AnswerSpec struct {
+	Title         string
+	Body          string
+	RetrievalText string
+	Tags          []string
+	Anchors       AnchorSpec
+	Attachments   []model.Attachment
+}
+
+// AnswerEdit is the field mask for EditAnswer. It mirrors NoteEdit plus
+// RetrievalText.
+type AnswerEdit struct {
+	Title              *string
+	Body               *string
+	RetrievalText      *string
+	AddTags            []string
+	RemoveTags         []string
+	AddAnchors         AnchorSpec
+	RemoveAnchors      AnchorSpec
+	Attachments        []model.Attachment
+	ReplaceAttachments []model.Attachment
+	RemoveAttachments  []string
+}
+
+func (e AnswerEdit) empty() bool {
+	return e.Title == nil && e.Body == nil && e.RetrievalText == nil &&
+		len(e.AddTags) == 0 && len(e.RemoveTags) == 0 &&
+		e.AddAnchors.isEmpty() && e.RemoveAnchors.isEmpty() &&
+		len(e.Attachments) == 0 && len(e.ReplaceAttachments) == 0 && len(e.RemoveAttachments) == 0
+}
+
 // AnswerReview pairs a flagged answer with its review verdict.
 type AnswerReview struct {
 	Answer  model.Answer
@@ -20,14 +54,21 @@ type AnswerReview struct {
 // CreateAnswer roots an answer from spec, born verified against current HEAD,
 // mirroring CreateNote: spec.Title is the question and spec.Body the chosen
 // answer.
-func (c *Client) CreateAnswer(ctx context.Context, spec NoteSpec) (model.Answer, bool, error) {
+func (c *Client) CreateAnswer(ctx context.Context, spec AnswerSpec) (model.Answer, bool, error) {
 	commits, err := c.resolveCommits(ctx, spec.Anchors.Commits)
 	if err != nil {
 		return model.Answer{}, false, err
 	}
 	anchors := buildAnchors(AnchorSpec{Commits: commits, Paths: spec.Anchors.Paths, Dirs: spec.Anchors.Dirs, Branches: spec.Anchors.Branches})
 	ops := make([]model.Op, 0, 1+len(spec.Attachments))
-	ops = append(ops, model.CreateAnswer{Nonce: model.NewNonce(), Title: spec.Title, Body: spec.Body, Tags: model.WireTags(spec.Tags), Anchors: anchors})
+	ops = append(ops, model.CreateAnswer{
+		Nonce:         model.NewNonce(),
+		Title:         spec.Title,
+		Body:          spec.Body,
+		RetrievalText: spec.RetrievalText,
+		Tags:          model.WireTags(spec.Tags),
+		Anchors:       anchors,
+	})
 	ops = append(ops, attachmentAddOps(spec.Attachments)...)
 	snap, reused, err := c.createDocument(ctx, ops)
 	if err != nil {
@@ -37,7 +78,7 @@ func (c *Client) CreateAnswer(ctx context.Context, spec NoteSpec) (model.Answer,
 }
 
 // EditAnswer applies the mask to the answer, mirroring EditNote.
-func (c *Client) EditAnswer(ctx context.Context, id model.EntityID, edit NoteEdit) (model.Answer, error) {
+func (c *Client) EditAnswer(ctx context.Context, id model.EntityID, edit AnswerEdit) (model.Answer, error) {
 	if edit.empty() {
 		return model.Answer{}, ErrEmptyEdit
 	}
@@ -52,15 +93,30 @@ func (c *Client) EditAnswer(ctx context.Context, id model.EntityID, edit NoteEdi
 	if err := checkAttachmentCollisions(answer.Attachments, edit.Attachments); err != nil {
 		return model.Answer{}, err
 	}
-	var ops []model.Op
-	if edit.Title != nil {
-		ops = append(ops, model.SetTitle{Title: *edit.Title})
+	buildOps := func(current model.Answer) []model.Op {
+		var ops []model.Op
+		if edit.Title != nil {
+			ops = append(ops, model.SetTitle{Title: *edit.Title})
+		}
+		if edit.Body != nil {
+			ops = append(ops, model.SetBody{Body: *edit.Body, RetrievalText: edit.RetrievalText})
+		} else if edit.RetrievalText != nil {
+			ops = append(ops, model.SetBody{Body: current.Body, KeepBody: true, RetrievalText: edit.RetrievalText})
+		}
+		return appendEditOps(ops, edit.AddTags, edit.RemoveTags, addAnchors, edit.RemoveAnchors, edit.RemoveAttachments, edit.Attachments, edit.ReplaceAttachments)
 	}
-	if edit.Body != nil {
-		ops = append(ops, model.SetBody{Body: *edit.Body})
+	var snap model.Snapshot
+	if edit.Body == nil && edit.RetrievalText != nil {
+		snap, err = c.s.AppendFrom(ctx, refs.For(model.KindAnswer, id), func(current model.Snapshot) ([]model.Op, error) {
+			return buildOps(current.(model.Answer)), nil
+		})
+	} else {
+		snap, err = c.s.Append(ctx, refs.For(model.KindAnswer, id), buildOps(answer))
 	}
-	ops = appendEditOps(ops, edit.AddTags, edit.RemoveTags, addAnchors, edit.RemoveAnchors, edit.RemoveAttachments, edit.Attachments, edit.ReplaceAttachments)
-	return c.appendAnswer(ctx, id, ops)
+	if err != nil {
+		return model.Answer{}, err
+	}
+	return snap.(model.Answer), nil
 }
 
 // RemoveAnswer tombstones the answer, returning the folded snapshot.
@@ -168,7 +224,9 @@ var answerRanker = documentRanker[model.Answer]{
 	tags:    func(a model.Answer) []string { return a.Tags },
 	author:  func(a model.Answer) string { return string(a.Author) },
 	anchors: func(a model.Answer) []model.Anchor { return a.Anchors },
-	tier:    func(a model.Answer, q string) int { return textTier(a.Title, a.Tags, []string{a.Body}, q) },
+	tier: func(a model.Answer, q string) int {
+		return textTier(a.Title, a.Tags, []string{a.Body, a.RetrievalText}, q)
+	},
 }
 
 // ReviewAnswers folds the answer review set and returns each flagged answer

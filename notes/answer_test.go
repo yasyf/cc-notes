@@ -16,7 +16,7 @@ func TestAnswerLifecycle(t *testing.T) {
 	ctx := t.Context()
 	commitFile(t, dir, "cache/cache.go", "v1\n")
 
-	durable, _, err := c.CreateAnswer(ctx, notes.NoteSpec{
+	durable, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{
 		Title: "Which cache backend?", Body: "Redis\nOptions: Redis | Memcached",
 		Tags:    []string{"scope:durable", "header:Cache"},
 		Anchors: notes.AnchorSpec{Paths: []string{"cache/cache.go"}, Branches: []string{"main"}},
@@ -27,7 +27,7 @@ func TestAnswerLifecycle(t *testing.T) {
 	if durable.VerifiedAt == 0 {
 		t.Fatal("answer born with VerifiedAt == 0; a fresh add must be verified")
 	}
-	ephemeral, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: "Run the slow tests now?", Body: "No", Tags: []string{"scope:ephemeral"}})
+	ephemeral, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "Run the slow tests now?", Body: "No", Tags: []string{"scope:ephemeral"}})
 	if err != nil {
 		t.Fatalf("CreateAnswer ephemeral: %v", err)
 	}
@@ -48,7 +48,7 @@ func TestAnswerLifecycle(t *testing.T) {
 		t.Fatalf("search memcached = %v, want the body match [%s]", ids, durable.ID)
 	}
 
-	replacement, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: "Which cache backend?", Body: "Memcached", Tags: []string{"scope:durable"}})
+	replacement, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "Which cache backend?", Body: "Memcached", Tags: []string{"scope:durable"}})
 	if err != nil {
 		t.Fatalf("CreateAnswer replacement: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestAnswerLifecycle(t *testing.T) {
 	}
 
 	body := "Valkey"
-	edited, err := c.EditAnswer(ctx, replacement.ID, notes.NoteEdit{Body: &body, AddTags: []string{"header:Cache"}})
+	edited, err := c.EditAnswer(ctx, replacement.ID, notes.AnswerEdit{Body: &body, AddTags: []string{"header:Cache"}})
 	if err != nil {
 		t.Fatalf("EditAnswer: %v", err)
 	}
@@ -105,12 +105,92 @@ func TestAnswerLifecycle(t *testing.T) {
 	}
 }
 
+func TestAnswerRetrievalTextRoundTrip(t *testing.T) {
+	c, _ := newClient(t)
+	ctx := t.Context()
+
+	first, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{
+		Title:         "2026-12-08, chat: nonraise it by 2500",
+		Body:          "nonraise it by 2500",
+		RetrievalText: "Spend cap limit: no, raise the spend cap by 2500.",
+		Tags:          []string{"scope:durable"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAnswer first: %v", err)
+	}
+	if first.RetrievalText != "Spend cap limit: no, raise the spend cap by 2500." {
+		t.Fatalf("first.RetrievalText = %q", first.RetrievalText)
+	}
+	if first.Body != "nonraise it by 2500" {
+		t.Fatalf("first.Body = %q, want untouched owner text", first.Body)
+	}
+
+	loaded, err := c.Answer(ctx, first.ID)
+	if err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if loaded.RetrievalText != first.RetrievalText {
+		t.Fatalf("loaded.RetrievalText = %q, want %q", loaded.RetrievalText, first.RetrievalText)
+	}
+
+	updatedText := "Spend cap limit: raise the monthly spend cap by 2500 dollars."
+	edited, err := c.EditAnswer(ctx, first.ID, notes.AnswerEdit{RetrievalText: &updatedText})
+	if err != nil {
+		t.Fatalf("EditAnswer: %v", err)
+	}
+	if edited.RetrievalText != updatedText || edited.Body != "nonraise it by 2500" || edited.UpdatedAt != first.UpdatedAt {
+		t.Fatalf("edited = %+v, want updated retrieval text, untouched body, and unchanged updated_at %d", edited, first.UpdatedAt)
+	}
+
+	editedBody := "raise it by 2500"
+	bodyEdited, err := c.EditAnswer(ctx, first.ID, notes.AnswerEdit{Body: &editedBody})
+	if err != nil {
+		t.Fatalf("EditAnswer body: %v", err)
+	}
+	if bodyEdited.Body != editedBody || bodyEdited.RetrievalText != updatedText {
+		t.Fatalf("bodyEdited = %+v, want updated body and preserved retrieval text %q", bodyEdited, updatedText)
+	}
+
+	replacement, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{
+		Title:         "2026-12-08, chat: raise it by 5000",
+		Body:          "raise it by 5000",
+		RetrievalText: "Spend cap limit: raise the monthly spend cap by 5000 dollars.",
+		Tags:          []string{"scope:durable"},
+	})
+	if err != nil {
+		t.Fatalf("CreateAnswer replacement: %v", err)
+	}
+	superseded, err := c.SupersedeAnswer(ctx, first.ID, replacement.ID)
+	if err != nil {
+		t.Fatalf("SupersedeAnswer: %v", err)
+	}
+	if superseded.RetrievalText != updatedText {
+		t.Fatalf("superseded.RetrievalText = %q, want %q", superseded.RetrievalText, updatedText)
+	}
+	gotRepl, err := c.Answer(ctx, replacement.ID)
+	if err != nil {
+		t.Fatalf("Answer replacement: %v", err)
+	}
+	if gotRepl.RetrievalText != "Spend cap limit: raise the monthly spend cap by 5000 dollars." {
+		t.Fatalf("replacement.RetrievalText = %q", gotRepl.RetrievalText)
+	}
+
+	empty := ""
+	cleared, err := c.EditAnswer(ctx, replacement.ID, notes.AnswerEdit{RetrievalText: &empty})
+	if err != nil {
+		t.Fatalf("EditAnswer clear: %v", err)
+	}
+	if cleared.RetrievalText != "" {
+		t.Fatalf("cleared.RetrievalText = %q, want empty", cleared.RetrievalText)
+	}
+}
+
 func TestAnswersTrackEveryFilterAndChange(t *testing.T) {
 	c, _ := newClient(t)
 	ctx := t.Context()
 	add := func(title, branch, scope string) model.Answer {
 		t.Helper()
-		a, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: title, Body: "yes", Tags: []string{scope}, Anchors: notes.AnchorSpec{Branches: []string{branch}}})
+		a, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: title, Body: "yes", Tags: []string{scope}, Anchors: notes.AnchorSpec{Branches: []string{branch}}})
 		if err != nil {
 			t.Fatalf("CreateAnswer %q: %v", title, err)
 		}
@@ -141,7 +221,7 @@ func TestAnswersTrackEveryFilterAndChange(t *testing.T) {
 		expect(notes.DocumentFilter{Labels: []string{"scope:durable"}}, queue.ID, devQueue.ID)
 	}
 
-	if _, err := c.EditAnswer(ctx, now.ID, notes.NoteEdit{AddTags: []string{"scope:durable"}}); err != nil {
+	if _, err := c.EditAnswer(ctx, now.ID, notes.AnswerEdit{AddTags: []string{"scope:durable"}}); err != nil {
 		t.Fatalf("EditAnswer: %v", err)
 	}
 	expect(durableMain, queue.ID, now.ID)
@@ -184,14 +264,14 @@ func TestCreateWithoutTagsStoresAnArrayAndTagsLater(t *testing.T) {
 		return string(pack.Ops[0].Tags)
 	}
 
-	answer, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: "Which cache backend?", Body: "Redis"})
+	answer, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "Which cache backend?", Body: "Redis"})
 	if err != nil {
 		t.Fatalf("CreateAnswer: %v", err)
 	}
 	if got := storedTags(t, answer.ID); got != "[]" {
 		t.Fatalf("stored create_answer tags = %s, want []", got)
 	}
-	tagged, err := c.EditAnswer(ctx, answer.ID, notes.NoteEdit{AddTags: []string{"owner-ruling"}})
+	tagged, err := c.EditAnswer(ctx, answer.ID, notes.AnswerEdit{AddTags: []string{"owner-ruling"}})
 	if err != nil {
 		t.Fatalf("EditAnswer: %v", err)
 	}

@@ -30,10 +30,15 @@ func TestTokenize(t *testing.T) {
 
 func TestAnswerTokens(t *testing.T) {
 	t.Parallel()
-	got := AnswerTokens("Cache backend?", []string{"scope:durable", "match:proxy edge"}, "Use my_cache")
-	want := []string{"cache", "backend", "scope", "durable", "match", "proxy", "edge", "use", "my", "cache"}
+	got := AnswerTokens("Cache backend?", []string{"scope:durable", "match:proxy edge"}, "Use my_cache", "Spend cap: raise by 2500")
+	want := []string{"cache", "backend", "scope", "durable", "match", "proxy", "edge", "use", "my", "cache", "spend", "cap", "raise", "by", "2500"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("AnswerTokens = %v, want %v", got, want)
+	}
+	empty := AnswerTokens("Cache backend?", []string{"scope:durable"}, "Use my_cache", "")
+	wantEmpty := []string{"cache", "backend", "scope", "durable", "use", "my", "cache"}
+	if !slices.Equal(empty, wantEmpty) {
+		t.Fatalf("AnswerTokens without retrieval text = %v, want %v", empty, wantEmpty)
 	}
 }
 

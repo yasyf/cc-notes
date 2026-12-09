@@ -37,6 +37,7 @@ command: cc-notes answer add
     --label shorthand=none type=stringArray default="[]" usage="label (repeatable)"
     --local shorthand=none type=bool default="false" usage="keep it on this clone: sync and git push never publish it"
     --path shorthand=none type=stringArray default="[]" usage="path anchor (repeatable)"
+    --retrieval-text shorthand=none type=string default="" usage="typo-fixed restatement of the question and answer for matching"
     --sync shorthand=none type=bool default="false" usage="publish it even when a local default (label, attachment size or name) matches"
     --title shorthand=none type=string default="" usage="the TITLE, given as a flag instead of positionally"
   inherited:
@@ -61,6 +62,7 @@ command: cc-notes answer edit
     --checkout shorthand=none type=bool default="false" usage="write the answer to an editable file and print its path"
     --json shorthand=none type=bool default="false" usage="emit JSON"
     --replace shorthand=none type=bool default="false" usage="allow --attach to overwrite a live attachment with the same name"
+    --retrieval-text shorthand=none type=string default="" usage="new typo-fixed restatement of the question and answer for matching"
     --rm-attachment shorthand=none type=stringArray default="[]" usage="remove attachment by name (repeatable)"
     --rm-branch shorthand=none type=stringArray default="[]" usage="remove branch anchor (repeatable)"
     --rm-commit shorthand=none type=stringArray default="[]" usage="remove commit anchor (repeatable)"

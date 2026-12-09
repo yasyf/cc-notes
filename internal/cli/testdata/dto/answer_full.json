@@ -2,6 +2,7 @@
   "id": "answer-full-00000000000000000000000000000",
   "title": "Which cache backend?",
   "body": "Redis\nOptions: Redis | Memcached\nNotes: already run for queues",
+  "retrieval_text": "Cache backend choice: use Redis, already run for queues.",
   "tags": [
     "header:Cache",
     "scope:durable"

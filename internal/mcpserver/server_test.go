@@ -296,12 +296,30 @@ func TestAnswerLifecycle(t *testing.T) {
 	cs := connect(t)
 
 	first := decode[answerSummaryOut](t, call(t, cs, "answer_add", map[string]any{
-		"title":  "Which cache backend?",
-		"body":   "Redis",
-		"labels": []string{"scope:durable", "header:Cache"},
+		"title":          "Which cache backend?",
+		"body":           "Redis",
+		"retrieval_text": "Cache backend choice: use Redis.",
+		"labels":         []string{"scope:durable", "header:Cache"},
 	}))
 	if first.Body != "Redis" || first.Title != "Which cache backend?" {
 		t.Fatalf("answer_add ack = %+v, want the question and its answer", first)
+	}
+	type answerFullOut struct {
+		ID            string `json:"id"`
+		Body          string `json:"body"`
+		RetrievalText string `json:"retrieval_text"`
+	}
+	shownFirst := decode[answerFullOut](t, call(t, cs, "answer_show", map[string]any{"id": first.ID}))
+	if shownFirst.RetrievalText != "Cache backend choice: use Redis." || shownFirst.Body != "Redis" {
+		t.Fatalf("answer_show after add = %+v", shownFirst)
+	}
+	call(t, cs, "answer_edit", map[string]any{
+		"id":             first.ID,
+		"retrieval_text": "Cache backend choice: use Redis for sessions.",
+	})
+	shownEdited := decode[answerFullOut](t, call(t, cs, "answer_show", map[string]any{"id": first.ID}))
+	if shownEdited.RetrievalText != "Cache backend choice: use Redis for sessions." || shownEdited.Body != "Redis" {
+		t.Fatalf("answer_show after edit = %+v", shownEdited)
 	}
 	second := decode[answerSummaryOut](t, call(t, cs, "answer_add", map[string]any{
 		"title":  "Which cache backend?",

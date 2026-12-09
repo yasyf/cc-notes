@@ -117,7 +117,7 @@ func TestShowUsesNotesVerdict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateDoc: %v", err)
 	}
-	unknownAnswer, _, err := c.CreateAnswer(ctx, notes.NoteSpec{Title: "old commit?", Body: "b", Anchors: onOld})
+	unknownAnswer, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "old commit?", Body: "b", Anchors: onOld})
 	if err != nil {
 		t.Fatalf("CreateAnswer: %v", err)
 	}

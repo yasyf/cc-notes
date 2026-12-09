@@ -11,7 +11,7 @@ import (
 
 func queryMetadataVersion(kind model.Kind) int {
 	if kind == model.KindAnswer {
-		return 10
+		return 11
 	}
 	return 8
 }
@@ -53,7 +53,7 @@ func projectQueryMetadata(binding string, tip model.SHA, snapshot model.Snapshot
 	case model.Answer:
 		anchors, supersededBy = value.Anchors, value.SupersededBy
 		witness, row.VerifiedAt, row.StaleAt = value.Witness, value.VerifiedAt, value.StaleAt
-		tokens := answermatch.AnswerTokens(value.Title, value.Tags, value.Body)
+		tokens := answermatch.AnswerTokens(value.Title, value.Tags, value.Body, value.RetrievalText)
 		row.AnswerTokenCount = len(tokens)
 		if len(tokens) > 0 {
 			terms := make(map[string]int, len(tokens))
@@ -62,7 +62,7 @@ func projectQueryMetadata(binding string, tip model.SHA, snapshot model.Snapshot
 			}
 			row.AnswerTerms = terms
 		}
-		row.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(value.Title, value.Body)))
+		row.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(value.Title, value.Body, value.RetrievalText)))
 	case model.Log:
 		anchors = value.Anchors
 		row.LogEntryCount = len(value.Entries)

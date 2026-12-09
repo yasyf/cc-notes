@@ -262,7 +262,7 @@ func TestFoldCacheV1NamespaceRebuildsDerivedEntries(t *testing.T) {
 	if !ok {
 		t.Fatal("encode old derived entry")
 	}
-	for _, prior := range []string{"folds", "folds-v1", "folds-v2", "folds-v3", "folds-v4", "folds-v5"} {
+	for _, prior := range []string{"folds", "folds-v1", "folds-v2", "folds-v3", "folds-v4", "folds-v5", "folds-v6"} {
 		oldDir := filepath.Join(common, "cc-notes", prior)
 		if err := os.MkdirAll(oldDir, 0o750); err != nil {
 			t.Fatal(err)

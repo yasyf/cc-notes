@@ -374,7 +374,7 @@ func TestRelevantSurfacesAnswersWithVerdict(t *testing.T) {
 	c, dir := newClient(t)
 	commitFile(t, dir, "cache/cache.go", "v1\n")
 
-	answer, _, err := c.CreateAnswer(t.Context(), notes.NoteSpec{
+	answer, _, err := c.CreateAnswer(t.Context(), notes.AnswerSpec{
 		Title: "Which cache backend?", Body: "Redis", Tags: []string{"scope:durable"},
 		Anchors: notes.AnchorSpec{Paths: []string{"cache/cache.go"}},
 	})
