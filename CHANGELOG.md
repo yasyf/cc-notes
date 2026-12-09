@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The compaction restore names the notes the session wrote.** After a compaction the root session's restore opens with the markdown files it wrote or edited, newest first, each with its time and first line, so a pending-work list kept in a file is not lost.
+
 - **Sessions outside a git repository can surface relayed answers and opt out of the `SessionStart` ledger note.**
   - `HOOKS_CCN_REPOS`: `os.pathsep`-separated absolute repository paths that the relay hook matches against concurrently, pooling deduplicated durable answers into its single pick and including `--repo <path>` in the warning header.
   - `HOOKS_CCN_LEDGER_NOTE`: set to `off` to suppress the `SessionStart` commitment-ledger reminder; any other value or unset keeps the existing note.

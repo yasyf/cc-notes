@@ -187,6 +187,8 @@ from hooks.compact import (
     TouchedEntities,
     TouchedEntity,
     UNSOURCED_RESTRICTION_PREFIX,
+    WRITTEN_LINE_CAP,
+    WRITTEN_NOTES_LEAD,
     _classify,
     continue_compact_restore,
     mark_pending_compact_restore,
@@ -4553,6 +4555,137 @@ def test_compact_restore_fits_the_budget(monkeypatch, tmp_path) -> None:
         0 < shown < MAX_ENTRIES and msg.endswith(f"+{MAX_ENTRIES - shown} more. `cc-notes show <id>` re-opens one.\n```"),
         msg,
     )
+
+
+def _md_write_entries(
+    tool_id: str,
+    path: Path,
+    timestamp: str,
+    *,
+    tool: str = "Write",
+    sidechain: bool = False,
+    is_error: bool = False,
+    include_result: bool = True,
+) -> list[dict]:
+    tool_input = (
+        {"file_path": str(path), "old_string": "a", "new_string": "b"}
+        if tool == "Edit"
+        else {"file_path": str(path), "content": "..."}
+    )
+    assistant: dict = {
+        "type": "assistant",
+        "timestamp": timestamp,
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": tool_id, "name": tool, "input": tool_input}],
+        },
+    }
+    if sidechain:
+        assistant["isSidechain"] = True
+    entries = [assistant]
+    if include_result:
+        entries.append(
+            {
+                "type": "user",
+                "timestamp": timestamp,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "ok", "is_error": is_error}],
+                },
+            }
+        )
+    return entries
+
+
+def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
+    a = tmp_path / "a.md"
+    a.write_text("\n\n# Plan A\nbody\n", encoding="utf-8")
+    b = tmp_path / "b.md"
+    b.write_text("# Plan B\nmore\n", encoding="utf-8")
+    t1, t2, t3 = "2026-12-09T22:31:00Z", "2026-12-09T22:32:00Z", "2026-12-09T22:33:09Z"
+    entries = [
+        *_md_write_entries("tu-1", a, t1, tool="Write"),
+        *_md_write_entries("tu-2", b, t2, tool="Edit"),
+        *_md_write_entries("tu-3", a, t3, tool="Write"),
+    ]
+    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    result = restore_after_compact(evt)
+    lines = result.message.split("\n") if result else []
+    want = [
+        COMPACT_RESTORE_HEADER,
+        "```",
+        WRITTEN_NOTES_LEAD,
+        f"{a} | {local_timestamp(datetime.fromisoformat(t3))} | # Plan A",
+        f"{b} | {local_timestamp(datetime.fromisoformat(t2))} | # Plan B",
+        "",
+        *COMMITMENT_COMMANDS,
+        "```",
+    ]
+    check("compact written notes ordering: exact lines newest first ahead of commitments", lines == want, repr(lines))
+
+
+def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None:
+    py_file = tmp_path / "code.py"
+    py_file.write_text("x = 1\n", encoding="utf-8")
+    err_md = tmp_path / "failed.md"
+    err_md.write_text("# Failed\n", encoding="utf-8")
+    side_md = tmp_path / "side.md"
+    side_md.write_text("# Sidechain\n", encoding="utf-8")
+    pending_md = tmp_path / "pending.md"
+    pending_md.write_text("# Pending\n", encoding="utf-8")
+    gone_md = tmp_path / "gone.md"
+    gone_md.write_text("# Gone\n", encoding="utf-8")
+    gone_md.unlink()
+    entries = [
+        *_md_write_entries("tu-py", py_file, "2026-12-09T22:30:00Z"),
+        *_md_write_entries("tu-err", err_md, "2026-12-09T22:31:00Z", is_error=True),
+        *_md_write_entries("tu-side", side_md, "2026-12-09T22:32:00Z", sidechain=True),
+        *_md_write_entries("tu-pend", pending_md, "2026-12-09T22:33:00Z", include_result=False),
+        *_md_write_entries("tu-gone", gone_md, "2026-12-09T22:34:00Z"),
+    ]
+    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    result = restore_after_compact(evt)
+    check(
+        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, and deleted stay out",
+        result is not None and result.message == COMMANDS_ONLY,
+        repr(result),
+    )
+
+
+def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
+    entries: list[dict] = []
+    for i in range(30):
+        note = tmp_path / f"n{i:02d}.md"
+        note.write_text(f"note-{i:02d}-" + "x" * 300 + "\n", encoding="utf-8")
+        entries.extend(_md_write_entries(f"tu-{i}", note, f"2026-12-09T22:{i:02d}:00Z"))
+    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    result = restore_after_compact(evt)
+    lines = result.message.split("\n") if result else []
+    start = lines.index(WRITTEN_NOTES_LEAD)
+    end = lines.index("", start)
+    section = lines[start:end]
+    section_bytes = len("\n".join(section).encode())
+    shown_lines = section[1:-1]
+    shown = len(shown_lines)
+    check("compact written notes budget: section inside COMPACT_DIGEST_BUDGET", section_bytes <= COMPACT_DIGEST_BUDGET, str(section_bytes))
+    check("compact written notes budget: shows at least one and counts remainder", 0 < shown < 30 and section[-1] == f"+{30 - shown} older.", repr(section))
+    check(
+        "compact written notes budget: each first line clipped to WRITTEN_LINE_CAP",
+        all(len(parts := line.split(" | ")) == 3 and len(parts[2]) == WRITTEN_LINE_CAP and parts[2].endswith("…") for line in shown_lines),
+        repr(shown_lines),
+    )
+
+
+def test_compact_restore_written_notes_subagent_excluded(monkeypatch, tmp_path) -> None:
+    a = tmp_path / "a.md"
+    a.write_text("# Plan A\n", encoding="utf-8")
+    evt = compact_start(
+        monkeypatch,
+        tmp_path,
+        agent_id="lane-1",
+        transcript=fixture_session(_md_write_entries("tu-1", a, "2026-12-09T22:33:09Z")),
+    )
+    check("compact written notes subagent: excluded and returns None when nothing else restores", restore_after_compact(evt) is None)
 
 
 def test_compact_tracker_reads_wrapped_responses(tmp_path) -> None:
