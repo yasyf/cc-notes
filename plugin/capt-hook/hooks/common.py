@@ -36,6 +36,8 @@ AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_
 ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "Time: ")
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
+NO_ANSWER = "none"
+OPTION_DESCRIPTION_CAP = 400
 COMPACT_DIGEST_BUDGET = 1200
 COMPACT_OWNER_ORDERS_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
@@ -590,6 +592,10 @@ def queued_owner_raw(event: Any) -> str | None:
     return None
 
 
+def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:
+    return {NO_ANSWER: none, **{a["id"]: flat_clip(f"{answer_question(a)} → {answer_text(a)}", OPTION_DESCRIPTION_CAP) for a in answers}}
+
+
 def answer_line(answer: dict[str, Any]) -> str:
     return f"{short_id(answer.get('id', ''))} {answer_question(answer)} → {answer_text(answer)}"
 
@@ -697,11 +703,10 @@ def remember_first_prompt(evt: BaseHookEvent, text: str) -> bool:
     return repeated
 
 
-def matched_answers(evt: BaseHookEvent, text: str, *, nearest: bool = False) -> list[dict[str, Any]]:
+def matched_answers(evt: BaseHookEvent, text: str) -> list[dict[str, Any]]:
     if not text.strip():
         return []
-    reach = ["--nearest"] if nearest else []
-    return parse_answers(read_answers(evt, "answer", "match", "--json", *reach, "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
+    return parse_answers(read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
 
 
 def seen_answer_ids(evt: BaseHookEvent) -> set[str]:

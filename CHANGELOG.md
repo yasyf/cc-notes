@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+
+- **The relay shows the one answer that bears on a message, or nothing.** It asked Jev about each of its ten candidates separately and showed every yes, so a send about a release drew loosely related rulings. One Jev pick now chooses the answer that bears directly on the message, with "none" offered first. On the eval of 20 sends that should surface a known answer and 12 that should surface nothing, it shows the right answer first for 9 of 20 instead of 7, and stays silent on 11 or 12 of the 12 instead of 6.
+- **The relay considers every durable answer, not only hook-captured ones.** It matched only answers labelled `from:owner`, which half of the durable answers lack: every order or card tap a session records by hand. It now ranks all live `scope:durable` answers, and Jev still decides which ones it shows.
 - **A relay shows only the owner's answers that bear on the message, or
   nothing.** The relay showed the three nearest lexical matches, which were
   unrelated nine times in ten. It now pulls the ten nearest and asks Jev, once
@@ -50,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports against Go 1.26.10.
 
 ### Changed
+- **`answer match` ranks with plain Okapi BM25.** Every hand-tuned floor,
+  rarity cutoff, title boost, length bias, `match:<phrase>` priority and the
+  `--nearest` flag (with its MCP `nearest` input) are gone. Answers are scored
+  with Okapi BM25 (`ccx`'s k1 and b) over the lowercase letter and digit runs of
+  question, labels and body, so `S3` stays one word, zero-score hits are omitted, ties break by newest update then id,
+  and `--json` returns the answer summary plus `score`.
 - **`answer match` takes its text as several words.** Like the search verbs,
   `ccn answer match spend cap pause` now ranks answers against the text
   `spend cap pause` instead of refusing with `accepts 1 arg(s)`; a quoted

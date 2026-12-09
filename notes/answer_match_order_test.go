@@ -24,7 +24,7 @@ func TestMatchAnswersRanksAnswersSharingTheSameWordsAlikeOnEveryCall(t *testing.
 	}
 	text := "Should the window update land? " + strings.Join(words, " ")
 	for call := range 100 {
-		found := matchAnswers(answers, text, 2, true)
+		found := matchAnswers(answers, text, 2)
 		if len(found) != 2 || found[0].Answer.ID != newer.ID || found[1].Answer.ID != older.ID || found[0].Score != found[1].Score {
 			t.Fatalf("call %d ranked %+v, want the newer then the older answer at one score", call, found)
 		}

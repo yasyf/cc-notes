@@ -55,15 +55,13 @@ func newAnswerRmCmd() *cobra.Command {
 
 func newAnswerSearchCmd() *cobra.Command { return answerDocument.searchVerb() }
 
-// newAnswerMatchCmd builds "answer match TEXT": the answers whose own words a
-// text uses, for a caller that has a text and no idea what was ruled on it.
 func newAnswerMatchCmd() *cobra.Command {
 	var labels []string
 	var limit int
-	var nearest, jsonOut bool
+	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "match TEXT",
-		Short: "Rank answers by the rare words they share with TEXT; - reads stdin",
+		Short: "Rank answers against TEXT with BM25; - reads stdin",
 		Args:  minArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := openClient(cmd)
@@ -78,18 +76,14 @@ func newAnswerMatchCmd() *cobra.Command {
 				}
 				text = string(read)
 			}
-			rank := c.MatchAnswers
-			if nearest {
-				rank = c.NearestAnswers
-			}
-			found, err := rank(cmd.Context(), text, notes.SearchFilter{Labels: labels, Limit: limit})
+			found, err := c.MatchAnswers(cmd.Context(), text, notes.SearchFilter{Labels: labels, Limit: limit})
 			if err != nil {
 				return err
 			}
 			if jsonOut {
 				dtos := make([]answerMatchDTO, len(found))
 				for i, match := range found {
-					dtos[i] = answerMatchDTO{newAnswerSummaryDTO(match.Answer, ""), match.Phrase, match.Terms, match.Score}
+					dtos[i] = answerMatchDTO{newAnswerSummaryDTO(match.Answer, ""), match.Score}
 				}
 				return printJSON(cmd.OutOrStdout(), dtos)
 			}
@@ -104,7 +98,6 @@ func newAnswerMatchCmd() *cobra.Command {
 	flags := cmd.Flags()
 	bindLabels(flags, &labels, "require label (repeatable, ANDed)")
 	flags.IntVar(&limit, "limit", answerMatchLimit, "maximum results")
-	flags.BoolVar(&nearest, "nearest", false, "rank every answer sharing a rare word of TEXT, without the floors, for a reader who checks each one")
 	bindJSON(flags, &jsonOut)
 	return cmd
 }

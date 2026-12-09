@@ -136,3 +136,65 @@ func TestAnswerCorpusPreservesTolerantPartialAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestAnswerCorpusMatchesCanonicalLabelFilter(t *testing.T) {
+	c, _ := newWBClient(t)
+	first, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner durable one", Body: "body one", Tags: []string{"from:owner", "scope:durable"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner durable two", Body: "body two", Tags: []string{"from:owner", "scope:durable", "extra"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "owner only", Body: "body three", Tags: []string{"from:owner"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "durable only", Body: "body four", Tags: []string{"scope:durable"}}); err != nil {
+		t.Fatal(err)
+	}
+	superseded, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "superseded", Body: "old", Tags: []string{"from:owner", "scope:durable"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SupersedeAnswer(t.Context(), superseded.ID, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	deleted, _, err := c.CreateAnswer(t.Context(), NoteSpec{Title: "deleted", Body: "gone", Tags: []string{"from:owner", "scope:durable"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RemoveAnswer(t.Context(), deleted.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	labels := []string{"from:owner", "scope:durable"}
+	want, err := c.Answers(t.Context(), DocumentFilter{Labels: labels})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(want, func(a, b model.Answer) int { return cmp.Compare(a.ID.Short(), b.ID.Short()) })
+
+	cut, err := c.OpenAnswerCorpus(t.Context(), AnswerCorpusFilter{Labels: labels, CacheDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cut.Close() }()
+	if len(cut.Records) != len(want) || len(want) != 2 {
+		t.Fatalf("records = %+v, want %d canonical answers", cut.Records, len(want))
+	}
+	ids := make([]string, 0, len(want))
+	for i, answer := range want {
+		record := cut.Records[i]
+		if record.ID != answer.ID || record.ShortID != answer.ID.Short() || record.Path != answer.ID.Short()+".md" || record.Tip != answer.Head {
+			t.Fatalf("record = %+v, want %+v", record, answer)
+		}
+		text, err := cut.Text(t.Context(), record.ShortID)
+		if expected := "# " + answer.Title + "\n\n" + answer.Body + "\n"; err != nil || text != expected {
+			t.Fatalf("text = %q, %v; want %q", text, err, expected)
+		}
+		ids = append(ids, record.ShortID)
+	}
+	if got, err := cut.Pick(t.Context(), ids); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("pick = %+v, %v; want %+v", got, err, want)
+	}
+}

@@ -17,25 +17,26 @@ from captain_hook import (
     Warn,
     on,
 )
-from spawnllm import Binary, BinaryAnswer
+from spawnllm import Label, LabelAnswer
 
 from .common import (
     LLM_INPUT_CAP,
+    NO_ANSWER,
+    answer_options,
     cc_notes_search_path,
     parse_answers,
     ruling_line,
 )
 
 RELAY_POOL = 10
-RELAY_SHOWN = 3
 RELAY_MATCH_TIMEOUT = 2
 RELAY_HEADER = (
     "Before relaying what the owner wants, check his recorded answers that bear on this message and pass on his words, "
     "never your framing. `cc-notes answer show <id>` reads one:"
 )
-RELAY_CLOSE_QUESTION = (
-    "The owner recorded this answer earlier: {answer}\n"
-    "Does it bear directly on what the message says, asks or decides, so the sender should reread it before sending?"
+RELAY_PICK_QUESTION = (
+    "Which recorded owner answer bears directly on what the message says, asks or decides, so the sender should reread it before sending? "
+    "Pick none unless one clearly does."
 )
 SLOWER_RULING = json.dumps(
     [
@@ -56,12 +57,9 @@ SLOWER_RULING = json.dumps(
     ]
 )
 SLOWER_FIRES = r"(?s)```\n02550b0 2026-12-08 21:55 PST if ite slower[^\n]*\n```$"
-SLOWER_CLOSE = {
-    "02550b0f0d8e7c39149df307059edb3a5a601985": BinaryAnswer(p_yes=0.9, confidence=0.9),
-    "1882534af63ebc238761e76d7308ad31def2042c": BinaryAnswer(p_yes=0.1, confidence=0.9),
-}
-NONE_CLOSE = {id: BinaryAnswer(p_yes=0.1, confidence=0.9) for id in SLOWER_CLOSE}
-MATCH_ARGV = "cc-notes answer match --nearest --json --label from:owner --label scope:durable --limit 10 --"
+SLOWER_CLOSE = {"answer": LabelAnswer(choice="02550b0f0d8e7c39149df307059edb3a5a601985", probabilities={"02550b0f0d8e7c39149df307059edb3a5a601985": 0.9}, confidence=0.9)}
+NONE_CLOSE = {"answer": LabelAnswer(choice=NO_ANSWER, probabilities={NO_ANSWER: 0.9}, confidence=0.9)}
+MATCH_ARGV = "cc-notes answer match --json --label scope:durable --limit 10 --"
 
 
 def doc_strings(node: object) -> Iterator[str]:
@@ -167,8 +165,8 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
         return None
     out = evt.ctx.call_cli(
         [
-            "cc-notes", "answer", "match", "--nearest", "--json",
-            "--label", "from:owner", "--label", "scope:durable",
+            "cc-notes", "answer", "match", "--json",
+            "--label", "scope:durable",
             "--limit", str(RELAY_POOL), "--", text[:LLM_INPUT_CAP],
         ],
         timeout=RELAY_MATCH_TIMEOUT,
@@ -177,11 +175,8 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
     )
     if not (answers := parse_answers(out)):
         return None
-    asked = {a["id"]: Binary(RELAY_CLOSE_QUESTION.format(answer=ruling_line(a))) for a in answers}
-    if (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) is None:
-        return None
-    close = {a["id"]: p for a in answers if isinstance(answer := decision.answers[a["id"]], BinaryAnswer) and (p := answer.p_yes) >= 0.5}
-    if not close:
-        return None
-    shown = sorted((a for a in answers if a["id"] in close), key=lambda a: -close[a["id"]])[:RELAY_SHOWN]
-    return evt.warn(RELAY_HEADER, "```", *map(ruling_line, shown), "```")
+    asked = {"answer": Label(RELAY_PICK_QUESTION, answer_options(answers, "No recorded answer bears directly on this message."))}
+    match (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) and decision.answers["answer"]:
+        case LabelAnswer(choice=choice) if choice != NO_ANSWER:
+            return evt.warn(RELAY_HEADER, "```", *(ruling_line(a) for a in answers if a["id"] == choice), "```")
+    return None

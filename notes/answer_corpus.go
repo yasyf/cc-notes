@@ -7,10 +7,11 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-// AnswerCorpusFilter selects durable answers by program label or branch anchor.
+// AnswerCorpusFilter selects live answers by labels, or durable answers by program label or branch anchor.
 type AnswerCorpusFilter struct {
 	Program  string
 	Branch   string
+	Labels   []string
 	CacheDir string
 }
 
@@ -29,7 +30,7 @@ type AnswerCorpusCut struct {
 // OpenAnswerCorpus refreshes native metadata before capturing a single selection.
 // Its owned read view remains valid after source writes, deletion, or pruning.
 func (c *Client) OpenAnswerCorpus(ctx context.Context, f AnswerCorpusFilter) (*AnswerCorpusCut, error) {
-	view, err := c.s.OpenAnswerCorpus(ctx, f.Program, f.Branch, f.CacheDir)
+	view, err := c.s.OpenAnswerCorpus(ctx, f.Program, f.Branch, f.Labels, f.CacheDir)
 	if err != nil {
 		return nil, err
 	}

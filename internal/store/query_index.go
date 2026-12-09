@@ -69,7 +69,7 @@ func validateQueryMetadataBinding(tx *bolt.Tx, q queryMetadataSource) error {
 func queryMetadataBucketsComplete(binding *bolt.Bucket, kind model.Kind) bool {
 	names := [][]byte{queryMetadataRowsBucket, queryMetadataTipsBucket, queryMetadataLabelsBucket, queryMetadataAnchorsBucket, queryMetadataSupersedersBucket, queryMetadataBlockedByBucket, queryMetadataParentsBucket, queryMetadataRunTasksBucket, queryMetadataDuplicatesBucket}
 	if kind == model.KindAnswer {
-		names = append(names, queryMetadataQuestionTermsBucket, queryMetadataBodyTermsBucket, queryMetadataAnswerRankingBucket)
+		names = append(names, queryMetadataAnswerTermsBucket, queryMetadataAnswerRankingBucket)
 	}
 	for _, name := range names {
 		if binding.Bucket(name) == nil {

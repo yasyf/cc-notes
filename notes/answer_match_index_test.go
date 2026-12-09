@@ -1,7 +1,6 @@
 package notes
 
 import (
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -43,15 +42,13 @@ func TestIndexedAnswerMatchReference(t *testing.T) {
 		answers = slices.DeleteFunc(answers, func(a model.Answer) bool { return a.StaleAt != 0 })
 		for _, text := range []string{"nebula quasar orbit", "phrase only", "", "the and 42"} {
 			for _, limit := range []int{-1, 0, 1, 10} {
-				for _, floored := range []bool{false, true} {
-					got, err := c.rankAnswers(t.Context(), text, SearchFilter{Labels: labels, Limit: limit}, floored)
-					if err != nil {
-						t.Fatal(err)
-					}
-					want := matchAnswers(answers, text, limit, floored)
-					if !reflect.DeepEqual(got, want) {
-						t.Fatalf("labels=%v text=%q limit=%d floored=%v: got %#v want %#v", labels, text, limit, floored, got, want)
-					}
+				got, err := c.MatchAnswers(t.Context(), text, SearchFilter{Labels: labels, Limit: limit})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := matchAnswers(answers, text, limit)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("labels=%v text=%q limit=%d: got %#v want %#v", labels, text, limit, got, want)
 				}
 			}
 		}
@@ -62,14 +59,13 @@ func TestIndexedAnswerMatchReference(t *testing.T) {
 	}
 	answers = slices.DeleteFunc(answers, func(a model.Answer) bool { return a.StaleAt != 0 })
 	text := "nebula quasar orbit"
-	names := answermatch.Names(text)
-	asked := slices.Sorted(maps.Keys(names))
-	corpus, err := c.s.IndexedAnswerMatches(t.Context(), nil, asked)
+	terms, queryTF := queryTerms(answermatch.Tokenize(text))
+	corpus, err := c.s.IndexedAnswerMatches(t.Context(), nil, terms)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexed := testing.AllocsPerRun(3, func() { scoreAnswerMatches(corpus, text, names, asked, -1, false) })
-	reference := testing.AllocsPerRun(3, func() { matchAnswers(answers, text, -1, false) })
+	indexed := testing.AllocsPerRun(3, func() { scoreAnswerMatches(corpus, terms, queryTF, -1) })
+	reference := testing.AllocsPerRun(3, func() { matchAnswers(answers, text, -1) })
 	t.Logf("indexed_score_allocs=%.0f reference_score_allocs=%.0f ratio=%.3f", indexed, reference, indexed/reference)
 	if indexed >= reference {
 		t.Fatalf("indexed scorer allocations %.0f >= reference %.0f", indexed, reference)

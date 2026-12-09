@@ -27,7 +27,7 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-const answerCorpusVersion = 1
+const answerCorpusVersion = 2
 
 // answerCorpusBusyTimeout is how long a corpus connection waits out another
 // process's write or WAL recovery before failing SQLITE_BUSY. SQLite's
@@ -84,28 +84,56 @@ type answerCorpusWords struct {
 
 // OpenAnswerCorpus captures metadata before pinning canonical payload refreshes.
 // The global query index is closed before the returned cut owns a read transaction.
-func (s *Store) OpenAnswerCorpus(ctx context.Context, program, branch, cacheDir string) (cut *AnswerCorpusCut, err error) {
+func (s *Store) OpenAnswerCorpus(ctx context.Context, program, branch string, labels []string, cacheDir string) (cut *AnswerCorpusCut, err error) {
+	labels = canonicalAnswerCorpusLabels(labels)
+	if len(labels) > 0 && (program != "" || branch != "") {
+		return nil, errors.New("answer corpus labels cannot combine with program or branch")
+	}
 	var metadataLoads atomic.Int64
 	ctx = context.WithValue(ctx, answerCorpusMetadataWorkKey{}, &metadataLoads)
-	selection, err := s.selectAnswerCorpus(ctx, program, branch)
+	selection, err := s.selectAnswerCorpus(ctx, program, branch, labels)
 	if err != nil {
 		return nil, err
 	}
-	cut, err = s.openAnswerCorpusSelection(ctx, selection, program, branch, cacheDir)
+	cut, err = s.openAnswerCorpusSelection(ctx, selection, program, branch, labels, cacheDir)
 	if cut != nil {
 		cut.work.metadataLoads.Store(metadataLoads.Load())
 	}
 	return cut, err
 }
 
-func (s *Store) openAnswerCorpusSelection(ctx context.Context, selection answerCorpusSelection, program, branch, cacheDir string) (cut *AnswerCorpusCut, err error) {
+func canonicalAnswerCorpusLabels(labels []string) []string {
+	if len(labels) == 0 {
+		return nil
+	}
+	out := slices.Clone(labels)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func encodeAnswerCorpusLabels(labels []string) (string, error) {
+	if len(labels) == 0 {
+		return "[]", nil
+	}
+	data, err := json.Marshal(labels)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (s *Store) openAnswerCorpusSelection(ctx context.Context, selection answerCorpusSelection, program, branch string, labels []string, cacheDir string) (cut *AnswerCorpusCut, err error) {
 	if cacheDir == "" {
-		cacheDir = filepath.Join(s.recordsCommonDir, "cc-notes", "answer-corpora-v1")
+		cacheDir = filepath.Join(s.recordsCommonDir, "cc-notes", "answer-corpora-v2")
 	}
 	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
 		return nil, err
 	}
-	key, err := json.Marshal([]string{selection.binding, program, branch})
+	labelsJSON, err := encodeAnswerCorpusLabels(labels)
+	if err != nil {
+		return nil, err
+	}
+	key, err := json.Marshal([]string{selection.binding, program, branch, labelsJSON})
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +175,7 @@ func (s *Store) openAnswerCorpusSelection(ctx context.Context, selection answerC
 		return cut, err
 	}
 	if header == 1 {
-		if err = validateAnswerCorpusHeader(ctx, cut.tx, selection.binding, program, branch); err != nil {
+		if err = validateAnswerCorpusHeader(ctx, cut.tx, selection.binding, program, branch, labelsJSON); err != nil {
 			return cut, err
 		}
 		err = validateAnswerCorpusCut(ctx, cut.tx, selection)
@@ -163,7 +191,7 @@ func (s *Store) openAnswerCorpusSelection(ctx context.Context, selection answerC
 		return cut, err
 	}
 	cut.tx = nil
-	if err = s.materializeAnswerCorpus(ctx, cut, selection, program, branch); err != nil {
+	if err = s.materializeAnswerCorpus(ctx, cut, selection, program, branch, labelsJSON); err != nil {
 		return cut, err
 	}
 	after, err := s.answerCorpusSourceIdentity(ctx)
@@ -195,7 +223,8 @@ func (c *AnswerCorpusCut) captureRecords(selected []queryMetadata) {
 	}
 }
 
-func (s *Store) selectAnswerCorpus(ctx context.Context, program, branch string) (answerCorpusSelection, error) {
+func (s *Store) selectAnswerCorpus(ctx context.Context, program, branch string, labels []string) (answerCorpusSelection, error) {
+	labels = canonicalAnswerCorpusLabels(labels)
 	identity, err := s.answerCorpusSourceIdentity(ctx)
 	if err != nil {
 		return answerCorpusSelection{}, err
@@ -203,29 +232,53 @@ func (s *Store) selectAnswerCorpus(ctx context.Context, program, branch string) 
 	var callbackErr error
 	selection, hit, err := indexedMetadataQuery(ctx, s, model.KindAnswer, func(tx *bolt.Tx, source queryMetadataSource) (answerCorpusSelection, error) {
 		var rows []queryMetadata
-		callbackErr = walkQueryMetadataLabel(tx, source.binding, source.kind, "scope:durable", false, func(row queryMetadata) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := validateQueryMetadata(tx, source, row); err != nil {
-				return err
-			}
-			if len(row.SupersededBy) != 0 {
+		if len(labels) > 0 {
+			callbackErr = walkQueryMetadataLabel(tx, source.binding, source.kind, labels[0], false, func(row queryMetadata) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := validateQueryMetadata(tx, source, row); err != nil {
+					return err
+				}
+				if len(row.SupersededBy) != 0 {
+					return nil
+				}
+				for _, label := range labels[1:] {
+					if !slices.Contains(row.Labels, label) {
+						return nil
+					}
+				}
+				if len(row.ID) != 40 || len(row.TextDigest) != 64 {
+					return fmt.Errorf("answer corpus metadata is incomplete for %s", row.ID)
+				}
+				rows = append(rows, row)
 				return nil
-			}
-			if !slices.Contains(row.Labels, "program:"+program) && (branch == "" || !slices.Contains(row.Anchors, model.Anchor{Kind: model.AnchorBranch, Value: branch})) {
+			})
+		} else {
+			callbackErr = walkQueryMetadataLabel(tx, source.binding, source.kind, "scope:durable", false, func(row queryMetadata) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := validateQueryMetadata(tx, source, row); err != nil {
+					return err
+				}
+				if len(row.SupersededBy) != 0 {
+					return nil
+				}
+				if !slices.Contains(row.Labels, "program:"+program) && (branch == "" || !slices.Contains(row.Anchors, model.Anchor{Kind: model.AnchorBranch, Value: branch})) {
+					return nil
+				}
+				if len(row.ID) != 40 || len(row.TextDigest) != 64 {
+					return fmt.Errorf("answer corpus metadata is incomplete for %s", row.ID)
+				}
+				rows = append(rows, row)
 				return nil
-			}
-			if len(row.ID) != 40 || len(row.TextDigest) != 64 {
-				return fmt.Errorf("answer corpus metadata is incomplete for %s", row.ID)
-			}
-			rows = append(rows, row)
-			return nil
-		})
+			})
+		}
 		if callbackErr != nil {
 			return answerCorpusSelection{}, callbackErr
 		}
-		return makeAnswerCorpusSelection(identity, source.binding, program, branch, rows)
+		return makeAnswerCorpusSelection(identity, source.binding, program, branch, labels, rows)
 	})
 	if err != nil {
 		return answerCorpusSelection{}, err
@@ -265,26 +318,33 @@ func (s *Store) answerCorpusSourceIdentity(ctx context.Context) (string, error) 
 	return answerCorpusDigest(fmt.Appendf(nil, "%s\n%v\n%v\n%v\n%v\n%v\n%t\n%s", s.recordsCommonDir, root, entries, config, backend, s.storage.binding, s.storage.bound, foldCacheGeneration)), nil
 }
 
-func makeAnswerCorpusSelection(identity, metadataBinding, program, branch string, rows []queryMetadata) (answerCorpusSelection, error) {
-	var programRows, branchRows []queryMetadata
-	for _, row := range rows {
-		if slices.Contains(row.Labels, "program:"+program) {
-			programRows = append(programRows, row)
+func makeAnswerCorpusSelection(identity, metadataBinding, program, branch string, labels []string, rows []queryMetadata) (answerCorpusSelection, error) {
+	labels = canonicalAnswerCorpusLabels(labels)
+	var selected []queryMetadata
+	if len(labels) > 0 {
+		selected = slices.Clone(rows)
+		sortAnswerCorpusMetadata(selected)
+	} else {
+		var programRows, branchRows []queryMetadata
+		for _, row := range rows {
+			if slices.Contains(row.Labels, "program:"+program) {
+				programRows = append(programRows, row)
+			}
+			if branch != "" && slices.Contains(row.Anchors, model.Anchor{Kind: model.AnchorBranch, Value: branch}) {
+				branchRows = append(branchRows, row)
+			}
 		}
-		if branch != "" && slices.Contains(row.Anchors, model.Anchor{Kind: model.AnchorBranch, Value: branch}) {
-			branchRows = append(branchRows, row)
-		}
-	}
-	sortAnswerCorpusMetadata(programRows)
-	sortAnswerCorpusMetadata(branchRows)
-	selected := make([]queryMetadata, 0, len(rows))
-	positions := make(map[model.EntityID]int, len(rows))
-	for _, row := range slices.Concat(programRows, branchRows) {
-		if position, ok := positions[row.ID]; ok {
-			selected[position] = row
-		} else {
-			positions[row.ID] = len(selected)
-			selected = append(selected, row)
+		sortAnswerCorpusMetadata(programRows)
+		sortAnswerCorpusMetadata(branchRows)
+		selected = make([]queryMetadata, 0, len(rows))
+		positions := make(map[model.EntityID]int, len(rows))
+		for _, row := range slices.Concat(programRows, branchRows) {
+			if position, ok := positions[row.ID]; ok {
+				selected[position] = row
+			} else {
+				positions[row.ID] = len(selected)
+				selected = append(selected, row)
+			}
 		}
 	}
 	winners := make(map[string]CorpusRecord, len(selected))
@@ -305,9 +365,10 @@ func makeAnswerCorpusSelection(identity, metadataBinding, program, branch string
 		Binding string
 		Program string
 		Branch  string
+		Labels  []string `json:",omitempty"`
 		All     []CorpusRecord
 		Records []CorpusRecord
-	}{answerCorpusVersion, binding, program, branch, all, records})
+	}{answerCorpusVersion, binding, program, branch, labels, all, records})
 	if err != nil {
 		return answerCorpusSelection{}, err
 	}
@@ -328,7 +389,7 @@ func answerCorpusDigest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Store) materializeAnswerCorpus(ctx context.Context, cut *AnswerCorpusCut, selection answerCorpusSelection, program, branch string) (err error) {
+func (s *Store) materializeAnswerCorpus(ctx context.Context, cut *AnswerCorpusCut, selection answerCorpusSelection, program, branch, labelsJSON string) (err error) {
 	conn, err := cut.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -344,7 +405,7 @@ func (s *Store) materializeAnswerCorpus(ctx context.Context, cut *AnswerCorpusCu
 			err = errors.Join(err, rollbackErr)
 		}
 	}()
-	if err := ensureAnswerCorpusSchema(ctx, conn, selection.binding, program, branch); err != nil {
+	if err := ensureAnswerCorpusSchema(ctx, conn, selection.binding, program, branch, labelsJSON); err != nil {
 		return err
 	}
 	var existing []byte
@@ -389,14 +450,14 @@ func (s *Store) materializeAnswerCorpus(ctx context.Context, cut *AnswerCorpusCu
 	return nil
 }
 
-func ensureAnswerCorpusSchema(ctx context.Context, conn *sql.Conn, binding, program, branch string) error {
+func ensureAnswerCorpusSchema(ctx context.Context, conn *sql.Conn, binding, program, branch, labelsJSON string) error {
 	var tables int
 	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables); err != nil {
 		return err
 	}
 	if tables == 0 {
 		for _, statement := range []string{
-			"CREATE TABLE header(singleton INTEGER PRIMARY KEY CHECK(singleton=1),format INTEGER NOT NULL,binding TEXT NOT NULL,program TEXT NOT NULL,branch TEXT NOT NULL)",
+			"CREATE TABLE header(singleton INTEGER PRIMARY KEY CHECK(singleton=1),format INTEGER NOT NULL,binding TEXT NOT NULL,program TEXT NOT NULL,branch TEXT NOT NULL,labels TEXT NOT NULL)",
 			"CREATE TABLE payload(key TEXT PRIMARY KEY,digest TEXT NOT NULL,title BLOB NOT NULL,body BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE snapshot(tip TEXT PRIMARY KEY,id TEXT NOT NULL,digest TEXT NOT NULL,payload_key TEXT NOT NULL,metadata BLOB NOT NULL) WITHOUT ROWID",
 			"CREATE TABLE cut(generation TEXT PRIMARY KEY,identity BLOB NOT NULL) WITHOUT ROWID",
@@ -406,27 +467,27 @@ func ensureAnswerCorpusSchema(ctx context.Context, conn *sql.Conn, binding, prog
 				return err
 			}
 		}
-		_, err := conn.ExecContext(ctx, "INSERT INTO header VALUES(1,?,?,?,?)", answerCorpusVersion, binding, program, branch)
+		_, err := conn.ExecContext(ctx, "INSERT INTO header VALUES(1,?,?,?,?,?)", answerCorpusVersion, binding, program, branch, labelsJSON)
 		return err
 	}
-	return validateAnswerCorpusHeader(ctx, conn, binding, program, branch)
+	return validateAnswerCorpusHeader(ctx, conn, binding, program, branch, labelsJSON)
 }
 
 type answerCorpusQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-func validateAnswerCorpusHeader(ctx context.Context, query answerCorpusQuery, binding, program, branch string) error {
+func validateAnswerCorpusHeader(ctx context.Context, query answerCorpusQuery, binding, program, branch, labelsJSON string) error {
 	var tables int
 	if err := query.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema WHERE type='table'").Scan(&tables); err != nil {
 		return err
 	}
 	var format int
-	var actualBinding, actualProgram, actualBranch string
-	if err := query.QueryRowContext(ctx, "SELECT format,binding,program,branch FROM header WHERE singleton=1").Scan(&format, &actualBinding, &actualProgram, &actualBranch); err != nil {
+	var actualBinding, actualProgram, actualBranch, actualLabels string
+	if err := query.QueryRowContext(ctx, "SELECT format,binding,program,branch,labels FROM header WHERE singleton=1").Scan(&format, &actualBinding, &actualProgram, &actualBranch, &actualLabels); err != nil {
 		return err
 	}
-	if tables != 5 || format != answerCorpusVersion || actualBinding != binding || actualProgram != program || actualBranch != branch {
+	if tables != 5 || format != answerCorpusVersion || actualBinding != binding || actualProgram != program || actualBranch != branch || actualLabels != labelsJSON {
 		return errors.New("answer corpus cache header differs")
 	}
 	return nil
