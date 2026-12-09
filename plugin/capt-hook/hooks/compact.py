@@ -254,23 +254,18 @@ def record_touched_entities(evt: PostToolUseEvent) -> HookResult | None:
 
 
 COMMITMENT_WRITE = (
-    '`ccn ledger row set --session --key <slug> --field item="<what>" '
+    'ccn ledger row set --session --key <slug> --field item="<what>" '
     '--field words="<the words you were given, or your promise, with its time>" '
-    '--field owner=<who does it> --field done="<the check that proves it>"`'
+    '--field owner=<who does it> --field done="<the check that proves it>"'
 )
-COMMITMENT_CLOSE = "`ccn ledger row set --session --key <slug> --field status=done --field answers=<answer ids it settles>`"
-COMMITMENT_STEERING = (
-    f"When you promise something or delegate work, record it in one call: {COMMITMENT_WRITE}. "
-    f"Close it the same way once its check passes: {COMMITMENT_CLOSE}. Every open row comes back after a compaction."
-)
+COMMITMENT_CLOSE = "ccn ledger row set --session --key <slug> --field status=done --field answers=<answer ids it settles>"
+COMMITMENT_COMMANDS = (f"Record a commitment: {COMMITMENT_WRITE}", f"Close one once its check passes: {COMMITMENT_CLOSE}")
+COMMITMENT_STEERING = "When you promise something or delegate work, record it in one call, and close it once its check passes. Every open row comes back after a compaction."
 COMPACT_RESTORE_HEADER = (
     "Context was compacted; honor these open commitments, session answers and records, "
-    f"and verify unsourced summary restrictions against the records. Record a new commitment with {COMMITMENT_WRITE}; "
-    f"close one with {COMMITMENT_CLOSE}."
+    "and verify unsourced summary restrictions against the records."
 )
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
-# Claude Code saves a hook's context over 10,000 characters to a file and shows the model only a 2 KB preview,
-# so a long restore goes out in parts, one per hook event, each well under that with room for the pack's other output.
 RESTORE_PART_BUDGET = 6_000
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
@@ -748,7 +743,9 @@ def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> 
 
 
 def _owner_answer_line(answer: dict[str, Any]) -> str:
-    return ruling_line(answer, words_cap=None)
+    line = ruling_line(answer, words_cap=None)
+    notes = " ".join(answer_notes(answer).split())
+    return f"{line} (Notes: {notes})" if notes else line
 
 
 def _recorded_owner_answers(evt: BaseHookEvent, agent: str) -> list[dict[str, Any]]:
@@ -869,8 +866,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         commitments = _session_commitments(evt)
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
-        if commitment_lines := _commitment_lines(evt, commitments):
-            sections.append(commitment_lines)
+        sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
@@ -930,7 +926,6 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
         Input(
             source="compact", decide={"error": AssertionError("SessionStart restore must not decide")}, commands={"cc-notes ledger list": "[]"}
         ): Allow(),
-        Input(source="compact"): Warn(pattern=r"Session commitments could not be read"),
         Input(
             source="compact",
             decide={"error": AssertionError("SessionStart restore must not decide")},
@@ -1002,7 +997,9 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
             ],
         ): Warn(
             pattern=(
-                r"(?s)ship \[open\] ship the fix \| words: Dec 5 10:00 UTC: ship it \| owner: lane-a \| done when: PR merged\n\n"
+                r"(?s)Record a commitment: ccn ledger row set --session .*\n"
+                r"Close one once its check passes: .*\n"
+                r"ship \[open\] ship the fix \| words: Dec 5 10:00 UTC: ship it \| owner: lane-a \| done when: PR merged\n\n"
                 r"new2222 2026-12-05 04:00 PST "
                 + "A" * 200
                 + r"\n\n"
@@ -1089,11 +1086,11 @@ def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
 @on(
     Event.SessionStart,
     tests={
-        Input(source="startup"): Warn(pattern=r"ccn ledger row set --session --key <slug>"),
+        Input(source="startup"): Warn(pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"),
         Input(source="compact"): Allow(),
     },
 )
 def steer_session_commitments(evt: SessionStartEvent) -> HookResult | None:
     if evt.source == "compact" or evt.is_subagent:
         return None
-    return evt.warn(COMMITMENT_STEERING)
+    return evt.warn(COMMITMENT_STEERING, _fence(COMMITMENT_COMMANDS))
