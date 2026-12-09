@@ -191,7 +191,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      CAPT_HOOK_VERSION: "12.89.1"
+      CAPT_HOOK_VERSION: "12.122.4"
     steps:
       - uses: actions/checkout@v7
 
