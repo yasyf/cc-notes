@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A session's promises and delegations survive compaction.** `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` records one in the session's own commitments ledger (labelled `session:<id>`, local, created on first use), and `--field status=done --field answers=<ids>` closes it. After a compaction the restore lists every open row on one line, ahead of the owner's answers, and every root session start names the call.
 
-- **Closing a pull request shows the owner's newest answers that name it.** Before `gh pr close`, every live `from:owner` answer that mentions the pull request as `#N`, `/pull/N` or `PR N` appears newest first with its time. It never blocks the close; it catches a close that overrides one of his decisions, as when a compaction dropped the order to land one.
+- **Closing a pull request shows the owner's newest answers that name it.** Before `gh pr close`, every live `from:owner` answer that mentions the pull request as `#N`, `/pull/N` or `PR N` appears newest first with its time. It never blocks the close, and it catches only answers that name the pull request; an answer that decided it without naming it, such as a tap on a card, is not shown.
 
 ### Fixed
 

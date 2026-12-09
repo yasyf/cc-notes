@@ -733,7 +733,7 @@ def _commitment_line(row: Mapping[str, str]) -> str:
 
 
 def _closed_answer_ids(rows: Sequence[Mapping[str, str]]) -> list[str]:
-    return [aid for row in rows if _is_closed(row) for aid in re.split(r"[\s,]+", row.get("answers", "")) if aid]
+    return [aid for row in rows if _is_closed(row) for aid in re.findall(r"\b[0-9a-f]{7,}\b", row.get("answers", ""))]
 
 
 def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> list[str]:
