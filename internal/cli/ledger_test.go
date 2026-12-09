@@ -4,6 +4,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -201,5 +202,48 @@ func TestLedgerRowSetRejectsMalformedField(t *testing.T) {
 	id := spJSON[ledgerSummaryDTO](t, spMust(t, dir, "ledger", "add", "Open PRs", "--json")).ID
 	if _, _, err := spRun(t, dir, "", "ledger", "row", "set", id, "--key", "a", "--field", "novalue"); err == nil {
 		t.Fatal("a --field without = succeeded, want a usage error")
+	}
+}
+
+func TestLedgerRowSetSessionWritesOneLedgerPerSession(t *testing.T) {
+	dir := spInitRepo(t)
+	t.Setenv("CC_NOTES_SESSION_ID", "s-one")
+	spMust(t, dir, "ledger", "row", "set", "--session", "--key", "ship", "--field", "item=ship the fix", "--json")
+	spMust(t, dir, "ledger", "row", "set", "--session", "--key", "ship", "--field", "status=done", "--json")
+	spMust(t, dir, "ledger", "row", "set", "--session", "--key", "docs", "--field", "item=write the docs", "--json")
+	t.Setenv("CC_NOTES_SESSION_ID", "s-two")
+	spMust(t, dir, "ledger", "row", "set", "--session", "--key", "other", "--field", "item=another session", "--json")
+
+	ledgers := spJSON[[]ledgerSummaryDTO](t, spMust(t, dir, "ledger", "list", "--label", "session:s-one", "--json"))
+	if len(ledgers) != 1 {
+		t.Fatalf("session:s-one ledgers = %d, want 1", len(ledgers))
+	}
+	l := lgShow(t, dir, ledgers[0].ID)
+	if got, want := lgRowFields(t, l, "ship"), map[string]string{"item": "ship the fix", "status": "done"}; !maps.Equal(got, want) {
+		t.Errorf("ship fields = %v, want %v", got, want)
+	}
+	if len(l.Rows) != 2 {
+		t.Errorf("rows = %d, want ship and docs only", len(l.Rows))
+	}
+	if !slices.Contains(l.Labels, "local") {
+		t.Errorf("labels = %v, want the ledger kept local", l.Labels)
+	}
+}
+
+func TestLedgerRowSetTakesAnIDOrSession(t *testing.T) {
+	dir := spInitRepo(t)
+	t.Setenv("CC_NOTES_SESSION_ID", "s-one")
+	id := spJSON[ledgerSummaryDTO](t, spMust(t, dir, "ledger", "add", "Open PRs", "--json")).ID
+	for _, args := range [][]string{
+		{"ledger", "row", "set", "--key", "a", "--field", "x=1"},
+		{"ledger", "row", "set", id, "--session", "--key", "a", "--field", "x=1"},
+	} {
+		if _, _, err := spRun(t, dir, "", args...); err == nil {
+			t.Errorf("%v succeeded, want a usage error", args)
+		}
+	}
+	t.Setenv("CC_NOTES_SESSION_ID", "")
+	if _, _, err := spRun(t, dir, "", "ledger", "row", "set", "--session", "--key", "a", "--field", "x=1"); err == nil || !strings.Contains(err.Error(), "no agent session id") {
+		t.Errorf("err = %v, want it to name the missing session id", err)
 	}
 }

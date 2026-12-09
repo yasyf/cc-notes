@@ -314,7 +314,7 @@ func TestLoadToleratesNewerHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("signature: %v", err)
 	}
-	pack := model.Pack{Lamport: 2, Session: session(ctx), Ops: []model.Op{
+	pack := model.Pack{Lamport: 2, Session: Session(ctx), Ops: []model.Op{
 		model.AddAttachment{Name: "trace.png", OID: strings.Repeat("a", 64), Size: 1},
 	}}
 	sha, err := s.Repo.WriteOpsCommit(ctx, []model.SHA{tip}, sig, "cc-notes: add_attachment", pack)

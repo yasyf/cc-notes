@@ -39,7 +39,6 @@ LLM_INPUT_CAP = 6000
 NO_ANSWER = "none"
 OPTION_DESCRIPTION_CAP = 400
 COMPACT_DIGEST_BUDGET = 1200
-COMPACT_OWNER_ORDERS_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
 RULING_QUESTION_CAP = 160
 RULING_WORDS_CAP = 240
@@ -600,12 +599,13 @@ def answer_line(answer: dict[str, Any]) -> str:
     return f"{short_id(answer.get('id', ''))} {answer_question(answer)} → {answer_text(answer)}"
 
 
-def ruling_line(answer: dict[str, Any]) -> str:
+def ruling_line(answer: dict[str, Any], words_cap: int | None = RULING_WORDS_CAP) -> str:
     body = answer.get("body", "")
     said = next((line.removeprefix("Time: ") for line in body.split("\n") if line.startswith("Time: ")), None)
     when = said or f"{datetime.fromisoformat(answer['updated_at']).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}"
     asked = "" if "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RULING_QUESTION_CAP)} → "
-    return f"{short_id(answer['id'])} {when} {asked}{flat_clip(answer_text(answer), RULING_WORDS_CAP)}"
+    words = " ".join(answer_text(answer).split()) if words_cap is None else flat_clip(answer_text(answer), words_cap)
+    return f"{short_id(answer['id'])} {when} {asked}{words}"
 
 
 def render_answer_line(entry: dict[str, Any]) -> str:

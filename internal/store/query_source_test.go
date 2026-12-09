@@ -169,7 +169,7 @@ func TestQueryMetadataSourcePreservesPartialFolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pack := model.Pack{Lamport: 2, Session: session(t.Context()), Ops: []model.Op{model.SetStatus{Status: model.StatusDone}}}
+	pack := model.Pack{Lamport: 2, Session: Session(t.Context()), Ops: []model.Op{model.SetStatus{Status: model.StatusDone}}}
 	partial, err := s.Repo.WriteOpsCommit(t.Context(), []model.SHA{tip}, sig, "cc-notes: set_status", pack)
 	if err != nil {
 		t.Fatal(err)

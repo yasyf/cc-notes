@@ -65,7 +65,6 @@ from hooks.common import (
     CC_NOTES_EXECUTABLES,
     clamp_title,
     COMPACT_DIGEST_BUDGET,
-    COMPACT_OWNER_ORDERS_BUDGET,
     LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
     dedup_tasks,
@@ -164,22 +163,27 @@ from hooks.redirect import (
 )
 from hooks.compact import (
     COMPACT_RESTORE_HEADER,
+    COMMITMENT_COMMANDS,
     CompactResume,
     MAX_ENTRIES,
     OwnerOrderRestore,
     PRECOMPACT_STEERING,
     PendingCompactEntities,
     PendingCompactRestore,
+    PendingRestoreParts,
     PickedOwnerOrder,
+    RESTORE_PART_BUDGET,
     TouchedEntities,
     TouchedEntity,
     UNSOURCED_RESTRICTION_PREFIX,
     _classify,
+    continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
     restore_after_compact,
     restore_after_precompact,
     select_compact_owner_orders,
+    steer_session_commitments,
     unsourced_summary_restrictions,
 )
 from cc_transcript.command import parse_command_line
@@ -4454,24 +4458,34 @@ def _seed_touched(evt, entries: list[TouchedEntity]) -> None:
         st.next_seq = max((e.seq for e in entries), default=-1) + 1
 
 
+def compact_start(monkeypatch, tmp_path, **kwargs):
+    evt = mock_session_start_event("compact", session_dir=tmp_path, **kwargs)
+    evt._raw["session_id"] = "s-restore"
+    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({ledger_list(evt): "[]"}))
+    return evt
+
+
+COMMANDS_ONLY = "\n".join([COMPACT_RESTORE_HEADER, "```", *COMMITMENT_COMMANDS, "```"])
+
+
 def test_compact_restore_digest_lines(monkeypatch, tmp_path) -> None:
-    """A compaction restores one kind/id/title line per touched record, most recent first, never shelling out."""
-    evt = mock_event("SessionStart", source="compact", session_dir=tmp_path)
+    """A compaction restores one kind/id/title line per touched record, most recent first, shelling out only for the session ledger."""
+    evt = compact_start(monkeypatch, tmp_path)
     _seed_touched(evt, [
         TouchedEntity(id="aaa0001", kind="note", title="Alpha", verbs=["create"], seq=0),
         TouchedEntity(id="bbb0002", kind="task", title="Beta", verbs=["edit"], seq=1),
     ])
     calls: list[tuple] = []
-    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **k: calls.append(tuple(args)))
+    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **k: calls.append(tuple(args)) or "[]")
     result = restore_after_compact(evt)
     check("compact restore: warns", result is not None, repr(result))
     lines = result.message.split("\n") if result else []
     check(
         "compact restore: header, fenced lines newest first, pointer",
-        lines == [COMPACT_RESTORE_HEADER, "```", "task bbb0002 Beta", "note aaa0001 Alpha", "`cc-notes show <id>` re-opens one.", "```"],
+        lines == [COMPACT_RESTORE_HEADER, "```", *COMMITMENT_COMMANDS, "", "task bbb0002 Beta", "note aaa0001 Alpha", "`cc-notes show <id>` re-opens one.", "```"],
         repr(lines),
     )
-    check("compact restore: never shells out", calls == [], repr(calls))
+    check("compact restore: shells out only for the session ledger", calls == [("cc-notes", *ledger_list(evt))], repr(calls))
 
 
 def test_compact_restore_scopes_to_the_agent(monkeypatch, tmp_path) -> None:
@@ -4481,7 +4495,7 @@ def test_compact_restore_scopes_to_the_agent(monkeypatch, tmp_path) -> None:
             tool="mcp__plugin_cc-notes_cc-notes__note_show", event=Event.PostToolUse, agent_id=agent,
             tool_input={"id": ident}, output=f"title: {ident}\n", session_dir=tmp_path,
         ))
-    root = restore_after_compact(mock_session_start_event("compact", session_dir=tmp_path))
+    root = restore_after_compact(compact_start(monkeypatch, tmp_path))
     lane = restore_after_compact(mock_session_start_event("compact", agent_id="lane-1", session_dir=tmp_path))
     other = restore_after_compact(mock_session_start_event("compact", agent_id="lane-2", session_dir=tmp_path))
     check("compact agent: the root restores only its own record", root is not None and "aaa0001" in root.message and "bbb0002" not in root.message, repr(root))
@@ -4497,18 +4511,21 @@ def test_compact_restore_source_gate(tmp_path) -> None:
     check("compact gate: compact matches", check_condition(CompactResume(), mock_event("SessionStart", source="compact", session_dir=tmp_path)))
 
 
-def test_compact_restore_silent_empty(tmp_path) -> None:
-    """A compaction with no touched entities injects nothing."""
-    check("compact restore empty: silent", restore_after_compact(mock_event("SessionStart", source="compact", session_dir=tmp_path)) is None)
+def test_compact_restore_silent_empty(monkeypatch, tmp_path) -> None:
+    """A compaction with nothing to restore gives the root only the commitment commands and a subagent nothing."""
+    restored = restore_after_compact(compact_start(monkeypatch, tmp_path))
+    check("compact restore empty: only the commitment commands", restored is not None and restored.message == COMMANDS_ONLY, repr(restored))
+    check("compact restore empty: a subagent stays silent", restore_after_compact(compact_start(monkeypatch, tmp_path, agent_id="lane-1")) is None)
 
 
 def test_compact_restore_fits_the_budget(monkeypatch, tmp_path) -> None:
     """Long-titled records stop at COMPACT_DIGEST_BUDGET behind a count folded into the pointer line."""
-    evt = mock_event("SessionStart", source="compact", session_dir=tmp_path)
+    evt = compact_start(monkeypatch, tmp_path)
     _seed_touched(evt, [TouchedEntity(id=f"id{i:05d}", kind="note", title="t" * 250, verbs=["read"], seq=i) for i in range(MAX_ENTRIES)])
     msg = restore_after_compact(evt).message
     shown = msg.count("note id")
-    check("compact budget: inside COMPACT_DIGEST_BUDGET", len(msg.encode()) <= COMPACT_DIGEST_BUDGET, str(len(msg.encode())))
+    digest = msg[msg.index("note id") :]
+    check("compact budget: digest inside COMPACT_DIGEST_BUDGET", len(digest.encode()) <= COMPACT_DIGEST_BUDGET, str(len(digest.encode())))
     check(
         "compact budget: the rest counted",
         0 < shown < MAX_ENTRIES and msg.endswith(f"+{MAX_ENTRIES - shown} more. `cc-notes show <id>` re-opens one.\n```"),
@@ -5361,9 +5378,14 @@ def owner_answer(answer_id: str, title: str = "Q?", body: str = "A", updated_at:
     }
 
 
+def ledger_list(evt) -> tuple[str, ...]:
+    return ("ledger", "list", "--label", f"session:{evt.session_id}", "--json")
+
+
 def restore_event(monkeypatch, tmp_path, rows: list[dict], *, transcript=None):
     evt = mock_event("SessionStart", source="compact", transcript=transcript, session_dir=tmp_path)
-    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows)}))
+    evt._raw["session_id"] = "s-restore"
+    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows), ledger_list(evt): "[]"}))
     monkeypatch.setattr(evt.ctx, "git", lambda *a: None)
     return evt
 
@@ -5386,18 +5408,22 @@ def test_restore_answers_after_compact(monkeypatch, tmp_path) -> None:
         == [
             COMPACT_RESTORE_HEADER,
             "```",
-            "dig0001 Tabs?: yes",
-            "ans0001 Which language?: Go Options: A | B",
+            *COMMITMENT_COMMANDS,
+            "",
+            "dig0001 2026-09-15 17:00 PDT yes",
+            "ans0001 2026-09-14 17:00 PDT Go",
             "```",
         ],
         repr(lines),
     )
-    check("answer restore: empty session silent", restore_after_compact(restore_event(monkeypatch, tmp_path / "none", rows)) is None)
+    empty = restore_after_compact(restore_event(monkeypatch, tmp_path / "none", rows))
+    check("answer restore: empty session restores only the commitment commands", empty is not None and empty.message == COMMANDS_ONLY, repr(empty))
 
     non_owner = restore_event(monkeypatch, tmp_path / "non_owner", [durable_answer("non0001aaaa")])
     with non_owner.ctx.s[SessionAnswers].mutate() as state:
         state.lines, state.owners = {"non0001aaaa": "line"}, {"non0001aaaa": "main"}
-    check("answer restore: non-owner answers never restore", restore_after_compact(non_owner) is None)
+    non_owner_restored = restore_after_compact(non_owner)
+    check("answer restore: non-owner answers never restore", non_owner_restored is not None and non_owner_restored.message == COMMANDS_ONLY, repr(non_owner_restored))
 
     legacy = restore_event(monkeypatch, tmp_path / "legacy", rows)
     with legacy.ctx.s[SessionAnswers].mutate() as state:
@@ -5426,7 +5452,7 @@ def test_restore_answers_after_compact_scopes_to_the_agent(monkeypatch, tmp_path
 
 
 def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_path) -> None:
-    """Unified restore emits owner answers (newest first, 160-char body cut), unsourced summary restrictions, then touched records."""
+    """Unified restore emits the commitment commands, whole owner answers newest first, unsourced summary restrictions, then touched records."""
     rows = [
         owner_answer("old1111aaaa", title="Older order", body="Keep branch clean", updated_at="2026-12-05T10:00:00Z"),
         owner_answer("new2222bbbb", title="Newer order", body="B" * 200, updated_at="2026-12-05T12:00:00Z"),
@@ -5455,13 +5481,15 @@ def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_pa
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     check(
-        "ordered restore: owner answers newest-first with 160-char cut, unsourced summary line, then touched records",
+        "ordered restore: whole owner answers newest-first, unsourced summary line, then touched records",
         lines
         == [
             COMPACT_RESTORE_HEADER,
             "```",
-            f"new2222 Newer order: {'B' * 159}…",
-            "old1111 Older order: Keep branch clean",
+            *COMMITMENT_COMMANDS,
+            "",
+            f"new2222 2026-12-05 04:00 PST {'B' * 200}",
+            "old1111 2026-12-05 02:00 PST Keep branch clean",
             "",
             f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval",
             "",
@@ -5494,9 +5522,9 @@ def test_restore_answers_after_compact_refreshes_ledger(monkeypatch, tmp_path) -
         }
         state.owners = dict.fromkeys(state.lines, "main")
     message = (restore_after_compact(restore) or SimpleNamespace(message="")).message or ""
-    check("answer refresh: superseded answer restores as its live head", "new0001 Which language?: Zig" in message and "old0001" not in message and "mid0001" not in message, message)
+    check("answer refresh: superseded answer restores as its live head", "new0001 2026-09-14 17:00 PDT Zig" in message and "old0001" not in message and "mid0001" not in message, message)
     check("answer refresh: removed and expired answers dropped", "rmd0001" not in message and "exp0001" not in message, message)
-    check("answer refresh: a live answer restores", "kep0001 Deploy on Fridays?: No, never" in message, message)
+    check("answer refresh: a live answer restores", "kep0001 2026-09-14 17:00 PDT No, never" in message, message)
 
 
 def test_render_answer_line_multiline_answer(monkeypatch, tmp_path) -> None:
@@ -5759,10 +5787,11 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     check("precompact: sets pending entities and summary scan", "main" in pending.entities and "main" in pending.summary_scan, repr(pending))
 
     prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
+    prompt._raw["session_id"] = "s-cursor"
     monkeypatch.setattr(
         prompt.ctx,
         "call_cli",
-        stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")])}),
+        stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")]), ledger_list(prompt): "[]"}),
     )
     monkeypatch.setattr(prompt.ctx, "git", lambda *a: None)
     check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
@@ -5770,9 +5799,9 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     check(
         "precompact: restores owner answers before touched entities on next prompt",
         ent_res is not None
-        and "ans0001 Use Go?: Yes" in ent_res.message
+        and "ans0001 2026-09-14 17:00 PDT Yes" in ent_res.message
         and "Cursor Note" in ent_res.message
-        and ent_res.message.index("ans0001 Use Go?: Yes") < ent_res.message.index("Cursor Note"),
+        and ent_res.message.index("ans0001 2026-09-14 17:00 PDT Yes") < ent_res.message.index("Cursor Note"),
         repr(ent_res),
     )
     check("precompact: clears pending state", not check_condition(PendingCompactEntities(), prompt))
@@ -5789,7 +5818,7 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     cc_res = restore_after_compact(cc_compact)
     check(
         "precompact cc: SessionStart(compact) restores owner answers and entities",
-        cc_res is not None and "ans0002 Keep CC?: Yes" in cc_res.message and "CC Task" in cc_res.message,
+        cc_res is not None and "ans0002 2026-09-14 17:00 PDT Yes" in cc_res.message and "CC Task" in cc_res.message,
         repr(cc_res),
     )
     flushed_transcript = fixture_session(
@@ -6426,7 +6455,9 @@ def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_p
     expected = [
         COMPACT_RESTORE_HEADER,
         "```",
-        "rec0001 Recorded rule: Use Go 1.24 Time: 2026-12-05 15:00 UTC",
+        *COMMITMENT_COMMANDS,
+        "",
+        "rec0001 2026-12-05 15:00 UTC Use Go 1.24",
         "",
         f"{local_timestamp(datetime.fromisoformat(t3))} Merge strategy? → Squash (Notes: always in this repo)",
         f"{local_timestamp(datetime.fromisoformat(t2_dup))} Keep error logs structured",
@@ -6640,7 +6671,8 @@ def test_compact_owner_orders_excludes_non_owner_text(monkeypatch, tmp_path) -> 
     check("compact exclude all: never calls decide", excl_calls == [], repr(excl_calls))
     excl_restore = restore_event(monkeypatch, only_excluded_dir, [], transcript=only_excluded)
     monkeypatch.setattr(excl_restore.ctx, "decide", _no_decide)
-    check("compact exclude all: restores nothing", restore_after_compact(excl_restore) is None)
+    excluded = restore_after_compact(excl_restore)
+    check("compact exclude all: restores only the commitment commands", excluded is not None and excluded.message == COMMANDS_ONLY, repr(excluded))
 
 
 def test_compact_owner_orders_dedups_recorded_owner_answers(monkeypatch, tmp_path) -> None:
@@ -6686,8 +6718,10 @@ def test_compact_owner_orders_dedups_recorded_owner_answers(monkeypatch, tmp_pat
     expected = [
         COMPACT_RESTORE_HEADER,
         "```",
-        "rec0002 Merge strategy?: Squash Options: Squash | Rebase Notes: always here",
-        "rec0001 2026-12-05 12:00 UTC, chat: Never force push to main: Never force push to main Time: 2026-12-05 12:00 UTC",
+        *COMMITMENT_COMMANDS,
+        "",
+        "rec0002 2026-12-05 04:10 PST Merge strategy? → Squash (Notes: always here)",
+        "rec0001 2026-12-05 12:00 UTC Never force push to main",
         "",
         f"{local_timestamp(datetime.fromisoformat(t3))} Keep PRs focused",
         "```",
@@ -6708,7 +6742,7 @@ def test_compact_owner_orders_dedups_recorded_owner_answers(monkeypatch, tmp_pat
         st.lines = {"rec0001aaaa": "line"}
         st.owners = {"rec0001aaaa": "main"}
     all_res = restore_after_compact(all_evt)
-    check("compact dedup all: omits empty orders section", all_res is not None and "\n\n" not in all_res.message, repr(all_res))
+    check("compact dedup all: omits empty orders section", all_res is not None and all_res.message.count("\n\n") == 1, repr(all_res))
 
 
 def test_compact_owner_orders_sync_never_decides_and_late_async(monkeypatch, tmp_path) -> None:
@@ -6778,7 +6812,7 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
     base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
     picks = [
         PickedOwnerOrder(text=f"order-{i:02d} " + "x" * 160, at=(base + timedelta(minutes=i)).isoformat())
-        for i in range(20)
+        for i in range(60)
     ]
     evt = restore_event(monkeypatch, budget_dir, [])
     monkeypatch.setattr(evt.ctx, "decide", _no_decide)
@@ -6787,17 +6821,23 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
             owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
         )
     )
-    res = restore_after_compact(evt)
-    msg = res.message if res else ""
-    shown = msg.count("order-")
-    check("compact orders budget: inside COMPACT_OWNER_ORDERS_BUDGET", len(msg.encode()) <= COMPACT_OWNER_ORDERS_BUDGET, str(len(msg.encode())))
+    parts = [restore_after_compact(evt)]
+    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=budget_dir))) is not None:
+        parts.append(more)
+    messages = [p.message for p in parts if p]
+    joined = "\n".join(messages)
+    check("compact orders parts: several parts", len(messages) > 1, str(len(messages)))
     check(
-        "compact orders budget: keeps newest and appends +N more pointer",
-        0 < shown < 20
-        and "order-19 " in msg
-        and "order-00 " not in msg
-        and msg.endswith(f"+{20 - shown} more\n```"),
-        msg,
+        "compact orders parts: each part well under the harness preview limit",
+        all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
+        str([len(m.encode()) for m in messages]),
+    )
+    check("compact orders parts: every order arrives once", all(joined.count(f"order-{i:02d} ") == 1 for i in range(60)), joined)
+    check("compact orders parts: newest first", joined.index("order-59 ") < joined.index("order-00 "), joined)
+    check(
+        "compact orders parts: numbered",
+        messages[0].startswith(COMPACT_RESTORE_HEADER) and f"Part {len(messages)} of {len(messages)}." in messages[-1],
+        messages[-1][:200],
     )
 
     cap_dir = tmp_path / "cap"
@@ -6840,6 +6880,98 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
         len(giant_state) <= LLM_INPUT_CAP and len(stored) == 1 and stored[0].text == giant_text,
         f"state_len={len(giant_state)} stored={len(stored)}",
     )
+
+
+def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dict]):
+    evt = restore_event(monkeypatch, tmp_path, answers)
+    ledger = json.dumps({"rows": [{"key": row.pop("key"), "fields": row} for row in rows]})
+    monkeypatch.setattr(
+        evt.ctx,
+        "call_cli",
+        stub_cli({RESTORE_LIST: json.dumps(answers), ledger_list(evt): json.dumps([{"id": "led0001aaaa"}]), ("ledger", "show", "led0001aaaa", "--json"): ledger}),
+    )
+    with evt.ctx.s[SessionAnswers].mutate() as state:
+        state.lines = {a["id"]: "line" for a in answers}
+        state.owners = dict.fromkeys(state.lines, "main")
+    return evt
+
+
+def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tmp_path) -> None:
+    """Every open row restores on one line; a done row hides itself and the answers it settles, and the rest of his answers stay."""
+    rows = [
+        {"key": "reply-speed", "item": "make side chat replies fast", "words": "Dec 9 00:20 PT: \"test both\"", "owner": "side-chat", "done": "a reply in under 30 s, measured"},
+        {"key": "ci-checks", "item": "remove the checks", "status": "done", "answers": "set0001, other99"},
+        {"key": "audit", "item": "missed-orders audit", "status": "blocked", "owner": "audit"},
+    ]
+    answers = [
+        owner_answer("set0001aaaa", body="get rid of all that", updated_at="2026-12-09T08:00:00Z"),
+        owner_answer("opn0001bbbb", body="test both", updated_at="2026-12-09T08:20:00Z"),
+    ]
+    result = restore_after_compact(commitments_event(monkeypatch, tmp_path, rows, answers))
+    lines = result.message.split("\n") if result else []
+    check(
+        "commitments: open rows, then the answers no done row settles",
+        lines
+        == [
+            COMPACT_RESTORE_HEADER,
+            "```",
+            *COMMITMENT_COMMANDS,
+            'reply-speed [open] make side chat replies fast | words: Dec 9 00:20 PT: "test both" | owner: side-chat | done when: a reply in under 30 s, measured',
+            "audit [blocked] missed-orders audit | owner: audit",
+            "",
+            "opn0001 2026-12-09 00:20 PST test both",
+            "```",
+        ],
+        repr(lines),
+    )
+
+
+def test_compact_commitments_failed_read_and_subagents(monkeypatch, tmp_path) -> None:
+    """A failed ledger read says so instead of vanishing, and a subagent never restores the session's commitments."""
+    evt = restore_event(monkeypatch, tmp_path / "failed", [])
+    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: "[]"}))
+    failed = restore_after_compact(evt)
+    check("commitments: a failed read names the command", failed is not None and "Session commitments could not be read; run `cc-notes ledger list --label session:s-restore`" in failed.message, repr(failed))
+
+    lane = commitments_event(monkeypatch, tmp_path / "lane", [{"key": "x", "item": "root work"}], [])
+    lane._raw["agent_id"] = "lane-1"
+    check("commitments: a subagent restores none", restore_after_compact(lane) is None)
+
+
+def test_compact_restore_parts_drain_on_prompt_and_tool_use(monkeypatch, tmp_path) -> None:
+    """A restore over the part budget goes out one part per event, through the next prompt and tool calls, until every line arrived."""
+    rows = [{"key": f"row-{i:02d}", "item": "x" * 300} for i in range(40)]
+    first = restore_after_compact(commitments_event(monkeypatch, tmp_path, rows, []))
+    prompt = mock_event("UserPromptSubmit", session_dir=tmp_path)
+    second = restore_after_precompact(prompt)
+    rest = []
+    while (part := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=tmp_path))) is not None:
+        rest.append(part)
+    messages = [first.message, second.message, *(p.message for p in rest)]
+    joined = "\n".join(messages)
+    check("parts: each part under the budget", all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages), str([len(m.encode()) for m in messages]))
+    check("parts: every row once, in order", [joined.index(f"row-{i:02d} ") for i in range(40)] == sorted(joined.index(f"row-{i:02d} ") for i in range(40)) and all(joined.count(f"row-{i:02d} ") == 1 for i in range(40)), joined[:300])
+    check("parts: later parts say they continue", all(m.startswith("Compaction restore continued") for m in messages[1:]), messages[1][:120])
+    check("parts: drained", not check_condition(PendingRestoreParts(), prompt))
+
+
+def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:
+    """A fresh or resumed root session is told the one call that records a commitment; a compaction or a subagent is not."""
+    startup = steer_session_commitments(mock_event("SessionStart", source="startup", session_dir=tmp_path))
+    check("steer: startup names the call", startup is not None and COMMITMENT_COMMANDS[0] in startup.message, repr(startup))
+    check("steer: compaction is the restore's job", steer_session_commitments(mock_event("SessionStart", source="compact", session_dir=tmp_path)) is None)
+    check("steer: a subagent is not told", steer_session_commitments(mock_session_start_event("startup", agent_id="lane-1", session_dir=tmp_path)) is None)
+
+
+def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path) -> None:
+    """An answer the session records itself joins the answers its compaction restores."""
+    evt = mock_tool_event(
+        tool="mcp__plugin_cc-notes_cc-notes__answer_add", event=Event.PostToolUse,
+        tool_input={"title": "Ship it?"}, output=json.dumps({"id": "new0001aaaa", "title": "Ship it?"}), session_dir=tmp_path,
+    )
+    record_touched_entities(evt)
+    state = evt.ctx.s.load(SessionAnswers)
+    check("created answer: kept for the root", state.owners.get("new0001aaaa") == "main", repr(state))
 
 
 def main() -> int:

@@ -102,6 +102,33 @@ func (c *Client) CreateLedger(ctx context.Context, spec LedgerSpec) (model.Ledge
 	return snap.(model.Ledger), reused, nil
 }
 
+// SessionLedger resolves the commitments ledger of the agent session writes
+// stamp: the active ledger labelled session:<id>, created on first use as a
+// local ledger with the commitment columns. A row whose status is not done or
+// dropped is open, and a done row's answers field names the answer ids it
+// closes.
+func (c *Client) SessionLedger(ctx context.Context) (model.EntityID, error) {
+	session := store.Session(ctx)
+	if session == "" {
+		return "", errors.New("cc-notes: no agent session id; set CC_NOTES_SESSION_ID")
+	}
+	label := "session:" + session
+	ledgers, err := c.Ledgers(ctx, LedgerFilter{Labels: []string{label}})
+	if err != nil {
+		return "", err
+	}
+	if len(ledgers) > 0 {
+		return ledgers[0].ID, nil
+	}
+	l, _, err := c.CreateLedger(ctx, LedgerSpec{
+		Title:       "Session " + session + " commitments",
+		Description: "What this agent session promised or delegated, one row each, restored after every compaction until its status is done.",
+		Columns:     []string{"item", "words", "owner", "done", "status", "answers"},
+		Labels:      []string{label, store.LocalLabel},
+	})
+	return l.ID, err
+}
+
 // LedgerFilter narrows a ledger listing. The zero value matches every active
 // ledger. Labels are ANDed; Anchors constrains to ledgers carrying the given
 // anchor; IncludeArchived widens the set to archived ledgers.

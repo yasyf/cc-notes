@@ -8,7 +8,7 @@ When the cc-notes capt-hook pack is enabled (installed via `cc-notes init` or `c
 - Prompt-time surfacing draws from two sets: live `scope:durable` answers anchored to the current branch (skipped on trunk, whose newest answers are unrelated to the current session) and answers ranked by `cc-notes answer match` for the prompt.
 - On the first prompt, `float_session_answers` surfaces up to 8 recent live durable answers for the branch plus one matched answer judged relevant by a small classifier. Prompts that mostly repeat another session's first prompt (such as a launch template) skip matched answers.
 - On subsequent prompts, `stage_prompt_answers` picks one unseen answer in the background that the prompt clearly bears on or would violate, and `float_prompt_answers` injects that staged pick on the next prompt without a model call.
-- `restore_answers_after_compact` restores up to 30 answers captured or surfaced this session after compaction.
+- After a compaction the restore brings back every owner answer captured, surfaced or added this session, whole, except the ones a done commitment row settles.
 - File surfacing through `relevant` is opt-in: `git config cc-notes.answers.fileSurfacing true`. The `answers` seen-set tracks what has already surfaced.
 
 See [Answers](answers.md) for the full record shape and lifecycle.
@@ -37,9 +37,11 @@ Both hooks are idempotent and fail-closed: successful syncs, repos with no remot
 
 ## Compact survival
 
-A `PostToolUse` hook tracks every cc-notes entity the session creates, edits, or explicitly shows (via either MCP or CLI; `search`/`list`/`status` do not count as touches). After context compaction, a `SessionStart` hook injects a digest into the fresh context:
+After a compaction, `SessionStart` (or the next prompt, on a harness that skips it) restores one fenced block, in this order:
 
-- **8 or fewer entities:** full `show` output from the store.
-- **More than 8 entities:** one pointer line each (kind, short id, title, how touched), newest first, capped at 30 with a `+N more` tail.
+- **Session commitments**, for the root agent: the two commands that record and close one, then every open row of the session's commitments ledger on one line each, `<key> [<status>] <item> | words: … | owner: … | done when: …`. Record a row with `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` whenever you promise something or delegate work, and close it with `--field status=done --field answers=<answer ids it settles>` once an observation proves the check. A row whose status is not `done` or `dropped` stays open.
+- **The owner's answers** recorded this session, newest first, whole.
+- **In-force owner orders** picked from the transcript, then **unsourced restrictions** from the summary to verify against the records.
+- **Touched records**: one line per cc-notes entity the session created, edited or showed, within 1200 bytes. Re-open one with `show`.
 
-Deleting an entity (`rm`) removes it from the digest; repeated compactions accumulate rather than reset. Re-open any pointer with `show` or `<kind>_show`.
+Nothing is cut by count. Claude Code shows only a 2 KB preview of hook context over 10,000 characters, so a restore over 6,000 bytes arrives in numbered parts, one with each following prompt or tool call.
