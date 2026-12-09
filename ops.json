@@ -1,1 +1,1 @@
-{"v":1,"lamport":3,"session":"ef0756fc-d492-469e-836a-4bc1cfbdd140","ops":[{"kind":"verify_note","witness":null,"verified_commit":"3424282552116243d4059f9a6f799c2048b82b8f"}]}
+{"v":1,"lamport":4,"session":"ef0756fc-d492-469e-836a-4bc1cfbdd140","ops":[{"kind":"set_body","body":"nonraise it by 2500\nTime: 2025-12-31 16:00 PST","keep_body":true,"retrieval_text":"Spend cap: no, raise the spend cap by 2500."}]}
