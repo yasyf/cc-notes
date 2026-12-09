@@ -380,12 +380,19 @@ func newLedgerRowCmd() *cobra.Command {
 func newRowSetCmd() *cobra.Command {
 	var key string
 	var fields []string
-	var replace, jsonOut bool
+	var replace, session, jsonOut bool
 	cmd := &cobra.Command{
-		Use:   "set ID --key KEY --field NAME=VALUE",
+		Use:   "set [ID] --key KEY --field NAME=VALUE",
 		Short: "Write fields into one row, inserting it when the ledger has none",
-		Args:  exactArgs(1),
+		Long: "Write fields into one row, inserting it when the ledger has none.\n\n" +
+			"--session writes to this agent session's commitments ledger instead of ID, creating it on first use: " +
+			"one row per promise or delegation with item, words, owner, done, and status fields, " +
+			"restored after every compaction until status is done or dropped; a done row's answers field names the answer ids it closes.",
+		Args: maxArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if session == (len(args) == 1) {
+				return &UsageError{Err: errors.New("ledger row set takes a ledger ID or --session")}
+			}
 			if key == "" {
 				return &UsageError{Err: errors.New("ledger row set requires --key")}
 			}
@@ -396,7 +403,13 @@ func newRowSetCmd() *cobra.Command {
 			if len(values) == 0 {
 				return &UsageError{Err: errors.New("ledger row set requires at least one --field")}
 			}
-			c, id, err := openLedger(cmd, args[0])
+			var c *notes.Client
+			var id model.EntityID
+			if session {
+				c, id, err = openSessionLedger(cmd)
+			} else {
+				c, id, err = openLedger(cmd, args[0])
+			}
 			if err != nil {
 				return err
 			}
@@ -411,6 +424,7 @@ func newRowSetCmd() *cobra.Command {
 	flags.StringVar(&key, "key", "", "row key")
 	bindFields(flags, &fields)
 	flags.BoolVar(&replace, "replace", false, "drop the fields --field omits instead of leaving them standing")
+	flags.BoolVar(&session, "session", false, "write to this agent session's commitments ledger, creating it on first use")
 	bindJSON(flags, &jsonOut)
 	return cmd
 }
@@ -494,6 +508,24 @@ func openLedger(cmd *cobra.Command, prefix string) (*notes.Client, model.EntityI
 		return nil, "", err
 	}
 	id, err := c.ResolveLedger(ctx, prefix)
+	if err != nil {
+		return nil, "", err
+	}
+	return c, id, nil
+}
+
+// openSessionLedger is openLedger for the agent session's commitments ledger,
+// created on first use.
+func openSessionLedger(cmd *cobra.Command) (*notes.Client, model.EntityID, error) {
+	ctx := cmd.Context()
+	s, c, err := openStoreClient(cmd)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := autoInstall(ctx, cmd, s); err != nil {
+		return nil, "", err
+	}
+	id, err := c.SessionLedger(ctx)
 	if err != nil {
 		return nil, "", err
 	}

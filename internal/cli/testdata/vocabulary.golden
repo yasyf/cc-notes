@@ -1023,7 +1023,7 @@ command: cc-notes ledger row rm
     --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
 
 command: cc-notes ledger row set
-  use: set ID --key KEY --field NAME=VALUE
+  use: set [ID] --key KEY --field NAME=VALUE
   aliases: -
   short: Write fields into one row, inserting it when the ledger has none
   hidden: false
@@ -1032,6 +1032,7 @@ command: cc-notes ledger row set
     --json shorthand=none type=bool default="false" usage="emit JSON"
     --key shorthand=none type=string default="" usage="row key"
     --replace shorthand=none type=bool default="false" usage="drop the fields --field omits instead of leaving them standing"
+    --session shorthand=none type=bool default="false" usage="write to this agent session's commitments ledger, creating it on first use"
   inherited:
     --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
 

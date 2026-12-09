@@ -42,7 +42,7 @@ func (s *Store) PrepareCreateExact(ctx context.Context, ops []model.Op) (Prepare
 		return PreparedRef{}, fmt.Errorf("prepare create: first op %s is not a create", ops[0].OpKind())
 	}
 	kind := create.CreateKind()
-	pack, err := roundTrip(model.Pack{Lamport: 1, Session: session(ctx), Ops: ops})
+	pack, err := roundTrip(model.Pack{Lamport: 1, Session: Session(ctx), Ops: ops})
 	if err != nil {
 		return PreparedRef{}, fmt.Errorf("prepare create %s: %w", kind, err)
 	}
@@ -95,7 +95,7 @@ func (s *Store) PrepareAppendAt(ctx context.Context, ref string, expected model.
 	if err != nil {
 		return PreparedRef{}, fmt.Errorf("prepare append to %s: %w", ref, err)
 	}
-	pack := model.Pack{Lamport: top + 1, Session: session(ctx), Ops: validated.Ops}
+	pack := model.Pack{Lamport: top + 1, Session: Session(ctx), Ops: validated.Ops}
 	sha, err := s.Repo.WriteOpsCommit(ctx, []model.SHA{expected}, sig, "cc-notes: "+strings.Join(kinds, " "), pack)
 	if err != nil {
 		return PreparedRef{}, fmt.Errorf("prepare append to %s: %w", ref, err)

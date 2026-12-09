@@ -356,7 +356,9 @@ func (s *Store) actor(ctx context.Context) (name, email string, err error) {
 	return s.Git.AuthorIdent(ctx)
 }
 
-func session(ctx context.Context) string {
+// Session is the agent session id each write stamps, resolved from the
+// environment in the order sessionEnv documents, or "" when none resolves.
+func Session(ctx context.Context) string {
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}

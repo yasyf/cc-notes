@@ -204,7 +204,7 @@ func TestCachedListNeverStoresPartialFolds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("signature: %v", err)
 	}
-	pack := model.Pack{Lamport: 2, Session: session(ctx), Ops: []model.Op{model.SetStatus{Status: model.StatusDone}}}
+	pack := model.Pack{Lamport: 2, Session: Session(ctx), Ops: []model.Op{model.SetStatus{Status: model.StatusDone}}}
 	sha, err := s.Repo.WriteOpsCommit(ctx, []model.SHA{tip}, sig, "cc-notes: set_status", pack)
 	if err != nil {
 		t.Fatalf("WriteOpsCommit: %v", err)

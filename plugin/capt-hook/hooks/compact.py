@@ -32,7 +32,6 @@ from .common import (
     is_agent_launched,
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
-    COMPACT_OWNER_ORDERS_BUDGET,
     LLM_INPUT_CAP,
     SECRET_RE,
     SessionAnswers,
@@ -44,14 +43,16 @@ from .common import (
     current_answers,
     extract_owner_text,
     fit_lines,
-    flat_clip,
     ids_match,
     is_single_command,
+    keep_session_answers,
     local_timestamp,
     normalize_owner_text,
     normalize_question_answer,
     queued_owner_raw,
     resolve_cli_tool,
+    ruling_line,
+    run_cc_notes,
     short_id,
     tool_output,
     utf8_len,
@@ -244,14 +245,35 @@ class CcNotesEntityCall(CustomCondition):
     },
 )
 def record_touched_entities(evt: PostToolUseEvent) -> HookResult | None:
+    touches = _touches(evt)
     with evt.ctx.s[TouchedEntities].mutate() as state:
-        for touch in _touches(evt):
+        for touch in touches:
             _apply(state, touch, agent_key(evt))
+    keep_session_answers(evt, [{"id": t.id, "title": t.title} for t in touches if t.verb == "create" and t.kind == "answer"])
     return None
 
 
-OWNER_ANSWER_BODY_CAP = 160
-COMPACT_RESTORE_HEADER = "Context was compacted; honor these session answers and records, and verify unsourced summary restrictions against the records."
+COMMITMENT_WRITE = (
+    '`ccn ledger row set --session --key <slug> --field item="<what>" '
+    '--field words="<the words you were given, or your promise, with its time>" '
+    '--field owner=<who does it> --field done="<the check that proves it>"`'
+)
+COMMITMENT_CLOSE = "`ccn ledger row set --session --key <slug> --field status=done --field answers=<answer ids it settles>`"
+COMMITMENT_STEERING = (
+    f"When you promise something or delegate work, record it in one call: {COMMITMENT_WRITE}. "
+    f"Close it the same way once its check passes: {COMMITMENT_CLOSE}. Every open row comes back after a compaction."
+)
+COMPACT_RESTORE_HEADER = (
+    "Context was compacted; honor these open commitments, session answers and records, "
+    f"and verify unsourced summary restrictions against the records. Record a new commitment with {COMMITMENT_WRITE}; "
+    f"close one with {COMMITMENT_CLOSE}."
+)
+COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
+# Claude Code saves a hook's context over 10,000 characters to a file and shows the model only a 2 KB preview,
+# so a long restore goes out in parts, one per hook event, each well under that with room for the pack's other output.
+RESTORE_PART_BUDGET = 6_000
+CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
+COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
 PRECOMPACT_STEERING = (
     "```\n"
@@ -300,6 +322,7 @@ class PendingCompactRestore(BaseModel):
     entities: list[str] = Field(default_factory=list)
     summary_scan: dict[str, str] = Field(default_factory=dict)
     owner_orders: dict[str, OwnerOrderRestore] = Field(default_factory=dict)
+    parts: dict[str, list[str]] = Field(default_factory=dict)
 
 
 class _OwnerTurn(NamedTuple):
@@ -321,6 +344,18 @@ class PendingCompactEntities(CustomCondition):
         pending = evt.ctx.s.load(PendingCompactRestore)
         orders = pending.owner_orders.get(agent)
         return agent in pending.entities or agent in pending.summary_scan or (orders is not None and orders.pending)
+
+
+class PendingRestoreParts(CustomCondition):
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        return bool(evt.ctx.s.load(PendingCompactRestore).parts.get(agent_key(evt)))
+
+
+class PendingRestoreWork(CustomCondition):
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        return PendingCompactEntities().check(evt) or PendingRestoreParts().check(evt)
 
 
 def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
@@ -680,10 +715,40 @@ def _fence(lines: Sequence[str]) -> str:
     return f"{fence}\n{body}\n{fence}"
 
 
+def _session_commitments(evt: BaseHookEvent) -> list[dict[str, str]] | None:
+    listed = run_cc_notes(evt, "ledger", "list", "--label", f"session:{evt.session_id}", "--json")
+    if listed is None:
+        return None
+    rows: list[dict[str, str]] = []
+    for ledger in json.loads(listed):
+        if (shown := run_cc_notes(evt, "ledger", "show", ledger["id"], "--json")) is None:
+            return None
+        rows.extend({**row["fields"], "key": row["key"]} for row in json.loads(shown)["rows"])
+    return rows
+
+
+def _is_closed(row: Mapping[str, str]) -> bool:
+    return row.get("status", "").strip().lower() in CLOSED_COMMITMENT_STATUSES
+
+
+def _commitment_line(row: Mapping[str, str]) -> str:
+    head = f"{row['key']} [{row.get('status') or 'open'}] {row.get('item', '')}".rstrip()
+    parts = [head, *(f"{label}{row[name]}" for name, label in COMMITMENT_FIELDS if row.get(name))]
+    return " ".join(" | ".join(parts).split())
+
+
+def _closed_answer_ids(rows: Sequence[Mapping[str, str]]) -> list[str]:
+    return [aid for row in rows if _is_closed(row) for aid in re.split(r"[\s,]+", row.get("answers", "")) if aid]
+
+
+def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> list[str]:
+    if rows is None:
+        return [f"Session commitments could not be read; run `cc-notes ledger list --label session:{evt.session_id}` and show each."]
+    return [_commitment_line(row) for row in rows if not _is_closed(row)]
+
+
 def _owner_answer_line(answer: dict[str, Any]) -> str:
-    head = f"{short_id(answer['id'])} {answer.get('title', '')}".rstrip()
-    snippet = flat_clip(answer.get("body") or "", OWNER_ANSWER_BODY_CAP)
-    return f"{head}: {snippet}" if snippet else head
+    return ruling_line(answer, words_cap=None)
 
 
 def _recorded_owner_answers(evt: BaseHookEvent, agent: str) -> list[dict[str, Any]]:
@@ -725,15 +790,7 @@ def _owner_order_lines(picks: Sequence[PickedOwnerOrder], recorded_norms: set[st
             continue
         seen.add(norm)
         lines.append(_owner_order_line(pick))
-    if not lines:
-        return []
-    budget = COMPACT_OWNER_ORDERS_BUDGET - (utf8_len(COMPACT_RESTORE_HEADER) + 10)
-    if utf8_len("\n".join(lines)) <= budget:
-        return lines
-    reserved = utf8_len(f"+{len(lines)} more") + 1
-    kept = fit_lines(lines, budget - reserved)
-    hidden = len(lines) - len(kept)
-    return [*kept, f"+{hidden} more"] if hidden else kept
+    return lines
 
 
 def _cites_source(line: str, owner_norms: Collection[str]) -> bool:
@@ -777,7 +834,7 @@ def _digest_pointer(hidden: int) -> str:
 
 
 def _digest(entries: list[TouchedEntity]) -> list[str]:
-    reserved = utf8_len(COMPACT_RESTORE_HEADER) + utf8_len(_digest_pointer(len(entries))) + 10
+    reserved = utf8_len(_digest_pointer(len(entries))) + 10
     kept = fit_lines([_digest_line(e) for e in entries], COMPACT_DIGEST_BUDGET - reserved)
     return [*kept, _digest_pointer(len(entries) - len(kept))]
 
@@ -808,6 +865,12 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders or scan_summary) else []
     recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
+    if include_full and not evt.is_subagent:
+        commitments = _session_commitments(evt)
+        closed = _closed_answer_ids(commitments or [])
+        recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
+        if commitment_lines := _commitment_lines(evt, commitments):
+            sections.append(commitment_lines)
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
@@ -817,14 +880,46 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         sections.append(flagged)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
         sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        queued = [] if from_session_start else pending.parts.get(agent, [])
+        pending.parts[agent] = [*queued, *_restore_parts(sections)]
+    return _next_restore_part(evt)
+
+
+def _restore_parts(sections: Sequence[Sequence[str]]) -> list[str]:
     if not sections:
-        return None
-    body: list[str] = []
-    for i, section in enumerate(sections):
-        if i:
-            body.append("")
-        body.extend(section)
-    return evt.warn(COMPACT_RESTORE_HEADER, _fence(body))
+        return []
+    budget = RESTORE_PART_BUDGET - utf8_len(COMPACT_RESTORE_HEADER) - 100
+    lines = [line for i, section in enumerate(sections) for line in [*([""] if i else []), *section]]
+    width = budget // 4
+    pieces = [line[at : at + width] for line in lines for at in range(0, max(len(line), 1), width)]
+    parts: list[list[str]] = [[]]
+    size = 0
+    for piece in pieces:
+        cost = utf8_len(piece) + 1
+        if parts[-1] and size + cost > budget:
+            parts.append([])
+            size = 0
+        if not parts[-1] and not piece:
+            continue
+        parts[-1].append(piece)
+        size += cost
+    parts = [part[:-1] if part[-1] == "" else part for part in parts if part]
+    total = len(parts)
+    rendered: list[str] = []
+    for number, part in enumerate(parts, 1):
+        lead = [COMPACT_RESTORE_HEADER if number == 1 else COMPACT_RESTORE_CONTINUED]
+        if total > 1:
+            lead.append(f"Part {number} of {total}." + (" The rest arrive with your next tool calls." if number < total else ""))
+        rendered.append("\n".join([*lead, _fence(part)]))
+    return rendered
+
+
+def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
+    with evt.ctx.s[PendingCompactRestore].mutate() as pending:
+        queued = pending.parts.get(agent_key(evt), [])
+        part = queued.pop(0) if queued else None
+    return evt.warn(part) if part else None
 
 
 @on(
@@ -832,7 +927,10 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     only_if=[CompactResume()],
     tests={
         Input(source="startup"): Allow(),
-        Input(source="compact", decide={"error": AssertionError("SessionStart restore must not decide")}): Allow(),
+        Input(
+            source="compact", decide={"error": AssertionError("SessionStart restore must not decide")}, commands={"cc-notes ledger list": "[]"}
+        ): Allow(),
+        Input(source="compact"): Warn(pattern=r"Session commitments could not be read"),
         Input(
             source="compact",
             decide={"error": AssertionError("SessionStart restore must not decide")},
@@ -860,6 +958,15 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                 ),
             ],
             commands={
+                "cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]),
+                "cc-notes ledger show": json.dumps(
+                    {
+                        "rows": [
+                            {"key": "ship", "fields": {"item": "ship the fix", "words": "Dec 5 10:00 UTC: ship it", "owner": "lane-a", "done": "PR merged"}},
+                            {"key": "clean", "fields": {"item": "clean branch", "status": "done", "answers": "old1111"}},
+                        ]
+                    }
+                ),
                 "cc-notes answer list": json.dumps(
                     [
                         {
@@ -895,10 +1002,10 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
             ],
         ): Warn(
             pattern=(
-                r"(?s)new2222 Newer order: "
-                + "A" * 159
-                + r"…\n"
-                r"old1111 Older order: Keep branch clean Time: 2026-12-05 10:00 UTC\n\n"
+                r"(?s)ship \[open\] ship the fix \| words: Dec 5 10:00 UTC: ship it \| owner: lane-a \| done when: PR merged\n\n"
+                r"new2222 2026-12-05 04:00 PST "
+                + "A" * 200
+                + r"\n\n"
                 r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ Never force push to main\n\n"
                 r"Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: Never merge without approval\n\n"
                 r"note rec9999 Auth design"
@@ -917,6 +1024,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                     },
                 }
             ],
+            commands={"cc-notes ledger list": "[]"},
         ): Allow(),
     },
 )
@@ -926,8 +1034,9 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
 
 @on(
     Event.UserPromptSubmit,
-    only_if=[PendingCompactEntities()],
+    only_if=[PendingRestoreWork()],
     tests={
+        Input(prompt="continue", state=[PendingCompactRestore(parts={"main": ["second part"]})]): Warn(pattern=r"^second part$"),
         Input(prompt="continue", decide={"error": AssertionError("UserPromptSubmit restore must not decide")}): Allow(),
         Input(
             prompt="continue",
@@ -960,4 +1069,31 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
     },
 )
 def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
-    return _restore_entities_digest(evt, from_session_start=False)
+    if PendingCompactEntities().check(evt):
+        return _restore_entities_digest(evt, from_session_start=False)
+    return _next_restore_part(evt)
+
+
+@on(
+    Event.PostToolUse,
+    only_if=[PendingRestoreParts()],
+    tests={
+        Input(tool="Edit", file="m.py"): Allow(),
+        Input(tool="Edit", file="m.py", state=[PendingCompactRestore(parts={"main": ["next part", "last part"]})]): Warn(pattern=r"^next part$"),
+    },
+)
+def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
+    return _next_restore_part(evt)
+
+
+@on(
+    Event.SessionStart,
+    tests={
+        Input(source="startup"): Warn(pattern=r"ccn ledger row set --session --key <slug>"),
+        Input(source="compact"): Allow(),
+    },
+)
+def steer_session_commitments(evt: SessionStartEvent) -> HookResult | None:
+    if evt.source == "compact" or evt.is_subagent:
+        return None
+    return evt.warn(COMMITMENT_STEERING)
