@@ -153,13 +153,6 @@ func labeledListIDs(ctx context.Context, c *Client, kind model.Kind, labels []st
 		if err != nil {
 			return nil, err
 		}
-		nearest, err := c.NearestAnswers(ctx, "selected", filter)
-		if err != nil {
-			return nil, err
-		}
-		if !slices.EqualFunc(values, nearest, func(a, b AnswerMatch) bool { return a.Answer.ID == b.Answer.ID }) {
-			return nil, fmt.Errorf("match and nearest selected different answers")
-		}
 		for _, value := range values {
 			ids = append(ids, value.Answer.ID)
 		}

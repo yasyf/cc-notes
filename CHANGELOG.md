@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports against Go 1.26.10.
 
 ### Changed
+- **`answer match` ranks with plain Okapi BM25.** Every hand-tuned floor,
+  rarity cutoff, title boost, length bias, `match:<phrase>` priority and the
+  `--nearest` flag (with its MCP `nearest` input) are gone. Answers are scored
+  with Okapi BM25 over question, labels and body using `ccx`'s tokenizer and
+  constants, zero-score hits are omitted, ties break by newest update then id,
+  and `--json` returns the answer summary plus `score`.
 - **`answer match` takes its text as several words.** Like the search verbs,
   `ccn answer match spend cap pause` now ranks answers against the text
   `spend cap pause` instead of refusing with `accepts 1 arg(s)`; a quoted

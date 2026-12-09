@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
-	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -79,13 +77,13 @@ func TestIndexedAnswerMatchesPriorV8Writer(t *testing.T) {
 		t.Helper()
 		var loads atomic.Int64
 		ctx := context.WithValue(t.Context(), answerCorpusMetadataWorkKey{}, &loads)
-		terms := slices.Sorted(maps.Keys(answermatch.Terms(term)))
+		terms := answermatch.Tokenize(term)
 		got, err := s.IndexedAnswerMatches(ctx, labels, terms)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got.Answers) != wantRows || got.Seen[terms[0]] != wantSeen || loads.Load() != wantLoads {
-			t.Fatalf("term %q: rows=%d seen=%d metadata_loads=%d; want %d/%d/%d", term, len(got.Answers), got.Seen[terms[0]], loads.Load(), wantRows, wantSeen, wantLoads)
+		if len(got.Answers) != wantRows || len(got.Postings[terms[0]]) != wantSeen || loads.Load() != wantLoads {
+			t.Fatalf("term %q: rows=%d seen=%d metadata_loads=%d; want %d/%d/%d", term, len(got.Answers), len(got.Postings[terms[0]]), loads.Load(), wantRows, wantSeen, wantLoads)
 		}
 	}
 	write(answerPriorWriterCommand{Kind: model.KindNote, ID: note.ID, Title: "changed note", Body: "updated note"})

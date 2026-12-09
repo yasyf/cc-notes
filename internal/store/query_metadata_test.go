@@ -54,6 +54,8 @@ func TestQueryMetadataProjection(t *testing.T) {
 				DuplicateContent: duplicateFingerprint(tc.snapshot),
 			}
 			if answer, ok := tc.snapshot.(model.Answer); ok {
+				want.AnswerTokenCount = 5
+				want.AnswerTerms = map[string]int{"scope": 1, "durable": 1, "label": 1, "with": 1, "delimiters": 1}
 				want.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(answer.Title, answer.Body)))
 			}
 			if !reflect.DeepEqual(got, want) {

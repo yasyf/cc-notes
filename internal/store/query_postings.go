@@ -26,8 +26,7 @@ var (
 	queryMetadataBlockedByBucket     = []byte("blocked-by")
 	queryMetadataParentsBucket       = []byte("parents")
 	queryMetadataRunTasksBucket      = []byte("run-tasks")
-	queryMetadataQuestionTermsBucket = []byte("answer-question-terms")
-	queryMetadataBodyTermsBucket     = []byte("answer-body-terms")
+	queryMetadataAnswerTermsBucket   = []byte("answer-terms")
 	queryMetadataAnswerRankingBucket = []byte("answer-ranking")
 	queryMetadataDuplicatesBucket    = []byte("duplicate-content")
 )
@@ -49,7 +48,7 @@ func ensureQueryMetadataBinding(tx *bolt.Tx, name string) (*bolt.Bucket, error) 
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range [][]byte{queryMetadataRowsBucket, queryMetadataLabelsBucket, queryMetadataAnchorsBucket, queryMetadataSupersedersBucket, queryMetadataTipsBucket, queryMetadataBlockedByBucket, queryMetadataParentsBucket, queryMetadataRunTasksBucket, queryMetadataDuplicatesBucket, queryMetadataQuestionTermsBucket, queryMetadataBodyTermsBucket, queryMetadataAnswerRankingBucket} {
+	for _, name := range [][]byte{queryMetadataRowsBucket, queryMetadataLabelsBucket, queryMetadataAnchorsBucket, queryMetadataSupersedersBucket, queryMetadataTipsBucket, queryMetadataBlockedByBucket, queryMetadataParentsBucket, queryMetadataRunTasksBucket, queryMetadataDuplicatesBucket, queryMetadataAnswerTermsBucket, queryMetadataAnswerRankingBucket} {
 		if _, err := binding.CreateBucketIfNotExists(name); err != nil {
 			return nil, err
 		}

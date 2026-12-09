@@ -188,8 +188,6 @@ func TestAnswerSearchRanksByWords(t *testing.T) {
 	}
 }
 
-// TestAnswerMatchJoinsItsWords pins answer match on a text given as several
-// arguments: they rank as the one text their words make, joined by spaces.
 func TestAnswerMatchJoinsItsWords(t *testing.T) {
 	dir := initRepo(t)
 	mustRun(t, dir, "answer", "add", "--json", "--body", "Yes", "--", "Does a spend-cap pause stop the run?")
@@ -198,5 +196,11 @@ func TestAnswerMatchJoinsItsWords(t *testing.T) {
 	words := mustRun(t, dir, "answer", "match", "spend", "cap", "pause", "--json")
 	if joined := mustRun(t, dir, "answer", "match", "spend cap pause", "--json"); words != joined {
 		t.Fatalf("answer match spend cap pause = %s, want what answer match \"spend cap pause\" printed: %s", words, joined)
+	}
+	if strings.Contains(words, `"phrase"`) || strings.Contains(words, `"terms"`) {
+		t.Fatalf("answer match JSON still includes dropped fields: %s", words)
+	}
+	if _, _, err := runCLI(t, dir, "answer", "match", "--nearest", "spend"); err == nil {
+		t.Fatal("answer match --nearest succeeded, want unknown flag error")
 	}
 }

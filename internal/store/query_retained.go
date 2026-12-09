@@ -70,11 +70,9 @@ func queryRowPostings(row queryMetadata) []sourcegraph.Mutation {
 	add := func(index, prefix []byte) {
 		entries = append(entries, sourcegraph.Mutation{Key: queryPostingKey(index, queryMetadataPostingKey(prefix, row)), Value: []byte(row.ID)})
 	}
-	for _, term := range row.AnswerQuestionTerms {
-		add(queryMetadataQuestionTermsBucket, queryMetadataLabelPrefix(row.Kind, term))
-	}
-	for _, term := range row.AnswerBodyTerms {
-		add(queryMetadataBodyTermsBucket, queryMetadataLabelPrefix(row.Kind, term))
+	for term, count := range row.AnswerTerms {
+		key := queryPostingKey(queryMetadataAnswerTermsBucket, queryMetadataPostingKey(queryMetadataLabelPrefix(row.Kind, term), row))
+		entries = append(entries, sourcegraph.Mutation{Key: key, Value: encodeAnswerTermPosting(row.ID, count)})
 	}
 	for _, label := range row.Labels {
 		add(queryMetadataLabelsBucket, queryMetadataLabelPrefix(row.Kind, label))

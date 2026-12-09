@@ -3181,28 +3181,17 @@ List answers, most recently updated first. Default drops superseded and tombston
 
 ### `cc-notes answer match TEXT`
 
-MCP: answer_match (text, labels, limit, nearest)
+MCP: answer_match (text, labels, limit)
 
-Rank answers by the rare words they share with TEXT, for a caller holding a brief, an alert or a
-line and no idea what was ruled on it; `-` reads stdin. An answer with a `match:<phrase>` label
-comes first when TEXT contains that phrase. Any other answer needs two rare words of TEXT in its
-question or plain labels whose rarities sum to 1.4, or three anywhere that sum to 2 and make up at
-least half of TEXT's rare words. A word is rare when at most 1 in 25 answers use it, and its rarity
-runs from 1 for a word one answer uses toward 0 for one they all use. Answers that are expired or
-superseded never match.
-
-`--nearest` drops those floors: every answer sharing one rare word with TEXT is ranked by the same
-score, and `--limit` keeps the best. It is for a reader who checks each hit, such as a gate asking
-whether a question is already answered. Under the floors a long TEXT, such as a question with its
-findings, reaches a ruling only through two rare words in its question, so one whose subject sits
-in its body alone never comes back.
+Rank live, unexpired answers against TEXT with Okapi BM25 over each answer's question, labels, and
+body; `-` reads stdin. Answers with score 0 never appear, and ties break deterministically by
+newest update then id. Answers that are expired or superseded never match.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--label <label>` | none | Require label; repeatable, ANDed |
 | `--limit N` | `5` | Maximum results |
-| `--nearest` | off | Rank every answer sharing a rare word, without the floors |
-| `--json` | off | Emit JSON: the answer summary plus `phrase`, `terms` and `score` |
+| `--json` | off | Emit JSON: the answer summary plus `score` |
 
 ### `cc-notes answer search QUERY`
 

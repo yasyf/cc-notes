@@ -422,7 +422,7 @@ def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
     prompt = evt.user_prompt or ""
     if repeats_recent_prompts(evt, prompt):
         return
-    named = matched_answers(evt, prompt, nearest=True)
+    named = matched_answers(evt, prompt)
     if not (fresh := unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values()))):
         return
     if not (picked := pick_prompt_answer(evt, prompt, fresh)):

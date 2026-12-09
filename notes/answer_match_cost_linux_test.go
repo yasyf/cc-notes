@@ -51,7 +51,7 @@ func TestIndexedAnswerMatchQueryCost(t *testing.T) {
 	c, dir, answers := answerMatchCohort(t)
 	filter := SearchFilter{Labels: []string{"cohort"}, Limit: 1}
 	text := "phrase beacon lexeme200"
-	want := matchAnswers(answers, text, filter.Limit, true)
+	want := matchAnswers(answers, text, filter.Limit)
 	queries := []struct {
 		name   string
 		run    func(*Client) ([]AnswerMatch, error)
@@ -63,7 +63,7 @@ func TestIndexedAnswerMatchQueryCost(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return matchAnswers(all, text, filter.Limit, true), nil
+			return matchAnswers(all, text, filter.Limit), nil
 		}, int64(len(answers))},
 	}
 	var allocations [2]float64

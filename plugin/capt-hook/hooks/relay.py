@@ -61,7 +61,7 @@ SLOWER_CLOSE = {
     "1882534af63ebc238761e76d7308ad31def2042c": BinaryAnswer(p_yes=0.1, confidence=0.9),
 }
 NONE_CLOSE = {id: BinaryAnswer(p_yes=0.1, confidence=0.9) for id in SLOWER_CLOSE}
-MATCH_ARGV = "cc-notes answer match --nearest --json --label from:owner --label scope:durable --limit 10 --"
+MATCH_ARGV = "cc-notes answer match --json --label from:owner --label scope:durable --limit 10 --"
 
 
 def doc_strings(node: object) -> Iterator[str]:
@@ -167,7 +167,7 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
         return None
     out = evt.ctx.call_cli(
         [
-            "cc-notes", "answer", "match", "--nearest", "--json",
+            "cc-notes", "answer", "match", "--json",
             "--label", "from:owner", "--label", "scope:durable",
             "--limit", str(RELAY_POOL), "--", text[:LLM_INPUT_CAP],
         ],

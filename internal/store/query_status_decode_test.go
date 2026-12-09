@@ -25,8 +25,9 @@ func statusDecodeFixture(kind model.Kind) queryMetadata {
 			LogEntryCount: 3, InvestigationStatus: model.InvestigationFixed, OpenFindingCount: 5,
 			PlanStatus: model.PlanApproved,
 		},
-		UpdatedTime:         time.Unix(17, 29).UTC(),
-		AnswerQuestionTerms: []string{"question"}, AnswerBodyTerms: []string{"body"},
+		UpdatedTime:      time.Unix(17, 29).UTC(),
+		AnswerTokenCount: 2,
+		AnswerTerms:      map[string]int{"question": 1, "body": 1},
 		TextDigest: "digest", DuplicateContent: "fingerprint", Priority: 2,
 		Parent: "parent", RunTasks: []model.EntityID{"run-task"},
 	}
@@ -150,10 +151,10 @@ func TestStatusMetadataDecodeAnswerAllocations(t *testing.T) {
 		return status, full
 	}
 	smallStatus, smallFull := measure(row)
-	row.AnswerQuestionTerms, row.AnswerBodyTerms = nil, nil
-	for i := range 4096 {
-		row.AnswerQuestionTerms = append(row.AnswerQuestionTerms, fmt.Sprintf("question%04d", i))
-		row.AnswerBodyTerms = append(row.AnswerBodyTerms, fmt.Sprintf("body%04d", i))
+	row.AnswerTokenCount = 8192
+	row.AnswerTerms = make(map[string]int, 8192)
+	for i := range 8192 {
+		row.AnswerTerms[fmt.Sprintf("term%04d", i)] = i + 1
 	}
 	largeStatus, largeFull := measure(row)
 	t.Logf("allocations: status small=%.0f large=%.0f full small=%.0f large=%.0f", smallStatus, largeStatus, smallFull, largeFull)

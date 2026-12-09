@@ -93,7 +93,7 @@ func TestIndexedAnswerMatchSelectedBodies(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("changed=%v", changed), func(t *testing.T) {
 			if changed {
-				selected := matchAnswers(answers, "phrase beacon", 1, true)[0].Answer.ID
+				selected := matchAnswers(answers, "phrase beacon", 1)[0].Answer.ID
 				i := slices.IndexFunc(answers, func(a model.Answer) bool { return a.ID == selected })
 				body := "changed body " + answers[i].Body
 				var err error
@@ -102,7 +102,7 @@ func TestIndexedAnswerMatchSelectedBodies(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := matchAnswers(answers, "phrase beacon", filter.Limit, true)
+			want := matchAnswers(answers, "phrase beacon", filter.Limit)
 			if len(want) != 1 {
 				t.Fatalf("reference selected %d answers", len(want))
 			}
@@ -149,12 +149,10 @@ func TestIndexedAnswerMatchTransitions(t *testing.T) {
 			}
 			all = slices.DeleteFunc(all, func(a model.Answer) bool { return a.StaleAt != 0 })
 			for _, text := range []string{"quasar quasar orbit comet", "nova nova comet", "phrase only"} {
-				for _, floored := range []bool{false, true} {
-					got, err := c.rankAnswers(t.Context(), text, SearchFilter{Labels: labels, Limit: -1}, floored)
-					want := matchAnswers(all, text, -1, floored)
-					if err != nil || !reflect.DeepEqual(got, want) {
-						t.Fatalf("labels=%v text=%q floored=%v: DTO/rank differs: %v", labels, text, floored, err)
-					}
+				got, err := c.MatchAnswers(t.Context(), text, SearchFilter{Labels: labels, Limit: -1})
+				want := matchAnswers(all, text, -1)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("labels=%v text=%q: DTO/rank differs: %v", labels, text, err)
 				}
 			}
 		}
@@ -215,8 +213,8 @@ func TestIndexedAnswerMatchCapturedGeneration(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(retained, before) {
 		t.Fatalf("captured ranking rows changed: %v", err)
 	}
-	want := matchAnswers([]model.Answer{a}, "quasar", -1, false)
-	got, err := FromStore(pinned).NearestAnswers(t.Context(), "quasar", SearchFilter{Labels: labels, Limit: -1})
+	want := matchAnswers([]model.Answer{a}, "quasar", -1)
+	got, err := FromStore(pinned).MatchAnswers(t.Context(), "quasar", SearchFilter{Labels: labels, Limit: -1})
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("pinned DTO/rank changed: %v", err)
 	}

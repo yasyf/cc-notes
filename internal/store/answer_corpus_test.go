@@ -32,7 +32,7 @@ func corpusAnswer(t *testing.T, s *Store, title, body string, tags []string, anc
 
 func openCorpus(t *testing.T, s *Store, cache string) *AnswerCorpusCut {
 	t.Helper()
-	cut, err := s.OpenAnswerCorpus(t.Context(), "test", "main", cache)
+	cut, err := s.OpenAnswerCorpus(t.Context(), "test", "main", nil, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,13 +47,13 @@ func openCorpus(t *testing.T, s *Store, cache string) *AnswerCorpusCut {
 func TestAnswerCorpusColdCaptureThenWriteKeepsSelectedTips(t *testing.T) {
 	s := initStore(t)
 	a := corpusAnswer(t, s, "before", "original\n", []string{"scope:durable", "program:test"}, nil)
-	selected, err := s.selectAnswerCorpus(t.Context(), "test", "main")
+	selected, err := s.selectAnswerCorpus(t.Context(), "test", "main", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	appendOps(t, s, answerRef(a.ID), model.SetTitle{Title: "after"}, model.SetBody{Body: "replacement"})
 	cache := t.TempDir()
-	cut, err := s.openAnswerCorpusSelection(t.Context(), selected, "test", "main", cache)
+	cut, err := s.openAnswerCorpusSelection(t.Context(), selected, "test", "main", nil, cache)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestAnswerCorpusMetadataTimeCodecAndUnionOrder(t *testing.T) {
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	selection, err := makeAnswerCorpusSelection("source", "metadata", "test", "main", restored)
+	selection, err := makeAnswerCorpusSelection("source", "metadata", "test", "main", nil, restored)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestAnswerCorpusConcurrentColdReadersAndSourceWriter(t *testing.T) {
 	for range 2 {
 		workers.Go(func() {
 			<-start
-			cut, err := s.OpenAnswerCorpus(t.Context(), "test", "main", cache)
+			cut, err := s.OpenAnswerCorpus(t.Context(), "test", "main", nil, cache)
 			results <- result{cut, err}
 		})
 	}
@@ -345,7 +345,7 @@ func TestAnswerCorpusErrorsCancellationAndClose(t *testing.T) {
 	a := corpusAnswer(t, s, "empty", "", []string{"scope:durable", "program:test"}, nil)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if cut, err := s.OpenAnswerCorpus(ctx, "test", "main", t.TempDir()); cut != nil || !errors.Is(err, context.Canceled) {
+	if cut, err := s.OpenAnswerCorpus(ctx, "test", "main", nil, t.TempDir()); cut != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled open = %v, %v", cut, err)
 	}
 	cache := t.TempDir()
@@ -379,7 +379,7 @@ func TestAnswerCorpusErrorsCancellationAndClose(t *testing.T) {
 	if err := os.WriteFile(broken, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.OpenAnswerCorpus(t.Context(), "test", "main", broken); got != nil || err == nil {
+	if got, err := s.OpenAnswerCorpus(t.Context(), "test", "main", nil, broken); got != nil || err == nil {
 		t.Fatalf("unavailable owned cache = %v, %v", got, err)
 	}
 }
@@ -411,7 +411,7 @@ func TestAnswerCorpusCacheCorruptionRefusesAndHeldViewStaysExact(t *testing.T) {
 	if _, err := db.ExecContext(t.Context(), "UPDATE member SET record=?", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.OpenAnswerCorpus(t.Context(), "test", "main", cache); got != nil || err == nil {
+	if got, err := s.OpenAnswerCorpus(t.Context(), "test", "main", nil, cache); got != nil || err == nil {
 		t.Fatalf("inconsistent membership accepted = %v, %v", got, err)
 	}
 }
@@ -426,5 +426,53 @@ func TestAnswerCorpusConnectionWaitsOutABusyDatabase(t *testing.T) {
 	}
 	if want := answerCorpusBusyTimeout.Milliseconds(); timeout != want {
 		t.Fatalf("corpus busy_timeout = %d ms, want %d ms", timeout, want)
+	}
+}
+
+func TestAnswerCorpusLabelsSelectionAndValidation(t *testing.T) {
+	s := initStore(t)
+	both := corpusAnswer(t, s, "owner durable", "body one", []string{"from:owner", "scope:durable"}, nil)
+	corpusAnswer(t, s, "owner only", "body two", []string{"from:owner"}, nil)
+	corpusAnswer(t, s, "durable only", "body three", []string{"scope:durable"}, nil)
+	superseded := corpusAnswer(t, s, "old", "body four", []string{"from:owner", "scope:durable"}, nil)
+	appendOps(t, s, answerRef(superseded.ID), model.AddSupersededBy{ID: both.ID})
+	deleted := corpusAnswer(t, s, "deleted", "body five", []string{"from:owner", "scope:durable"}, nil)
+	appendOps(t, s, answerRef(deleted.ID), model.DeleteNote{})
+
+	cache := t.TempDir()
+	if cut, err := s.OpenAnswerCorpus(t.Context(), "test", "", []string{"from:owner"}, cache); cut != nil || err == nil {
+		t.Fatalf("labels with program = %v, %v; want error", cut, err)
+	}
+	if cut, err := s.OpenAnswerCorpus(t.Context(), "", "main", []string{"from:owner"}, cache); cut != nil || err == nil {
+		t.Fatalf("labels with branch = %v, %v; want error", cut, err)
+	}
+
+	first, err := s.OpenAnswerCorpus(t.Context(), "", "", []string{"scope:durable", "from:owner"}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Close() }()
+	second, err := s.OpenAnswerCorpus(t.Context(), "", "", []string{"from:owner", "scope:durable", "from:owner"}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Close() }()
+	if first.Generation != second.Generation || len(first.Records) != 1 || first.Records[0].ID != both.ID {
+		t.Fatalf("labeled cuts = %+v / %+v, want [%s]", first.Records, second.Records, both.ID)
+	}
+	if second.work.canonicalRefreshes.Load() != 0 || second.work.payloadWrites.Load() != 0 {
+		t.Fatalf("reordered duplicate labels did not reuse cache: %+v", &second.work)
+	}
+	single, err := s.OpenAnswerCorpus(t.Context(), "", "", []string{"from:owner"}, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = single.Close() }()
+	if len(single.Records) != 2 || single.Generation == first.Generation {
+		t.Fatalf("single label cut = %+v, want 2 records with distinct generation", single.Records)
+	}
+	files, err := filepath.Glob(filepath.Join(cache, "*.sqlite"))
+	if err != nil || len(files) != 2 {
+		t.Fatalf("cache files = %v, %v; want 2 distinct files", files, err)
 	}
 }

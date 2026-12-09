@@ -1,7 +1,6 @@
 package store
 
 import (
-	"maps"
 	"slices"
 	"time"
 
@@ -12,21 +11,21 @@ import (
 
 func queryMetadataVersion(kind model.Kind) int {
 	if kind == model.KindAnswer {
-		return 9
+		return 10
 	}
 	return 8
 }
 
 type queryMetadata struct {
 	StatusRecord
-	UpdatedTime         time.Time        `json:"updated_time"`
-	AnswerQuestionTerms []string         `json:"answer_question_terms,omitempty"`
-	AnswerBodyTerms     []string         `json:"answer_body_terms,omitempty"`
-	TextDigest          string           `json:"text_digest,omitempty"`
-	DuplicateContent    string           `json:"duplicate_content"`
-	Priority            model.Priority   `json:"priority,omitempty"`
-	Parent              model.EntityID   `json:"parent,omitempty"`
-	RunTasks            []model.EntityID `json:"run_tasks,omitempty"`
+	UpdatedTime      time.Time        `json:"updated_time"`
+	AnswerTokenCount int              `json:"answer_token_count,omitempty"`
+	AnswerTerms      map[string]int   `json:"answer_terms,omitempty"`
+	TextDigest       string           `json:"text_digest,omitempty"`
+	DuplicateContent string           `json:"duplicate_content"`
+	Priority         model.Priority   `json:"priority,omitempty"`
+	Parent           model.EntityID   `json:"parent,omitempty"`
+	RunTasks         []model.EntityID `json:"run_tasks,omitempty"`
 }
 
 func projectQueryMetadata(binding string, tip model.SHA, snapshot model.Snapshot) queryMetadata {
@@ -54,8 +53,15 @@ func projectQueryMetadata(binding string, tip model.SHA, snapshot model.Snapshot
 	case model.Answer:
 		anchors, supersededBy = value.Anchors, value.SupersededBy
 		witness, row.VerifiedAt, row.StaleAt = value.Witness, value.VerifiedAt, value.StaleAt
-		row.AnswerQuestionTerms = slices.Sorted(maps.Keys(answermatch.QuestionTerms(value.Title, value.Tags)))
-		row.AnswerBodyTerms = slices.Sorted(maps.Keys(answermatch.Terms(value.Body)))
+		tokens := answermatch.AnswerTokens(value.Title, value.Tags, value.Body)
+		row.AnswerTokenCount = len(tokens)
+		if len(tokens) > 0 {
+			terms := make(map[string]int, len(tokens))
+			for _, token := range tokens {
+				terms[token]++
+			}
+			row.AnswerTerms = terms
+		}
 		row.TextDigest = answerCorpusDigest([]byte(render.AnswerMarkdown(value.Title, value.Body)))
 	case model.Log:
 		anchors = value.Anchors

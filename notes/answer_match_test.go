@@ -2,35 +2,14 @@ package notes_test
 
 import (
 	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yasyf/cc-notes/model"
 	"github.com/yasyf/cc-notes/notes"
 )
-
-const akamaiQuestion = "Do we chase Akamai edge 403s (GSK or any tenant proxy) at all, ever?"
-
-func akamaiRuling(extra ...string) notes.NoteSpec {
-	return notes.NoteSpec{
-		Title: akamaiQuestion,
-		Body:  "No. Never a lane, a read, a report, a line to him. Any 403 whose body is an Akamai or customer-edge denial is classified and dropped at the first read.",
-		Tags:  append([]string{"akamai", "owner-ruling", "scope:durable"}, extra...),
-	}
-}
-
-func matchedTitles(t *testing.T, c *notes.Client, text string, limit int) []string {
-	t.Helper()
-	found, err := c.MatchAnswers(t.Context(), text, notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: limit})
-	if err != nil {
-		t.Fatalf("MatchAnswers: %v", err)
-	}
-	titles := make([]string, len(found))
-	for i, match := range found {
-		titles[i] = match.Answer.Title
-	}
-	return titles
-}
 
 func createAnswers(t *testing.T, c *notes.Client, specs ...notes.NoteSpec) []model.Answer {
 	t.Helper()
@@ -45,157 +24,209 @@ func createAnswers(t *testing.T, c *notes.Client, specs ...notes.NoteSpec) []mod
 	return made
 }
 
-func TestMatchAnswersCarriesTheAkamaiRulingToAnAlertNamingA403(t *testing.T) {
+func TestMatchAnswersRareWordOutranksCommonWords(t *testing.T) {
+	c, _ := newClient(t)
+	specs := []notes.NoteSpec{
+		{Title: "Common match", Body: "deploy service cache", Tags: []string{"scope:durable"}},
+		{Title: "Rare match", Body: "nebula edge note", Tags: []string{"scope:durable"}},
+	}
+	for i := range 4 {
+		specs = append(specs, notes.NoteSpec{
+			Title: fmt.Sprintf("Filler %d", i),
+			Body:  "deploy service check",
+			Tags:  []string{"scope:durable"},
+		})
+	}
+	createAnswers(t, c, specs...)
+
+	got, err := c.MatchAnswers(t.Context(), "deploy service nebula", notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers: %v", err)
+	}
+	if len(got) < 2 {
+		t.Fatalf("got %d matches, want at least 2", len(got))
+	}
+	if got[0].Answer.Title != "Rare match" {
+		t.Fatalf("top match = %q (score %g), want %q", got[0].Answer.Title, got[0].Score, "Rare match")
+	}
+	if got[0].Score <= got[1].Score {
+		t.Fatalf("rare score %g <= runner-up %g", got[0].Score, got[1].Score)
+	}
+}
+
+func TestMatchAnswersShorterBodyOutranksLongerBody(t *testing.T) {
+	c, _ := newClient(t)
+	padding := strings.Repeat("filler ", 30)
+	createAnswers(t, c,
+		notes.NoteSpec{Title: "Long", Body: padding + "backoff"},
+		notes.NoteSpec{Title: "Short", Body: "use backoff"},
+		notes.NoteSpec{Title: "Other", Body: "unrelated words"},
+	)
+
+	got, err := c.MatchAnswers(t.Context(), "backoff", notes.SearchFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d matches, want 2", len(got))
+	}
+	if got[0].Answer.Title != "Short" || got[1].Answer.Title != "Long" {
+		t.Fatalf("order = [%s, %s], want [Short, Long]", got[0].Answer.Title, got[1].Answer.Title)
+	}
+	if got[0].Score <= got[1].Score {
+		t.Fatalf("short score %g <= long score %g", got[0].Score, got[1].Score)
+	}
+}
+
+func TestMatchAnswersMatchLabelCountsAsAnswerWords(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		akamaiRuling(),
-		notes.NoteSpec{Title: "Platy's reconciliation check gets a 403 from the GitHub App", Body: "ask anubhav", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Which cache backend?", Body: "Redis", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Labeled", Body: "drop", Tags: []string{"match:proxy edge"}},
+		notes.NoteSpec{Title: "Plain", Body: "proxy edge drop"},
+		notes.NoteSpec{Title: "Unrelated", Body: "other words"},
 	)
-	for name, alert := range map[string]string{
-		"the card that reached the owner": "the old cloud runner's journal cadence calls began failing with timeouts and 403s at the GSK edge",
-		"a record with no spaces":         "calls fail with local lane timeouts and GSK edge403 at20:54-55Z",
-		"an alert naming only a 403":      "Alert: blob list failing with HTTP 403 Access Denied from the customer edge on plat",
-	} {
-		if got := matchedTitles(t, c, alert, 5); !slices.Equal(got, []string{akamaiQuestion}) {
-			t.Errorf("%s: matched %q, want only the Akamai ruling", name, got)
+
+	got, err := c.MatchAnswers(t.Context(), "proxy edge", notes.SearchFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d matches, want 2", len(got))
+	}
+	if got[0].Answer.Title != "Plain" || got[1].Answer.Title != "Labeled" {
+		t.Fatalf("order = [%s, %s], want [Plain, Labeled]", got[0].Answer.Title, got[1].Answer.Title)
+	}
+}
+
+func TestMatchAnswersDeterministicOrder(t *testing.T) {
+	c, _ := newClient(t)
+	createAnswers(t, c,
+		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Other", Body: "unrelated words"},
+	)
+
+	first, err := c.MatchAnswers(t.Context(), "shared signal", notes.SearchFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers: %v", err)
+	}
+	if len(first) != 3 {
+		t.Fatalf("got %d matches, want 3", len(first))
+	}
+	for i := 1; i < len(first); i++ {
+		prev, cur := first[i-1], first[i]
+		if prev.Score != cur.Score {
+			t.Fatalf("scores differ for identical answers: %g vs %g", prev.Score, cur.Score)
+		}
+		if prev.Answer.UpdatedAt < cur.Answer.UpdatedAt || (prev.Answer.UpdatedAt == cur.Answer.UpdatedAt && prev.Answer.ID >= cur.Answer.ID) {
+			t.Fatalf("tie-break order broken at %d: %+v before %+v", i, prev.Answer, cur.Answer)
+		}
+	}
+	for call := range 20 {
+		got, err := c.MatchAnswers(t.Context(), "shared signal", notes.SearchFilter{Limit: 10})
+		if err != nil {
+			t.Fatalf("call %d: %v", call, err)
+		}
+		if len(got) != len(first) {
+			t.Fatalf("call %d len = %d, want %d", call, len(got), len(first))
+		}
+		for i := range first {
+			if got[i].Answer.ID != first[i].Answer.ID || got[i].Score != first[i].Score {
+				t.Fatalf("call %d mismatch at %d: got %s (%g), want %s (%g)", call, i, got[i].Answer.ID, got[i].Score, first[i].Answer.ID, first[i].Score)
+			}
 		}
 	}
 }
 
-const writerQuestion = "A chat can die with a duplicate-entry error when two copies of it write at once: how far should the fix go?"
-
-func writerRuling() notes.NoteSpec {
-	return notes.NoteSpec{
-		Title: writerQuestion,
-		Body:  "Writers should be goroutines with a channel and those alone hold the write connection to a db, can have multiple readers from anywhere.",
-		Tags:  []string{"from:owner", "scope:durable"},
-	}
-}
-
-func TestMatchAnswersFindsARulingOnItsOwnSentenceWithItsWordsOnlyInItsBody(t *testing.T) {
-	c, _ := newClient(t)
-	createAnswers(t, c, writerRuling(), notes.NoteSpec{Title: "Which channel do alerts post to?", Body: "The readers channel.", Tags: []string{"scope:durable"}})
-	got := matchedTitles(t, c, "Writers should be goroutines with a channel and those alone hold the write connection to a db, can have multiple readers from anywhere", 5)
-	if !slices.Equal(got, []string{writerQuestion}) {
-		t.Fatalf("matched %q, want the writer ruling alone", got)
-	}
-}
-
-func TestMatchAnswersLeavesALongTextThatSharesAFewBodyWords(t *testing.T) {
-	c, _ := newClient(t)
-	createAnswers(t, c, writerRuling())
-	long := "Writers and goroutines and a channel appear here among deploys rollbacks canaries migrations backfills tenants clusters nodes pods"
-	if got := matchedTitles(t, c, long, 5); len(got) != 0 {
-		t.Fatalf("matched %q on a few words of a long text", got)
-	}
-}
-
-func TestNearestAnswersRanksTheRulingALongTextSharesBodyWordsWith(t *testing.T) {
-	c, _ := newClient(t)
-	createAnswers(t, c, writerRuling(), notes.NoteSpec{Title: "Which cache backend?", Body: "Redis", Tags: []string{"scope:durable"}})
-	long := "Writers and goroutines and a channel appear here among deploys rollbacks canaries migrations backfills tenants clusters nodes pods"
-	found, err := c.NearestAnswers(t.Context(), long, notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 5})
-	if err != nil {
-		t.Fatalf("NearestAnswers: %v", err)
-	}
-	if len(found) != 1 || found[0].Answer.Title != writerQuestion || !slices.Equal(found[0].Terms, []string{"channel", "goroutine", "writer"}) {
-		t.Fatalf("nearest = %+v, want the writer ruling alone on its three body words", found)
-	}
-}
-
-func TestMatchAnswersLeavesALineSharingACommonWordWithItsQuestion(t *testing.T) {
-	c, _ := newClient(t)
-	specs := make([]notes.NoteSpec, 0, 44)
-	specs = append(specs,
-		notes.NoteSpec{Title: "O19. Start refusals vs E2: E2 bans refusals the apply does not need", Body: "Keep frozen envs.", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Before Oct 2, an exact stack deploy refused when a declared upstream was behind the commit", Body: "Refuse only when the upstream has a real change.", Tags: []string{"scope:durable"}},
-	)
-	for i := range 42 {
-		specs = append(specs, notes.NoteSpec{Title: fmt.Sprintf("Filler %d about the name of the path to the fix", i), Body: "Answer on a file.", Tags: []string{"scope:durable"}})
-	}
-	createAnswers(t, c, specs...)
-	if got := matchedTitles(t, c, "The -g help says file, directory or glob; refusals of --path name the fix", 5); len(got) != 0 {
-		t.Fatalf("matched %q on a flag's help text", got)
-	}
-}
-
-func TestMatchAnswersLeavesALineSharingOnlyAHyphenatedName(t *testing.T) {
-	c, _ := newClient(t)
-	const freeze, metrics = "The billing apply on acme-east2-prod waits on the release freeze", "Should the metrics stack ship on acme-east2-prod?"
-	createAnswers(t, c,
-		notes.NoteSpec{Title: freeze, Body: "Hold it.", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: metrics, Body: "Yes.", Tags: []string{"scope:durable"}},
-		notes.NoteSpec{Title: "Which cache backend?", Body: "Redis", Tags: []string{"scope:durable"}},
-	)
-	line := "build: ship the metrics stack on acme-east2-prod at 242db7acca08 or later"
-	if got := matchedTitles(t, c, line, 5); !slices.Equal(got, []string{metrics}) {
-		t.Fatalf("matched %q, want the metrics ruling alone, never one sharing only acme-east2-prod", got)
-	}
-	nearest, err := c.NearestAnswers(t.Context(), line, notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 5})
-	if err != nil {
-		t.Fatalf("NearestAnswers: %v", err)
-	}
-	if len(nearest) != 2 || nearest[1].Answer.Title != freeze {
-		t.Fatalf("nearest = %+v, want the freeze ruling still ranked second", nearest)
-	}
-}
-
-func TestMatchAnswersLeavesAnAlertThatNamesNoneOfItsWords(t *testing.T) {
-	c, _ := newClient(t)
-	createAnswers(t, c, akamaiRuling())
-	if got := matchedTitles(t, c, "Warn: Runner failing to change a watched run's sync cadence", 5); len(got) != 0 {
-		t.Fatalf("matched %q on an alert with none of the ruling's words", got)
-	}
-}
-
-func TestMatchAnswersSkipsAnAnswerSharingOneWordOfItsQuestion(t *testing.T) {
-	c, _ := newClient(t)
-	createAnswers(t, c, akamaiRuling())
-	if got := matchedTitles(t, c, "the share link returned a 403", 5); len(got) != 0 {
-		t.Fatalf("matched %q on one shared word", got)
-	}
-}
-
-func TestMatchAnswersPutsAPhraseLabelFirstWithItsPhrase(t *testing.T) {
+func TestMatchAnswersExcludesZeroScoreAnswers(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Do we alert on a GSK edge 403 in a release?", Body: "Yes.", Tags: []string{"scope:durable"}},
-		akamaiRuling("match:GSK edge"),
+		notes.NoteSpec{Title: "Zebra", Body: "stripes"},
+		notes.NoteSpec{Title: "Cache", Body: "redis"},
 	)
-	found, err := c.MatchAnswers(t.Context(), "timeouts and 403s at the gsk edge", notes.SearchFilter{Limit: 5})
+
+	for _, text := range []string{"", "403 -->", "unmatched"} {
+		got, err := c.MatchAnswers(t.Context(), text, notes.SearchFilter{Limit: 10})
+		if err != nil {
+			t.Fatalf("MatchAnswers(%q): %v", text, err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("MatchAnswers(%q) returned %d matches, want 0", text, len(got))
+		}
+	}
+	got, err := c.MatchAnswers(t.Context(), "zebra", notes.SearchFilter{Limit: 10})
 	if err != nil {
 		t.Fatalf("MatchAnswers: %v", err)
 	}
-	if len(found) == 0 || found[0].Answer.Title != akamaiQuestion || found[0].Phrase != "GSK edge" {
-		t.Fatalf("first match = %+v, want the Akamai ruling by its phrase", found)
+	if len(got) != 1 || got[0].Answer.Title != "Zebra" || got[0].Score <= 0 {
+		t.Fatalf("got %+v, want only Zebra with positive score", got)
 	}
 }
 
-func TestMatchAnswersStaysAtItsLimitAsAnswersGrow(t *testing.T) {
+func TestMatchAnswersMatchesCCXBM25Scores(t *testing.T) {
 	c, _ := newClient(t)
-	specs := make([]notes.NoteSpec, 0, 104)
-	specs = append(specs, akamaiRuling("match:gsk edge"))
-	for i := range 3 {
-		specs = append(specs, notes.NoteSpec{Title: fmt.Sprintf("Question %d on the GSK edge", i), Body: "Answer.", Tags: []string{"scope:durable"}})
-	}
-	for i := range 100 {
-		specs = append(specs, notes.NoteSpec{Title: fmt.Sprintf("Filler %d on the cache", i), Body: "Answer.", Tags: []string{"scope:durable"}})
-	}
-	createAnswers(t, c, specs...)
-	got := matchedTitles(t, c, "timeouts at the gsk edge", 3)
-	if len(got) != 3 || got[0] != akamaiQuestion {
-		t.Fatalf("matched %q, want exactly 3 led by the ruling", got)
+	createAnswers(t, c,
+		notes.NoteSpec{Title: "the quick", Body: "brown fox"},
+		notes.NoteSpec{Title: "quick fox", Body: "jumps"},
+		notes.NoteSpec{Title: "lazy dog", Body: "sleeps"},
+	)
+
+	for _, tc := range []struct {
+		query  string
+		scores map[string]float64
+	}{
+		{"quick", map[string]float64{"quick fox": 0.1968601644039154, "the quick": 0.17247839272022247}},
+		{"quick fox", map[string]float64{"quick fox": 0.3937203288078308, "the quick": 0.34495678544044495}},
+	} {
+		got, err := c.MatchAnswers(t.Context(), tc.query, notes.SearchFilter{Limit: 10})
+		if err != nil {
+			t.Fatalf("MatchAnswers(%q): %v", tc.query, err)
+		}
+		if len(got) != 2 || got[0].Answer.Title != "quick fox" || got[1].Answer.Title != "the quick" {
+			t.Fatalf("query %q: got %+v", tc.query, got)
+		}
+		for _, match := range got {
+			want := tc.scores[match.Answer.Title]
+			if math.Abs(match.Score-want) > 1e-6 {
+				t.Errorf("query %q title %q: score = %.16f, want %.16f", tc.query, match.Answer.Title, match.Score, want)
+			}
+		}
 	}
 }
 
-func TestMatchAnswersSkipsAnExpiredAnswer(t *testing.T) {
+func TestMatchAnswersIdentifierSplittingAndLifecycleFilters(t *testing.T) {
 	c, _ := newClient(t)
-	made := createAnswers(t, c, akamaiRuling("match:gsk edge"), notes.NoteSpec{Title: "Who owns the GSK contact?", Body: "Tevon", Tags: []string{"scope:durable", "match:gsk contact"}})
-	if _, err := c.ExpireAnswer(t.Context(), made[1].ID, "he left"); err != nil {
-		t.Fatalf("ExpireAnswer: %v", err)
+	made := createAnswers(t, c,
+		notes.NoteSpec{Title: "getHTTPResponse", Body: "cache_writes", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Expired", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Superseded", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Deleted", Body: "http cache", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Unlabeled", Body: "http cache"},
+	)
+	if _, err := c.ExpireAnswer(t.Context(), made[1].ID, "old"); err != nil {
+		t.Fatal(err)
 	}
-	if got := matchedTitles(t, c, "the gsk contact said so at the gsk edge", 5); !slices.Equal(got, []string{akamaiQuestion}) {
-		t.Fatalf("matched %q, want the live ruling alone", got)
+	if _, err := c.SupersedeAnswer(t.Context(), made[2].ID, made[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.RemoveAnswer(t.Context(), made[3].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := c.MatchAnswers(t.Context(), "http cache", notes.SearchFilter{Labels: []string{"scope:durable"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("MatchAnswers: %v", err)
+	}
+	if len(got) != 1 || got[0].Answer.ID != made[0].ID {
+		t.Fatalf("got %+v, want only %s", got, made[0].ID)
+	}
+
+	all, err := c.MatchAnswers(t.Context(), "http cache", notes.SearchFilter{Limit: 1})
+	if err != nil {
+		t.Fatalf("MatchAnswers with limit 1: %v", err)
+	}
+	if len(all) != 1 || !slices.Contains([]model.EntityID{made[0].ID, made[4].ID}, all[0].Answer.ID) {
+		t.Fatalf("limit 1 got %+v", all)
 	}
 }

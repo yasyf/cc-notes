@@ -5084,7 +5084,7 @@ def test_branch_answers_scope_the_floats_to_the_current_branch(monkeypatch, tmp_
 
 
 def names_prompt(args: list[str], prompt: str) -> bool:
-    return [a for a in args[1:] if a != "--nearest"] == ["answer", "match", "--json", "--label", "scope:durable", "--", prompt]
+    return args[1:] == ["answer", "match", "--json", "--label", "scope:durable", "--", prompt]
 
 
 def test_a_ruling_with_no_anchor_floats_on_the_first_prompt_that_names_its_topic(monkeypatch, tmp_path) -> None:

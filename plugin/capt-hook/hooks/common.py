@@ -697,11 +697,10 @@ def remember_first_prompt(evt: BaseHookEvent, text: str) -> bool:
     return repeated
 
 
-def matched_answers(evt: BaseHookEvent, text: str, *, nearest: bool = False) -> list[dict[str, Any]]:
+def matched_answers(evt: BaseHookEvent, text: str) -> list[dict[str, Any]]:
     if not text.strip():
         return []
-    reach = ["--nearest"] if nearest else []
-    return parse_answers(read_answers(evt, "answer", "match", "--json", *reach, "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
+    return parse_answers(read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
 
 
 def seen_answer_ids(evt: BaseHookEvent) -> set[str]:

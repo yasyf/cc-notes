@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 
 	bolt "go.etcd.io/bbolt"
 
@@ -17,34 +18,56 @@ import (
 
 // AnswerMatchRow retains ranking inputs and the exact source tip without answer bodies.
 type AnswerMatchRow struct {
-	ID            model.EntityID
-	Tip           model.SHA
-	UpdatedAt     int64
-	Labels        []string
-	QuestionCount int
-	BodyCount     int
-	Terms         map[string]uint8 `json:"-"`
-	Version       int
-	Binding       string
-	Deleted       bool
-	Superseded    bool
-	StaleAt       int64
-	SkippedOps    int `json:"skipped_ops"`
+	ID         model.EntityID
+	Tip        model.SHA
+	UpdatedAt  int64
+	Labels     []string
+	TokenCount int
+	Version    int
+	Binding    string
+	Deleted    bool
+	Superseded bool
+	StaleAt    int64
+	SkippedOps int `json:"skipped_ops"`
 }
 
-// AnswerMatchCorpus counts requested-term unions within the selected live cohort.
+// AnswerMatchPosting records one selected answer's frequency for a matched term.
+type AnswerMatchPosting struct {
+	Row       int
+	Frequency int
+}
+
+// AnswerMatchCorpus holds compact cohort rows and requested-term postings for BM25 ranking.
 type AnswerMatchCorpus struct {
-	Answers []AnswerMatchRow
-	Seen    map[string]int
+	Answers     []AnswerMatchRow
+	Postings    map[string][]AnswerMatchPosting
+	TotalTokens int
 }
 
 func answerMatchRow(row queryMetadata) AnswerMatchRow {
 	return AnswerMatchRow{
 		ID: row.ID, Tip: row.Tip, UpdatedAt: row.UpdatedAt, Labels: row.Labels,
-		QuestionCount: len(row.AnswerQuestionTerms), BodyCount: len(row.AnswerBodyTerms),
-		Version: row.Version, Binding: row.Binding, Deleted: row.Deleted,
+		TokenCount: row.AnswerTokenCount, Version: row.Version, Binding: row.Binding, Deleted: row.Deleted,
 		Superseded: len(row.SupersededBy) != 0, StaleAt: row.StaleAt, SkippedOps: row.SkippedOps,
 	}
+}
+
+func encodeAnswerTermPosting(id model.EntityID, count int) []byte {
+	value := strconv.AppendInt(make([]byte, 0, len(id)+12), int64(count), 10)
+	value = append(value, 0)
+	return append(value, id...)
+}
+
+func decodeAnswerTermPosting(value []byte) ([]byte, int, error) {
+	sep := bytes.IndexByte(value, 0)
+	if sep <= 0 || sep+1 >= len(value) {
+		return nil, 0, fmt.Errorf("invalid answer term posting")
+	}
+	count, err := strconv.Atoi(string(value[:sep]))
+	if err != nil || count <= 0 {
+		return nil, 0, fmt.Errorf("invalid answer term count")
+	}
+	return value[sep+1:], count, nil
 }
 
 func (q queryMetadataSource) matchValues(tx *bolt.Tx, index, prefix []byte, visit func([]byte) error) error {
@@ -74,7 +97,7 @@ func (q queryMetadataSource) matchRow(tx *bolt.Tx, id model.EntityID) ([]byte, e
 // IndexedAnswerMatches selects compact rows and intersects requested postings at one generation.
 func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string) (AnswerMatchCorpus, error) {
 	corpus, hit, err := indexedMetadataQuery(ctx, s, model.KindAnswer, func(tx *bolt.Tx, source queryMetadataSource) (AnswerMatchCorpus, error) {
-		corpus := AnswerMatchCorpus{Seen: make(map[string]int, len(asked))}
+		corpus := AnswerMatchCorpus{Postings: make(map[string][]AnswerMatchPosting, len(asked))}
 		selected := make(map[model.EntityID]int)
 		add := func(data []byte) error {
 			if err := ctx.Err(); err != nil {
@@ -101,6 +124,7 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 			}
 			selected[row.ID] = len(corpus.Answers)
 			corpus.Answers = append(corpus.Answers, row)
+			corpus.TotalTokens += row.TokenCount
 			return nil
 		}
 		var err error
@@ -119,29 +143,33 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 		if err != nil {
 			return corpus, err
 		}
+		seen := make(map[string]struct{}, len(asked))
 		for _, term := range asked {
-			for i, index := range [][]byte{queryMetadataQuestionTermsBucket, queryMetadataBodyTermsBucket} {
-				prefix := append(queryMetadataLabelPrefix(model.KindAnswer, term), 0)
-				if err := source.matchValues(tx, index, prefix, func(id []byte) error {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					position, ok := selected[model.EntityID(id)]
-					if !ok {
-						return nil
-					}
-					row := &corpus.Answers[position]
-					if row.Terms == nil {
-						row.Terms = make(map[string]uint8)
-					}
-					if row.Terms[term] == 0 {
-						corpus.Seen[term]++
-					}
-					row.Terms[term] |= 1 << i
-					return nil
-				}); err != nil {
-					return corpus, err
+			if _, dup := seen[term]; dup {
+				continue
+			}
+			seen[term] = struct{}{}
+			prefix := append(queryMetadataLabelPrefix(model.KindAnswer, term), 0)
+			var postings []AnswerMatchPosting
+			if err := source.matchValues(tx, queryMetadataAnswerTermsBucket, prefix, func(value []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
+				id, count, err := decodeAnswerTermPosting(value)
+				if err != nil {
+					return err
+				}
+				position, ok := selected[model.EntityID(id)]
+				if !ok {
+					return nil
+				}
+				postings = append(postings, AnswerMatchPosting{Row: position, Frequency: count})
+				return nil
+			}); err != nil {
+				return corpus, err
+			}
+			if len(postings) > 0 {
+				corpus.Postings[term] = postings
 			}
 		}
 		return corpus, ctx.Err()
