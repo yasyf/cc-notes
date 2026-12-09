@@ -373,8 +373,6 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
     env = {"PATH": cc_notes_search_path()}
     if not repos:
         batches: list[tuple[str | None, list[dict[str, Any]]]] = [(None, match_answers_in_repo(evt, text, None, env))]
-    elif len(repos) == 1:
-        batches = [(repos[0], match_answers_in_repo(evt, text, repos[0], env))]
     else:
         with ThreadPoolExecutor(max_workers=len(repos)) as pool:
             futures = [
