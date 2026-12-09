@@ -97,7 +97,11 @@ claims a task (first-wins), moves it to your branch, and opens a lease.
    `investigation_finding_clear`/`_confirm` →
    `investigation_root_cause`/`_fix`/`_confirm`/`_exonerate`. Refresh external
    row sets with `ledger_add` / `ledger_sync` / `ledger_row_set` /
-   `ledger_row_list`. Record approved plans with `plan_add` (`approved: true`)
+   `ledger_row_list`. Record each promise or delegation in the session's
+   commitments ledger with `ccn ledger row set --session --key <slug>` (fields
+   `item`, `words`, `owner`, `done`), and close it with `--field status=done`
+   once an observation proves the check; every open row restores after a
+   compaction. Record approved plans with `plan_add` (`approved: true`)
    and run repeatable procedures with `runbook_run_start` →
    `runbook_run_done`/`_skip`/`_fail` → `runbook_run_finish`.
 7. **Reconcile & maintain:** After merges, run `reconcile` (`into`) then `sync`.
@@ -111,8 +115,8 @@ When the cc-notes capt-hook pack is enabled, four behaviors run automatically:
 `AskUserQuestion`/`AskQuestion` answers capture and float on prompts; `feedback`,
 `project`, and `reference` harness memories mirror to `memory:<slug>` notes;
 git/jj/cc-notes writes trigger background auto-sync (plus auto-reconcile on
-git merges/fetches and a `SessionEnd` sweep); and touched entities restore after
-context compaction. See [references/hooks.md](references/hooks.md).
+git merges/fetches and a `SessionEnd` sweep); and open session commitments, the
+owner's answers and touched entities restore after context compaction. See [references/hooks.md](references/hooks.md).
 
 ## Read a reference when you need it
 

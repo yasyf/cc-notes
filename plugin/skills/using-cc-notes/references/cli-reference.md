@@ -2684,7 +2684,7 @@ $ cc-notes ledger refresh-rows | cc-notes ledger sync 4f1c9ad --prune
 4f1c9ad	+3 ~11 -2	92 rows
 ```
 
-### `cc-notes ledger row set ID` · `row rm ID` · `row list ID`
+### `cc-notes ledger row set ID|--session` · `row rm ID` · `row list ID`
 
 MCP: ledger_row_set (id, key, fields, replace)
 
@@ -2701,6 +2701,19 @@ narrowed by repeatable `--where NAME=VALUE`.
 ```console
 $ cc-notes ledger row set 4f1c9ad --key 21052 --field hold_reason="waiting on #21020" --field hold_since=2026-09-16T04:10:00Z
 4f1c9ad	active	92	Open PR ledger
+```
+
+`row set --session` takes no ID: it writes to this agent session's commitments ledger, the active
+ledger labelled `session:<id>` for the session id writes stamp (`CC_NOTES_SESSION_ID`, else
+`GROK_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`), created as a local ledger on first use. Record a
+row whenever you promise something or delegate work; the compaction restore shows every row whose
+`status` is not `done` or `dropped`, and a done row's `answers` field names the answer ids it
+settles, which then stop restoring too. Close a row only on an observation that proves its `done`
+check, never on a merge or a report alone.
+
+```console
+$ ccn ledger row set --session --key reply-speed --field item="make side-chat replies fast" --field words='Dec 9 00:20 PT: "test both"' --field owner=side-chat --field done="a reply in under 30 s, measured"
+$ ccn ledger row set --session --key reply-speed --field status=done --field answers=f68e697
 ```
 
 ### JSON ledger shapes

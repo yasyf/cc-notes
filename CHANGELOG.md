@@ -6,7 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A session's promises and delegations survive compaction.** `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` records one in the session's own commitments ledger (labelled `session:<id>`, local, created on first use), and `--field status=done --field answers=<ids>` closes it. After a compaction the restore lists every open row on one line, ahead of the owner's answers, and every root session start names the call.
+
 ### Fixed
+
+- **The compaction restore no longer loses most of what it carries.** Claude Code saves hook context over 10,000 characters to a file and shows the model a 2 KB preview, so a long session's 20 to 40 KB restore reached the model as its first five answers. The restore now goes out in numbered parts of at most 6,000 bytes, one more with each following prompt or tool call, and nothing is cut: each owner answer appears once and whole as `<id> <time> <words>`, the 160-character cut and the 1,200-byte cap on transcript orders are gone, and answers a done commitment settles drop out. Answers the session adds itself now count as recorded in it.
 
 - **The relay shows the one answer that bears on a message, or nothing.** It asked Jev about each of its ten candidates separately and showed every yes, so a send about a release drew loosely related rulings. One Jev pick now chooses the answer that bears directly on the message, with "none" offered first. On the eval of 20 sends that should surface a known answer and 12 that should surface nothing, it shows the right answer first for 9 of 20 instead of 7, and stays silent on 11 or 12 of the 12 instead of 6.
 - **The relay considers every durable answer, not only hook-captured ones.** It matched only answers labelled `from:owner`, which half of the durable answers lack: every order or card tap a session records by hand. It now ranks all live `scope:durable` answers, and Jev still decides which ones it shows.
