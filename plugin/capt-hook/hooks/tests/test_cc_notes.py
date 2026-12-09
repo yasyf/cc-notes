@@ -5923,7 +5923,7 @@ def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
         check("chat order foreground: staged 1 candidate", len(evt.ctx.s.load(ChatOrderState).pending) == 1)
         check("chat order background: returns None", record_chat_orders(evt) is None)
         check("chat order background: drains pending stage", evt.ctx.s.load(ChatOrderState).pending == [])
-        staged_notices = evt.ctx.s.load(DeferredNotices).messages
+        staged_notices = evt.ctx.s.load(DeferredNotices).by_agent.get("main", [])
         check("chat order background: defers recorded notice", len(staged_notices) == 1 and "`ord0001`" in staged_notices[0], repr(staged_notices))
         res = float_deferred_notices(evt)
         check("chat order: floated notice names recorded short id", res is not None and "`ord0001`" in res.message, repr(res))
