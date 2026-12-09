@@ -144,3 +144,33 @@ func TestAwaitRebuildWaitsOutTheRunningRebuild(t *testing.T) {
 		t.Fatalf("AwaitRebuild after the rebuild finished: %v", err)
 	}
 }
+
+func TestWaitRebuildUsesReadWait(t *testing.T) {
+	previous := lockWait
+	lockWait = 100 * time.Millisecond
+	t.Cleanup(func() { lockWait = previous })
+	dir := t.TempDir()
+	running, err := LockRebuild(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := time.AfterFunc(3*lockWait/2, func() { _ = running.Close() })
+	t.Cleanup(func() { released.Stop() })
+	waiter, err := WaitRebuild(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("WaitRebuild behind a holder held for 1.5x lockWait: %v", err)
+	}
+	if err := waiter.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := LockRebuild(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = held.Close() })
+	t.Setenv(LockWaitEnv, "50ms")
+	if file, err := WaitRebuild(t.Context(), dir); !errors.Is(err, ErrBusy) {
+		t.Fatalf("WaitRebuild behind a holder with %s=50ms = %v, %v; want ErrBusy", LockWaitEnv, file, err)
+	}
+}

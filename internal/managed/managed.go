@@ -136,6 +136,12 @@ func LockRebuild(ctx context.Context, commonDir string) (*os.File, error) {
 	return lockAt(ctx, rebuildLockPath(commonDir), true, lockWait)
 }
 
+// WaitRebuild serializes background authority builds with the read wait,
+// failing with ErrBusy once another build has kept it past Wait(2*lockWait).
+func WaitRebuild(ctx context.Context, commonDir string) (*os.File, error) {
+	return lockAt(ctx, rebuildLockPath(commonDir), true, 2*lockWait)
+}
+
 // AwaitRebuild takes the rebuild lock once any rebuild holding it finishes,
 // however long that rebuild runs, unless LockWaitEnv asks for less.
 func AwaitRebuild(ctx context.Context, commonDir string) (*os.File, error) {
