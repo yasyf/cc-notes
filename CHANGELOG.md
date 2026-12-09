@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The owner's closest recorded answers ride along with a relay.** When a
+  root session sends a `SendMessage`, asks with `AskUserQuestion`, steers or
+  asks with `ccu steer` or `ccu ask`, or puts a card up with `cc-present ask`
+  or `push`, the pack matches the outgoing text against his `from:owner`
+  durable answers and adds the top three, with id, time and his words, as
+  context. It never blocks the call.
+
 ### Removed
 - **Dispatches and messages are no longer refused over a durable answer.**
   `gate_sends_on_answers` blocked an `Agent` dispatch or `SendMessage` it
