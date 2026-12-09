@@ -7204,6 +7204,12 @@ def test_relay_cat_substitution_and_heredoc(tmp_path) -> None:
         text_for('ccu decide ask-1 "$(cat later.json)"\ncat > later.json <<\'EOF\'\n{"title": "Later"}\nEOF') == "",
     )
     check("relay cat: missing file yields empty", text_for('ccu task ask-7 "$(cat missing.md)" --role research') == "")
+    check("relay cat: unreadable path yields empty", text_for('ccu task ask-7 "$(cat sub)" --role research') == "")
+    (tmp_path / "brace.md").write_text("{draft} drop the slower S3 Express")
+    check("relay cat: brace text that is not json", text_for('ccu task ask-7 "$(cat brace.md)"') == "{draft} drop the slower S3 Express")
+    (tmp_path / "~draft.json").write_text('{"title": "Tilde?"}')
+    check("relay cat: quoted tilde stays literal", text_for("ccu decide ask-1 \"$(cat '~draft.json')\"") == "Tilde?")
+    check("relay literal: longest decoded arg wins", text_for("ccu task ask-1 'short' longer") == "longer")
     for label, cmd in [
         ("quoted echo", 'ccu task ask-7 "$(echo Drop S3)" --role research'),
         ("unquoted echo", "ccu task ask-7 $(echo Drop S3) --role research"),

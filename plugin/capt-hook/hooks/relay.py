@@ -114,7 +114,7 @@ def configured_repos() -> tuple[str, ...]:
 
 
 def resolve_path(raw: str, cwd: Path | None, evt_cwd: Path | None) -> Path:
-    path = Path(raw).expanduser()
+    path = Path.home() / raw[2:] if raw.startswith("~/") else Path(raw)
     if path.is_absolute():
         return path.resolve()
     base = cwd or evt_cwd or reqenv.cwd()
@@ -313,24 +313,29 @@ def ccu_relayed_text(evt: BaseHookEvent, call: Call) -> str:
             target = resolve_path(raw_path, call.cwd, evt_cwd)
             if target in writes:
                 content = writes[target]
-            elif target.is_file():
-                content = target.read_text(errors="replace")
             else:
-                return ""
+                try:
+                    content = target.read_text(errors="replace")
+                except OSError:
+                    return ""
             if not content.strip():
                 return ""
-            candidates.append((tok.raw, content))
+            candidates.append(content)
             continue
         value = by_span.get((tok.start, tok.end))
         if value is None:
             value = dequote(tok.raw)
         if not value.startswith("-"):
-            candidates.append((tok.raw, value))
+            candidates.append(value)
     if not candidates:
         return ""
-    _, said = max(candidates, key=lambda pair: max(len(pair[0]), len(pair[1])))
-    stripped = said.strip()
-    return " ".join(doc_strings(json.loads(stripped))) if stripped.startswith("{") else said
+    said = max(candidates, key=len)
+    if not (stripped := said.strip()).startswith("{"):
+        return said
+    try:
+        return " ".join(doc_strings(json.loads(stripped)))
+    except json.JSONDecodeError:
+        return said
 
 
 def relayed_text(evt: BaseHookEvent) -> str:
