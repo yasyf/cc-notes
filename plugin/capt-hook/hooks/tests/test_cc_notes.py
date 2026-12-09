@@ -7308,6 +7308,205 @@ def test_relay_hooks_ccn_repos_pooling(monkeypatch, tmp_path) -> None:
     )
 
 
+def test_hybrid_answer_pool_union_and_jev_pick(monkeypatch, tmp_path) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    ccn_home = tmp_path / "ccn-home"
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
+    monkeypatch.setenv("CC_NOTES_HOME", str(ccn_home))
+    monkeypatch.delenv("CCN_REPO", raising=False)
+    monkeypatch.setattr(common, "ANSWER_READS", common.OrderedDict())
+
+    def install_fake_ccx(responses: dict[str | None, list[dict] | None] | list[dict] | None):
+        calls: list[tuple[list[str], list[dict]]] = []
+
+        class FakeStdin:
+            def __init__(self, queries: list[dict]) -> None:
+                self.closed = False
+                self._queries = queries
+
+            def write(self, data: str) -> int:
+                self._queries.append(json.loads(data))
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeStdout:
+            def __init__(self, lines: list[str]) -> None:
+                self.closed = False
+                self._lines = iter(lines)
+
+            def readline(self) -> str:
+                return next(self._lines, "")
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, argv: list[str], queries: list[dict], hits: list[dict] | None) -> None:
+                self.stdin = FakeStdin(queries)
+                lines = (
+                    []
+                    if hits is None
+                    else [
+                        json.dumps({"type": "ready", "protocol": 1}) + "\n",
+                        json.dumps({"type": "result", "answers": hits}) + "\n",
+                    ]
+                )
+                self.stdout = FakeStdout(lines)
+                self._exited = False
+                self.argv = argv
+
+            def poll(self) -> int | None:
+                return 0 if self._exited else None
+
+            def kill(self) -> None:
+                self._exited = True
+
+            def wait(self) -> int:
+                self._exited = True
+                return 0
+
+        def fake_popen(argv, **_kwargs):
+            queries: list[dict] = []
+            argv_list = list(argv)
+            calls.append((argv_list, queries))
+            if isinstance(responses, dict):
+                repo_arg = argv_list[argv_list.index("--repo") + 1]
+                hits = responses.get(repo_arg, [])
+            else:
+                hits = responses
+            return FakeProc(argv_list, queries, hits)
+
+        monkeypatch.setattr(common.subprocess, "Popen", fake_popen)
+        return calls
+
+    bm25_first = durable_answer("bm25001aaaa", title="Retry cap?", body="Three retries max")
+    shared_bm25 = durable_answer("shrd002bbbb", title="Session store?", body="Postgres")
+    shared_dense = {"id": "shrd002bbbb", "title": "Session store?", "body": "Postgres"}
+    dense_first = {"id": "dens003cccc", "title": "2026-12-08 22:34 PST, chat: hybrid dense + sparse", "body": "no hand tuner bullshit ... hybrid dense + sparse\nTime: 2026-12-08 22:34 PST"}
+    dense_second = {"id": "dens004dddd", "title": "Which retrieval index?", "body": "Use ccx semantic search"}
+
+    prompt = "Use hybrid dense plus sparse retrieval"
+    evt = named_prompt_event(monkeypatch, tmp_path / "union", prompt, [bm25_first, shared_bm25])
+    ccx_calls = install_fake_ccx([shared_dense, dense_first, dense_second])
+    pooled = common.matched_answers(evt, prompt)
+    check(
+        "hybrid pool: deduplicated with BM25 order first then ccx-only in ccx order",
+        [a["id"] for a in pooled] == ["bm25001aaaa", "shrd002bbbb", "dens003cccc", "dens004dddd"]
+        and "updated_at" in pooled[1],
+        repr(pooled),
+    )
+    check("hybrid pool: one ccx call with ready/query frame", len(ccx_calls) == 1 and ccx_calls[0][1] == [{"type": "query", "query": prompt}], repr(ccx_calls))
+    argv = ccx_calls[0][0]
+    corpus_dir = Path(argv[argv.index("--corpus-dir") + 1])
+    check(
+        "hybrid pool: ccx argv matches --json-session --label interface",
+        argv[:4] == ["ccx", "code", "match-answers", "--json-session"]
+        and argv[argv.index("--repo") + 1] == str(repo)
+        and argv[argv.index("--label") + 1] == "scope:durable"
+        and argv[argv.index("-k") + 1] == str(common.DEFAULT_MATCH_POOL),
+        repr(argv),
+    )
+    check(
+        "hybrid pool: corpus-dir is per-repo under CC_NOTES_HOME and outside repo",
+        corpus_dir.is_relative_to(ccn_home / "repos") and not corpus_dir.is_relative_to(repo),
+        str(corpus_dir),
+    )
+
+    install_fake_ccx([])
+    empty_ccx = common.matched_answers(evt, prompt)
+    check("hybrid pool: empty ccx result leaves BM25 pool unchanged", empty_ccx == [bm25_first, shared_bm25], repr(empty_ccx))
+
+    no_ready_calls = install_fake_ccx(None)
+    failed_ccx = common.matched_answers(evt, prompt)
+    check(
+        "hybrid pool: missing ready frame sends no query and leaves BM25 pool unchanged",
+        failed_ccx == [bm25_first, shared_bm25] and len(no_ready_calls) == 1 and no_ready_calls[0][1] == [],
+        repr((failed_ccx, no_ready_calls)),
+    )
+
+    relay_calls = install_fake_ccx([dense_first])
+    relay_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": prompt},
+        cwd=str(repo),
+        session_dir=tmp_path / "relay-chat",
+    )
+    decide_options: list[list[str]] = []
+
+    def fake_relay_decide(_state, questions, **_kwargs):
+        decide_options.append(list(questions["answer"].options))
+        return Decision({"answer": LabelAnswer(choice="dens003cccc", probabilities={"dens003cccc": 0.9}, confidence=0.9)}, "stub", 0, 0.0)
+
+    monkeypatch.setattr(relay_evt.ctx, "call_cli", lambda *_a, **_kw: "[]")
+    monkeypatch.setattr(relay_evt.ctx, "decide", fake_relay_decide)
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CLAUDE_PROJECT_DIR": str(repo), "CC_NOTES_HOME": str(ccn_home)}, cwd=str(repo), client_ppid=0, session_id="relay-dense")):
+        relay_res = surface_owner_rulings_before_relay(relay_evt)
+    check(
+        "hybrid pool: dense-only hit reaches relay Jev pick with -k 10 and renders chat ruling",
+        decide_options == [[NO_ANSWER, "dens003cccc"]]
+        and len(relay_calls) == 1
+        and relay_calls[0][0][relay_calls[0][0].index("-k") + 1] == "10"
+        and relay_res is not None
+        and "dens003 2026-12-08 22:34 PST no hand tuner bullshit ... hybrid dense + sparse" in relay_res.message
+        and "chat:" not in relay_res.message,
+        repr((decide_options, relay_calls, relay_res)),
+    )
+
+    install_fake_ccx([dense_second])
+    relay_nonchat_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": "pick retrieval index"},
+        cwd=str(repo),
+        session_dir=tmp_path / "relay-nonchat",
+    )
+    monkeypatch.setattr(relay_nonchat_evt.ctx, "call_cli", lambda *_a, **_kw: "[]")
+    monkeypatch.setattr(
+        relay_nonchat_evt.ctx,
+        "decide",
+        lambda *_a, **_kw: Decision({"answer": LabelAnswer(choice="dens004dddd", probabilities={"dens004dddd": 0.9}, confidence=0.9)}, "stub", 0, 0.0),
+    )
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CLAUDE_PROJECT_DIR": str(repo), "CC_NOTES_HOME": str(ccn_home)}, cwd=str(repo), client_ppid=0, session_id="relay-dense-2")):
+        nonchat_res = surface_owner_rulings_before_relay(relay_nonchat_evt)
+    check(
+        "hybrid pool: dense-only hit without updated_at or tags renders cleanly via ruling_line",
+        nonchat_res is not None and "dens004 Which retrieval index? → Use ccx semantic search" in nonchat_res.message,
+        repr(nonchat_res),
+    )
+
+    install_fake_ccx([dense_first])
+    prompt_evt = named_prompt_event(monkeypatch, tmp_path / "prompt-dense", prompt, [])
+    prompt_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(prompt_evt.ctx, "decide", stub_decide({"answer": label("dens003cccc")}, prompt_asked))
+    session_res = float_session_answers(prompt_evt)
+    check(
+        "hybrid pool: dense-only hit reaches session Jev pick and floats",
+        list(offered(prompt_asked, "answer")) == [NO_ANSWER, "dens003cccc"]
+        and session_res is not None
+        and "dens003" in (session_res.message or ""),
+        repr((prompt_asked, session_res)),
+    )
+
+    install_fake_ccx([dense_first])
+    stage_evt = named_prompt_event(monkeypatch, tmp_path / "stage-dense", prompt, [])
+    stage_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label("dens003cccc")}, stage_asked))
+    stage_prompt_answers(stage_evt)
+    floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "stage-dense", []))
+    check(
+        "hybrid pool: dense-only hit reaches prompt Jev pick and stages ruling_line",
+        "dens003cccc" in offered(stage_asked, "answer")
+        and floated is not None
+        and "dens003 2026-12-08 22:34 PST no hand tuner bullshit" in (floated.message or ""),
+        repr((stage_asked, floated)),
+    )
+
+
 def test_record_touched_entities_keeps_created_answers_for_the_restore(tmp_path) -> None:
     """An answer the session records itself joins the answers its compaction restores."""
     evt = mock_tool_event(
@@ -7463,8 +7662,10 @@ def main() -> int:
 
     # Clean, marker-less git repo: mcp_active resolves from real state, not the ambient checkout.
     clean_repo = tempfile.TemporaryDirectory()
+    clean_home = tempfile.TemporaryDirectory()
     subprocess.run(["git", "init", "-q", clean_repo.name], check=True)
     os.environ["CLAUDE_PROJECT_DIR"] = clean_repo.name
+    os.environ["CC_NOTES_HOME"] = clean_home.name
     os.environ.pop("FACTORY_PROJECT_DIR", None)
     for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "HOOKS_CCN_REPOS", "HOOKS_CCN_LEDGER_NOTE"):
         os.environ.pop(var, None)

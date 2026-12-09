@@ -11,6 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
@@ -45,6 +46,10 @@ RULING_WORDS_CAP = 240
 PACIFIC = ZoneInfo("America/Los_Angeles")
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
+DEFAULT_MATCH_POOL = 5
+CCX_MATCH_TIMEOUT = 10
+CC_NOTES_KEY_DOMAIN = "cc-notes.index.v1\x00"
+CC_NOTES_KEY_LEN = 32
 AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
 STORAGE_KEY = "storage"
 
@@ -262,8 +267,24 @@ def file_stamp(path: Path) -> FileStamp:
     return info.st_ino, info.st_mtime_ns, info.st_size
 
 
+def target_repo(repo: str | None = None) -> Path:
+    return Path(repo) if repo else Path(resolve_project_dir() or reqenv.cwd()) / (reqenv.getenv("CCN_REPO") or "")
+
+
+def cc_notes_home() -> Path:
+    if home := reqenv.getenv("CC_NOTES_HOME"):
+        return Path(home)
+    return Path(reqenv.getenv("HOME") or Path.home()) / ".cc-notes"
+
+
+def answer_corpus_dir(repo: Path) -> Path:
+    anchor = (common_dir(repo) or repo).resolve()
+    key = hashlib.sha256((CC_NOTES_KEY_DOMAIN + os.fspath(anchor)).encode()).hexdigest()[:CC_NOTES_KEY_LEN]
+    return cc_notes_home() / "repos" / key / "answer-corpus"
+
+
 def authority_stamp() -> tuple[str, tuple[FileStamp, ...]] | None:
-    repo = Path(resolve_project_dir() or reqenv.cwd()) / (reqenv.getenv("CCN_REPO") or "")
+    repo = target_repo()
     if (common := common_dir(repo)) is None or STORAGE_KEY in config_text(common).lower():
         return None
     authority = common / "cc-notes-managed"
@@ -602,10 +623,11 @@ def answer_line(answer: dict[str, Any]) -> str:
 def ruling_line(answer: dict[str, Any], words_cap: int | None = RULING_WORDS_CAP) -> str:
     body = answer.get("body", "")
     said = next((line.removeprefix("Time: ") for line in body.split("\n") if line.startswith("Time: ")), None)
-    when = said or f"{datetime.fromisoformat(answer['updated_at']).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}"
-    asked = "" if "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RULING_QUESTION_CAP)} → "
+    updated = answer.get("updated_at")
+    when = said or (f"{datetime.fromisoformat(updated).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}" if updated else "")
+    asked = "" if said is not None or "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RULING_QUESTION_CAP)} → "
     words = " ".join(answer_text(answer).split()) if words_cap is None else flat_clip(answer_text(answer), words_cap)
-    return f"{short_id(answer['id'])} {when} {asked}{words}"
+    return f"{short_id(answer['id'])}{f' {when}' if when else ''} {asked}{words}"
 
 
 def render_answer_line(entry: dict[str, Any]) -> str:
@@ -703,10 +725,110 @@ def remember_first_prompt(evt: BaseHookEvent, text: str) -> bool:
     return repeated
 
 
-def matched_answers(evt: BaseHookEvent, text: str) -> list[dict[str, Any]]:
-    if not text.strip():
+def ccx_match_answers(query: str, repo: Path, pool: int, *, env: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    argv = [
+        "ccx",
+        "code",
+        "match-answers",
+        "--json-session",
+        "--repo",
+        os.fspath(repo),
+        "--corpus-dir",
+        os.fspath(answer_corpus_dir(repo)),
+        "--label",
+        "scope:durable",
+        "-k",
+        str(pool),
+    ]
+    proc_env = os.environ | {"PATH": cc_notes_search_path()} | (env or {})
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            env=proc_env,
+        )
+    except OSError:
         return []
-    return parse_answers(read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
+    timer = threading.Timer(CCX_MATCH_TIMEOUT, proc.kill)
+    timer.start()
+    try:
+        ready_line = proc.stdout.readline()
+        if not ready_line:
+            return []
+        ready = json.loads(ready_line)
+        if not isinstance(ready, dict) or ready.get("type") != "ready":
+            return []
+        proc.stdin.write(json.dumps({"type": "query", "query": query}) + "\n")
+        proc.stdin.flush()
+        proc.stdin.close()
+        result_line = proc.stdout.readline()
+        if not result_line:
+            return []
+        frame = json.loads(result_line)
+    except (OSError, json.JSONDecodeError):
+        return []
+    finally:
+        timer.cancel()
+        with suppress(OSError):
+            proc.stdin.close()
+        proc.stdout.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+    if not isinstance(frame, dict) or frame.get("type") != "result":
+        return []
+    answers = frame.get("answers")
+    if not isinstance(answers, list):
+        return []
+    return [a for a in answers if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"]]
+
+
+def match_answer_pool(
+    evt: BaseHookEvent,
+    text: str,
+    *,
+    repo: str | None = None,
+    limit: int | None = None,
+    timeout: int | None = None,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    query = text[:LLM_INPUT_CAP]
+    if not query.strip():
+        return []
+    if repo is None and limit is None and timeout is None and env is None:
+        raw = read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", query)
+    else:
+        argv = [
+            "cc-notes",
+            "answer",
+            "match",
+            "--json",
+            "--label",
+            "scope:durable",
+            *(("--limit", str(limit)) if limit is not None else ()),
+            *(("--repo", repo) if repo else ()),
+            "--",
+            query,
+        ]
+        raw = evt.ctx.call_cli(argv, timeout=timeout or 10, env=env or {"PATH": cc_notes_search_path()}, throw=False)
+    bm25 = parse_answers(raw)
+    dense = ccx_match_answers(query, target_repo(repo), limit or DEFAULT_MATCH_POOL, env=env)
+    seen: set[str] = set()
+    pooled: list[dict[str, Any]] = []
+    for answer in (*bm25, *dense):
+        aid = answer["id"]
+        if aid in seen:
+            continue
+        seen.add(aid)
+        pooled.append(answer)
+    return pooled
+
+
+def matched_answers(evt: BaseHookEvent, text: str) -> list[dict[str, Any]]:
+    return match_answer_pool(evt, text)
 
 
 def seen_answer_ids(evt: BaseHookEvent) -> set[str]:
