@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A session's promises and delegations survive compaction.** `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` records one in the session's own commitments ledger (labelled `session:<id>`, local, created on first use), and `--field status=done --field answers=<ids>` closes it. After a compaction the restore lists every open row on one line, ahead of the owner's answers, and every root session start names the call.
 
+- **Closing a pull request shows the owner's newest answers that name it.** Before `gh pr close`, every live `from:owner` answer that mentions the pull request as `#N`, `/pull/N` or `PR N` appears newest first with its time. It never blocks the close; it catches a close that overrides one of his decisions, as when a compaction dropped the order to land one.
+
 ### Fixed
 
 - **The compaction restore no longer loses most of what it carries.** Claude Code saves hook context over 10,000 characters to a file and shows the model a 2 KB preview, so a long session's 20 to 40 KB restore reached the model as its first five answers. The restore now goes out in numbered parts of at most 6,000 bytes, one more with each following prompt or tool call, and nothing is cut: each owner answer appears once and whole as `<id> <time> <words>`, the 160-character cut and the 1,200-byte cap on transcript orders are gone, and answers a done commitment settles drop out. Answers the session adds itself now count as recorded in it.
