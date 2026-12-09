@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	bolt "go.etcd.io/bbolt"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
@@ -186,6 +187,35 @@ func (s *Store) managedView(ctx context.Context, read func(*bolt.Tx) error) (err
 	return errors.Join(err, s.CheckRecords(), ctx.Err())
 }
 
+type managedRowWriteWorkKey struct{}
+
+func (s *Store) withManagedExclusive(ctx context.Context, fn func(*bolt.DB) error) (err error) {
+	if err := s.CheckRecords(); err != nil {
+		return err
+	}
+	lock, err := managed.Lock(ctx, s.recordsCommonDir, true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lock.Close(), s.CheckRecords(), ctx.Err()) }()
+	if ready, err := s.reindexReady(); err != nil {
+		return err
+	} else if ready {
+		if err := s.finishReindex(ctx, lock); err != nil {
+			return err
+		}
+	}
+	db, err := s.openManaged(false)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	if err := s.recoverManaged(ctx, db); err != nil {
+		return err
+	}
+	return fn(db)
+}
+
 // ManagedTips selects managed entity refs by prefix from one authority snapshot.
 func (s *Store) ManagedTips(ctx context.Context, prefixes ...string) (map[string]model.SHA, error) {
 	tips := make(map[string]model.SHA)
@@ -225,8 +255,16 @@ func (s *Store) managedTip(ctx context.Context, ref string) (model.SHA, error) {
 	return tip, err
 }
 
+type managedRowJob struct {
+	update   gitcmd.RefUpdate
+	parsed   refs.Ref
+	binding  string
+	snapshot model.Snapshot
+}
+
 func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, snapshots map[model.SHA]model.Snapshot, publications *foldPublicationBatch) ([]queryMetadata, error) {
-	var rows []queryMetadata
+	jobs := make([]managedRowJob, 0, len(updates))
+	names := make([]string, 0, len(updates))
 	for _, update := range updates {
 		parsed, err := refs.Parse(update.Ref)
 		if errors.Is(err, refs.ErrNotCCNotes) {
@@ -238,30 +276,101 @@ func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, sna
 		if update.New == "" {
 			continue
 		}
-		var publication *cachePublication
-		snapshot := snapshots[update.New]
-		if snapshot == nil {
-			snapshot, publication, err = s.loadAt(ctx, update.Ref, update.New)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if snapshot.EntityID() != parsed.ID || snapshot.Meta().Kind != parsed.Kind {
-			return nil, fmt.Errorf("managed projection differs from %s", update.Ref)
-		}
 		source, err := queryMetadataIdentity(ctx, s, parsed.Kind)
 		if err != nil {
 			return nil, err
 		}
-		if work, ok := ctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
-			work.Add(1)
+		snapshot := snapshots[update.New]
+		if snapshot == nil {
+			names = append(names, string(update.New))
 		}
-		rows = append(rows, projectQueryMetadata(source.binding, update.New, snapshot))
-		if publications != nil {
-			publications.add(publication)
+		jobs = append(jobs, managedRowJob{update: update, parsed: parsed, binding: source.binding, snapshot: snapshot})
+	}
+	if len(jobs) == 0 {
+		return nil, nil
+	}
+	rows := make([]queryMetadata, len(jobs))
+	if len(jobs) == 1 || len(names) == 0 {
+		for i, job := range jobs {
+			row, err := s.projectManagedRow(ctx, s, job, nil, publications)
+			if err != nil {
+				return nil, err
+			}
+			rows[i] = row
 		}
+		return rows, nil
+	}
+	cached := s.cache.entries(ctx, names)
+	readers := make([]*Store, min(listConcurrency, len(jobs)))
+	for i := range readers {
+		repo, err := s.openRecordsReader()
+		if err != nil {
+			for _, open := range readers[:i] {
+				_ = open.Repo.ReleaseHeldPacks()
+			}
+			return nil, err
+		}
+		readers[i] = s.Pinned(s.pins)
+		readers[i].Repo = repo
+	}
+	defer func() {
+		for _, reader := range readers {
+			_ = reader.Repo.ReleaseHeldPacks()
+		}
+	}()
+	var next atomic.Int64
+	g, gctx := errgroup.WithContext(ctx)
+	for _, reader := range readers {
+		g.Go(func() error {
+			for idx := next.Add(1) - 1; idx < int64(len(jobs)); idx = next.Add(1) - 1 {
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				row, err := s.projectManagedRow(gctx, reader, jobs[idx], cached, publications)
+				if err != nil {
+					return err
+				}
+				rows[idx] = row
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return rows, nil
+}
+
+func (s *Store) projectManagedRow(ctx context.Context, reader *Store, job managedRowJob, cached map[string]cacheEntry, publications *foldPublicationBatch) (queryMetadata, error) {
+	snapshot := job.snapshot
+	var publication *cachePublication
+	if snapshot == nil && cached != nil {
+		if entry, ok := cached[string(job.update.New)]; ok {
+			if snap, ok := s.cache.getEntry(job.update.New, entry); ok {
+				if err := reader.CheckRecords(); err != nil {
+					return queryMetadata{}, fmt.Errorf("load at %s: %w", job.update.New, err)
+				}
+				snapshot = snap
+			}
+		}
+	}
+	if snapshot == nil {
+		var err error
+		snapshot, publication, err = reader.loadAt(ctx, job.update.Ref, job.update.New)
+		if err != nil {
+			return queryMetadata{}, err
+		}
+	}
+	if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
+		return queryMetadata{}, fmt.Errorf("managed projection differs from %s", job.update.Ref)
+	}
+	if work, ok := ctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
+		work.Add(1)
+	}
+	if publications != nil {
+		publications.add(publication)
+	}
+	return projectQueryMetadata(job.binding, job.update.New, snapshot), nil
 }
 
 // ImportFetchedRef adopts the supplied canonical entity tip into managed authority
@@ -673,6 +782,7 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
 	initialize := cursor == "" && !bytes.HasPrefix(first, prefix)
+	writes, _ := ctx.Value(managedRowWriteWorkKey{}).(*atomic.Int64)
 	batch := make(queryGenerationBatch)
 	for _, update := range intent.Updates {
 		parsed, err := refs.Parse(update.Ref)
@@ -690,6 +800,9 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 			if err := batch.deleteMetadata(tx, binding, parsed.ID); err != nil {
 				return err
 			}
+			if writes != nil {
+				writes.Add(1)
+			}
 		} else if err := tips.Put([]byte(update.Ref), []byte(update.New)); err != nil {
 			return err
 		}
@@ -700,6 +813,9 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 		}
 		if err := batch.replaceMetadata(tx, row); err != nil {
 			return err
+		}
+		if writes != nil {
+			writes.Add(1)
 		}
 	}
 	if err := batch.flush(ctx, tx); err != nil {

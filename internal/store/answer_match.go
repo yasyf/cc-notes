@@ -11,7 +11,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/yasyf/cc-notes/internal/fold"
-	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -178,9 +177,55 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 		return AnswerMatchCorpus{}, err
 	}
 	if !hit {
-		return AnswerMatchCorpus{}, managed.ErrReindex
+		return s.unindexedAnswerMatches(ctx, labels, asked)
 	}
 	return corpus, nil
+}
+
+func (s *Store) unindexedAnswerMatches(ctx context.Context, labels, asked []string) (AnswerMatchCorpus, error) {
+	answers, err := s.ListAnswers(ctx, false, false)
+	if err != nil {
+		return AnswerMatchCorpus{}, err
+	}
+	binding := s.queryMetadataBindingName(model.KindAnswer)
+	unique := make([]string, 0, len(asked))
+	seen := make(map[string]struct{}, len(asked))
+	for _, term := range asked {
+		if _, dup := seen[term]; dup {
+			continue
+		}
+		seen[term] = struct{}{}
+		unique = append(unique, term)
+	}
+	corpus := AnswerMatchCorpus{Postings: make(map[string][]AnswerMatchPosting, len(unique))}
+	for _, answer := range answers {
+		if err := ctx.Err(); err != nil {
+			return AnswerMatchCorpus{}, err
+		}
+		if answer.StaleAt != 0 {
+			continue
+		}
+		matched := true
+		for _, label := range labels {
+			if !slices.Contains(answer.Tags, label) {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		row := projectQueryMetadata(binding, answer.Head, answer)
+		position := len(corpus.Answers)
+		corpus.Answers = append(corpus.Answers, answerMatchRow(row))
+		corpus.TotalTokens += row.AnswerTokenCount
+		for _, term := range unique {
+			if count := row.AnswerTerms[term]; count > 0 {
+				corpus.Postings[term] = append(corpus.Postings[term], AnswerMatchPosting{Row: position, Frequency: count})
+			}
+		}
+	}
+	return corpus, ctx.Err()
 }
 
 // MaterializeAnswerMatches folds only final hits at their captured ranking tips.

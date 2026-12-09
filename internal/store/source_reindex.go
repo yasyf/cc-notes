@@ -23,14 +23,26 @@ import (
 )
 
 var (
-	managedReindexReady  = []byte("replace-ready")
-	managedReindexIntent = []byte("replace-intent")
-	managedReindexBase   = []byte("replace-base")
+	managedReindexReady   = []byte("replace-ready")
+	managedReindexIntent  = []byte("replace-intent")
+	managedReindexBase    = []byte("replace-base")
+	managedReindexSettled = []byte("replace-settled")
 )
 
+type rebuildHookKey struct{}
+
+type rebuildHooks struct {
+	onRebuild  func()
+	afterBuild func()
+	beforeSwap func()
+	afterSwap  func()
+}
+
 type reindexSnapshot struct {
-	entities map[string]model.SHA
-	source   map[string]model.SHA
+	entities      map[string]model.SHA
+	source        map[string]model.SHA
+	authorityHead model.SHA
+	settledActive map[string]uint64
 }
 
 // Reindex explicitly imports current entities and known historical source receipts.
@@ -81,6 +93,10 @@ func (s *Store) ReindexIfMissing(ctx context.Context) (err error) {
 }
 
 func (s *Store) rebuildAuthority(ctx context.Context, policy sourceindex.ImportPolicy) (err error) {
+	hooks, _ := ctx.Value(rebuildHookKey{}).(*rebuildHooks)
+	if hooks != nil && hooks.onRebuild != nil {
+		hooks.onRebuild()
+	}
 	snapshot, finished, err := s.snapshotReindex(ctx)
 	if err != nil || finished {
 		return err
@@ -88,11 +104,22 @@ func (s *Store) rebuildAuthority(ctx context.Context, policy sourceindex.ImportP
 	if err := s.buildReindex(ctx, snapshot, policy); err != nil {
 		return err
 	}
+	if hooks != nil && hooks.afterBuild != nil {
+		hooks.afterBuild()
+	}
 	lock, err := managed.Lock(ctx, s.recordsCommonDir, true)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
+	if hooks != nil && hooks.beforeSwap != nil {
+		hooks.beforeSwap()
+	}
+	defer func() {
+		if hooks != nil && hooks.afterSwap != nil {
+			hooks.afterSwap()
+		}
+	}()
 	return s.swapReindex(ctx, lock)
 }
 
@@ -108,7 +135,11 @@ func (s *Store) snapshotReindex(ctx context.Context) (snapshot reindexSnapshot, 
 		return snapshot, true, s.finishReindex(ctx, lock)
 	}
 	snapshot, err = s.readReindexSnapshot(ctx)
-	return snapshot, false, err
+	if err != nil {
+		return snapshot, false, err
+	}
+	snapshot.authorityHead, snapshot.settledActive = s.readSettledActiveGenerations()
+	return snapshot, false, nil
 }
 
 func (s *Store) readReindexSnapshot(ctx context.Context) (reindexSnapshot, error) {
@@ -284,6 +315,29 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 		if err := root.Put(managedReindexBase, base); err != nil {
 			return err
 		}
+		if oldHead != "" && current.Token == oldHead && snapshot.authorityHead == oldHead && len(snapshot.settledActive) > 0 {
+			generations := tx.Bucket(queryGenerationsBucket)
+			applied := make(map[string]uint64, len(snapshot.settledActive))
+			for atom, gen := range snapshot.settledActive {
+				target := generations.Bucket([]byte(atom))
+				if target == nil || target.Get(queryCurrentRoot) == nil {
+					continue
+				}
+				if err := target.Put(queryActiveRoot, bytes.Clone(target.Get(queryCurrentRoot))); err != nil {
+					return err
+				}
+				applied[atom] = gen
+			}
+			if len(applied) > 0 {
+				settledData, err := json.Marshal(applied)
+				if err != nil {
+					return err
+				}
+				if err := root.Put(managedReindexSettled, settledData); err != nil {
+					return err
+				}
+			}
+		}
 		if len(sourceUpdates) > 0 {
 			before := make([]model.SHA, len(sourceUpdates))
 			for i, update := range sourceUpdates {
@@ -449,7 +503,9 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 		return err
 	}
 	var base, built sourceindex.Revision
+	var builtToken model.SHA
 	var intent managedIntent
+	var settled map[string]uint64
 	staged := false
 	if err := db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
@@ -462,6 +518,12 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 		}
 		if err := json.Unmarshal(data, &base.Token); err != nil {
 			return errors.Join(managed.ErrReindex, err)
+		}
+		builtToken = model.SHA(root.Get(sourceHeadKey))
+		if data := root.Get(managedReindexSettled); data != nil {
+			if err := json.Unmarshal(data, &settled); err != nil {
+				return errors.Join(managed.ErrReindex, err)
+			}
 		}
 		if data := root.Get(managedReindexIntent); data != nil {
 			if err := json.Unmarshal(data, &intent); err != nil {
@@ -508,14 +570,15 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 				intent.Before = append(intent.Before, update.Old)
 			}
 		}
-		if err := s.preserveActiveQueryGenerations(ctx, tx); err != nil {
+		sameBase := builtToken != "" && builtToken == base.Token
+		if err := s.preserveActiveQueryGenerations(ctx, tx, settled, sameBase); err != nil {
 			return err
 		}
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
-		if err := root.Delete(managedReindexBase); err != nil || head == base.Token {
+		if err := errors.Join(root.Delete(managedReindexBase), root.Delete(managedReindexSettled)); err != nil || head == base.Token {
 			return err
 		}
 		if len(intent.Updates) == 0 {

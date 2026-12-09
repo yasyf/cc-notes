@@ -250,101 +250,122 @@ func (q queryMetadataSource) walk(tx *bolt.Tx, index, prefix []byte, includeDele
 }
 
 func readIndexedQuery[T any](ctx context.Context, q queryMetadataSource, read func(*bolt.Tx, queryMetadataSource) (T, error)) (value T, hit bool, err error) {
-	activate := false
-	run := func(tx *bolt.Tx, writable bool) error {
-		if queryMetadataBinding(tx, q.binding) != nil {
+	for {
+		activate := false
+		needRebuild := false
+		run := func(tx *bolt.Tx, writable bool) error {
+			if queryMetadataBinding(tx, q.binding) != nil {
+				if err := validateQueryMetadataBinding(tx, q); err != nil {
+					return err
+				}
+			}
+			state, err := q.answerSourceState(tx)
+			if err != nil {
+				return err
+			}
+			switch state {
+			case answerSourceMissingBinding:
+				if !q.skipSourceSync {
+					needRebuild = true
+				}
+				return nil
+			case answerSourceStale:
+				if q.skipSourceSync {
+					return nil
+				}
+				if !writable {
+					activate = true
+					return nil
+				}
+				if err := q.synchronizeSource(ctx, tx); err != nil {
+					return err
+				}
+			}
 			if err := validateQueryMetadataBinding(tx, q); err != nil {
 				return err
 			}
-		}
-		synchronized, err := q.synchronizeSource(ctx, tx, writable)
-		if err != nil {
-			return err
-		}
-		if !synchronized {
-			activate = true
-			return nil
-		}
-		if err := validateQueryMetadataBinding(tx, q); err != nil {
-			return err
-		}
-		bucket := queryGenerationBinding(tx, q.binding)
-		if bucket == nil {
-			if queryMetadataBinding(tx, q.binding) != nil {
-				return managed.ErrReindex
+			bucket := queryGenerationBinding(tx, q.binding)
+			if bucket == nil {
+				if queryMetadataBinding(tx, q.binding) != nil {
+					return managed.ErrReindex
+				}
+				if q.pinned && len(q.tips) != 0 {
+					return nil
+				}
+				var readErr error
+				value, readErr = read(tx, q)
+				hit = readErr == nil
+				return readErr
 			}
-			if q.pinned && len(q.tips) != 0 {
+			current, err := readQueryGeneration(bucket, queryCurrentRoot)
+			if err != nil {
+				return err
+			}
+			active, err := readQueryGeneration(bucket, queryActiveRoot)
+			if err != nil {
+				return err
+			}
+			selected := q
+			if q.pinned {
+				captured := active
+				if bucket.Get(queryActiveRoot) == nil {
+					captured = current
+				}
+				var matches bool
+				selected, matches, err = q.retainedAt(ctx, tx, captured)
+				if err == nil && !matches && captured != current {
+					selected, matches, err = q.retainedAt(ctx, tx, current)
+				}
+				if err != nil || !matches {
+					return err
+				}
+			}
+			advance := (!q.pinned && active != current) || bucket.Get(queryActiveRoot) == nil
+			if advance && !writable {
+				activate = true
 				return nil
 			}
-			var readErr error
-			value, readErr = read(tx, q)
-			hit = readErr == nil
-			return readErr
-		}
-		current, err := readQueryGeneration(bucket, queryCurrentRoot)
-		if err != nil {
-			return err
-		}
-		active, err := readQueryGeneration(bucket, queryActiveRoot)
-		if err != nil {
-			return err
-		}
-		selected := q
-		if q.pinned {
-			captured := active
-			if bucket.Get(queryActiveRoot) == nil {
-				captured = current
-			}
-			var matches bool
-			selected, matches, err = q.retainedAt(ctx, tx, captured)
-			if err == nil && !matches && captured != current {
-				selected, matches, err = q.retainedAt(ctx, tx, current)
-			}
-			if err != nil || !matches {
+			value, err = read(tx, selected)
+			if err != nil {
 				return err
 			}
-		}
-		advance := (!q.pinned && active != current) || bucket.Get(queryActiveRoot) == nil
-		if advance && !writable {
-			activate = true
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if advance {
+				if err := bucket.Put(queryActiveRoot, bucket.Get(queryCurrentRoot)); err != nil {
+					return err
+				}
+			}
+			hit = true
 			return nil
 		}
-		value, err = read(tx, selected)
-		if err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if advance {
-			if err := bucket.Put(queryActiveRoot, bucket.Get(queryCurrentRoot)); err != nil {
-				return err
+		err = q.store.managedView(ctx, func(tx *bolt.Tx) error { return run(tx, false) })
+		if err == nil && needRebuild {
+			var rebuilt bool
+			rebuilt, err = q.rebuildMissingBinding(ctx)
+			if err == nil && rebuilt {
+				continue
 			}
 		}
-		hit = true
-		return nil
-	}
-	err = q.store.managedView(ctx, func(tx *bolt.Tx) error { return run(tx, false) })
-	if err == nil && activate {
-		lock, lockErr := managed.Lock(ctx, q.store.recordsCommonDir, true)
-		if lockErr != nil {
-			return value, false, lockErr
+		if err == nil && activate {
+			err = q.store.withManagedExclusive(ctx, func(db *bolt.DB) error {
+				return db.Update(func(tx *bolt.Tx) error { return run(tx, true) })
+			})
+			if err == nil && needRebuild {
+				var rebuilt bool
+				rebuilt, err = q.rebuildMissingBinding(ctx)
+				if err == nil && rebuilt {
+					continue
+				}
+			}
 		}
-		db, openErr := q.store.openManaged(false)
-		if openErr != nil {
-			return value, false, errors.Join(openErr, lock.Close())
+		if err != nil {
+			var empty T
+			return empty, false, err
 		}
-		err = q.store.recoverManaged(ctx, db)
-		if err == nil {
-			err = db.Update(func(tx *bolt.Tx) error { return run(tx, true) })
-		}
-		err = errors.Join(err, db.Close(), lock.Close(), q.store.CheckRecords(), ctx.Err())
+		return value, hit, nil
 	}
-	if err != nil {
-		var empty T
-		return empty, false, err
-	}
-	return value, hit, nil
 }
 
 func (s *Store) validateManagedQueryGenerations(tx *bolt.Tx, updates []gitcmd.RefUpdate) error {

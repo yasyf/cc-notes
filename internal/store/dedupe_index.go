@@ -37,6 +37,7 @@ func indexedDuplicateList[S model.Snapshot](ctx context.Context, s *Store, kind 
 	if err != nil {
 		return nil, false, err
 	}
+	source.skipSourceSync = true
 	entries, hit, err := readIndexedQuery(ctx, source, func(tx *bolt.Tx, source queryMetadataSource) ([]tipEntry, error) {
 		var entries []tipEntry
 		err := source.walk(tx, queryMetadataDuplicatesBucket, queryMetadataLabelPrefix(kind, fingerprint), false, func(row queryMetadata) bool {

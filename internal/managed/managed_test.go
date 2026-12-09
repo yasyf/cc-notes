@@ -144,3 +144,34 @@ func TestAwaitRebuildWaitsOutTheRunningRebuild(t *testing.T) {
 		t.Fatalf("AwaitRebuild after the rebuild finished: %v", err)
 	}
 }
+
+func TestTryLockRebuildReturnsNilWhenHeld(t *testing.T) {
+	dir := t.TempDir()
+	held, err := TryLockRebuild(dir)
+	if err != nil || held == nil {
+		t.Fatalf("TryLockRebuild on a free lock=%v, %v", held, err)
+	}
+	if other, err := TryLockRebuild(dir); err != nil || other != nil {
+		t.Fatalf("TryLockRebuild behind TryLockRebuild=%v, %v; want nil, nil", other, err)
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	running, err := LockRebuild(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := TryLockRebuild(dir); err != nil || other != nil {
+		t.Fatalf("TryLockRebuild behind LockRebuild=%v, %v; want nil, nil", other, err)
+	}
+	if err := running.Close(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := TryLockRebuild(dir)
+	if err != nil || after == nil {
+		t.Fatalf("TryLockRebuild after release=%v, %v", after, err)
+	}
+	if err := after.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
