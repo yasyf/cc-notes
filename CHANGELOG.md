@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Sessions outside a git repository can surface relayed answers and opt out of the `SessionStart` ledger note.**
+  - `HOOKS_CCN_REPOS`: `os.pathsep`-separated absolute repository paths that the relay hook matches against concurrently, pooling deduplicated durable answers into its single pick and including `--repo <path>` in the warning header.
+  - `HOOKS_CCN_LEDGER_NOTE`: set to `off` to suppress the `SessionStart` commitment-ledger reminder; any other value or unset keeps the existing note.
+  - The relay also reads `$(cat <path>)` arguments from an earlier heredoc writing `<path>` in the same command when present or from the file on disk (applying the existing JSON string extraction when the text starts with `{`), while other `$(...)` forms stay skipped.
+
 - **A session's promises and delegations survive compaction.** `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` records one in the session's own commitments ledger (labelled `session:<id>`, local, created on first use), and `--field status=done --field answers=<ids>` closes it. After a compaction the restore lists every open row on one line, ahead of the owner's answers, and every root session start names the call.
 
 - **Closing a pull request shows the owner's newest answers that name it.** Before `gh pr close`, every live `from:owner` answer that mentions the pull request as `#N`, `/pull/N` or `PR N` appears newest first with its time. It never blocks the close, and it catches only answers that name the pull request; an answer that decided it without naming it, such as a tap on a card, is not shown.
