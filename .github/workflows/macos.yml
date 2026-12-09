@@ -1,0 +1,76 @@
+name: macOS
+
+# The macOS helper leg (the darwin file set, FUSE-T and the signed helper) runs
+# on demand and once a month, not weekly: Run workflow, a PR carrying the
+# `macos` label (adding that label starts it, each push to that PR reruns it,
+# other labels start nothing), and the first Monday of each month. A release
+# still builds and signs the helper on macOS every time.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  # Days 1-7; the monthly job lets only the Monday through. Cron ORs a
+  # day-of-month with a day-of-week, so "1-7 * 1" would fire every Monday.
+  schedule:
+    - cron: "17 9 1-7 * *"
+
+permissions:
+  contents: read
+
+jobs:
+  monthly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      run: ${{ steps.day.outputs.run }}
+    steps:
+      - id: day
+        run: |
+          if [ "$(date -u +%u)" = 1 ]; then run=true; else run=false; fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  helper:
+    needs: monthly
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
+      || needs.monthly.outputs.run == 'true'
+      || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos')
+          && (github.event.action != 'labeled' || github.event.label.name == 'macos'))) }}
+    concurrency:
+      group: macos-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+      cancel-in-progress: true
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - name: Install FUSE-T headers
+        run: brew install macos-fuse-t/cask/fuse-t
+      - name: Build the dedicated signed-helper target
+        run: CGO_ENABLED=1 go build -tags fuse ./cmd/cc-notes-helper
+      # The home-discipline pins scan the host's file set, so every _darwin.go
+      # file is invisible to the ubuntu test job.
+      - name: Home-discipline contract over the darwin file set
+        run: ./scripts/test.sh -race -count=1 ./internal/homeguard
+      - name: Guardian protocol, delayed drains, and active race detection
+        run: ./scripts/test.sh -race -count=1 -v ./internal/gitguard
+      - name: Native reference generations and rapid query authority
+        env:
+          CCN_REQUIRE_NATIVE_REF_COUNTER: "1"
+        run: ./scripts/test.sh -race -count=1 -v -run '^Test(Reference|Query|Settled)' ./internal/gitobj ./internal/store
+      - name: Native answer corpus snapshots and payload costs
+        run: ./scripts/test.sh -race -count=1 -v -run '^TestAnswerCorpus' ./internal/store ./notes
+      # These packages build only for darwin, so the ubuntu suite never runs
+      # them; this leg is their only cover.
+      - name: Darwin-only packages
+        run: ./scripts/test.sh -race -count=1 ./cmd/cc-notes-helper-package ./internal/fusefs ./internal/helperapp ./internal/helperclient ./internal/helperdeployment ./internal/helperpackage
+      - name: Prove the ordinary CLI has no FuseKit child dispatcher
+        run: |
+          CGO_ENABLED=0 go build -o /tmp/cc-notes ./cmd/cc-notes
+          strings -a /tmp/cc-notes > /tmp/cc-notes.strings
+          if grep -E -- '--fusekit-(broker-child|catalog-worker-v1|daemon-socket|source-driver-v1|source-observer-child|source-task-child)' /tmp/cc-notes.strings; then
+            echo "::error::ordinary cc-notes CLI still embeds a FuseKit child mode"
+            exit 1
+          fi
