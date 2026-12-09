@@ -76,7 +76,9 @@ def relayed_text(evt: BaseHookEvent) -> str:
                 for q in evt.input.raw.get("questions", [])
             )
     if call := evt.command.call("ccu"):
-        said = max((arg for arg in call.args[2:] if not arg.startswith(("-", "$("))), key=len, default="")
+        if any(arg.startswith("$(") for arg in call.args[2:]):
+            return ""
+        said = max((arg for arg in call.args[2:] if not arg.startswith("-")), key=len, default="")
         return " ".join(doc_strings(json.loads(said))) if said.startswith("{") else said
     call = evt.command.call("cc-present")
     if call.args[1] == "-":
@@ -133,7 +135,7 @@ def relayed_text(evt: BaseHookEvent) -> str:
             command='ccu decide ask-7 \'{"title": "Slower?", "blocks": []}\' --apart',
             commands={f"{MATCH_ARGV} Slower?": SLOWER_RULING},
         ): Warn(pattern=SLOWER_FIRES),
-        Input(command='ccu task ask-7 "$(cat brief.md)"', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(command='ccu task ask-7 "$(cat brief.md)" --role research', commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
         Input(command='ccu steer drive-a "keep going"', commands={"cc-notes answer match": "[]"}): Allow(),
         Input(command="ccu status drive-a", commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
     },

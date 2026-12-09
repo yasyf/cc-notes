@@ -29,8 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A coordinator's `ccu decide` card and `ccu task` brief get the same
   answers.** The relay now reads the brief or the card's text, skipping
   trailing options such as `--role` or `--apart` and the doc's JSON keys, so a
-  card or brief that reverses one of his rulings shows it first. A brief passed
-  as `"$(cat file)"` is skipped.
+  card or brief that reverses one of his rulings shows it first. A command
+  that passes any operand as `"$(cat file)"` is skipped, since the text the
+  owner would read is not on the command line.
 
 ### Removed
 - **Dispatches and messages are no longer refused over a durable answer.**
