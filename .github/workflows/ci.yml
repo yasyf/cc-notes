@@ -218,7 +218,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
-          ruby -ryaml -rjson -e 'workflow = YAML.load_file(ARGV[0]); job = workflow.fetch("jobs").fetch("sync-plugin-version"); File.write(ARGV[1], job.fetch("steps").find { |step| step["name"] == "Sync plugin.json version to the released tag" }.fetch("run")); File.write(ARGV[2], JSON.generate(workflow))' \
+          ruby -ryaml -rjson -e 'workflow = YAML.load_file(ARGV[0]); job = workflow.fetch("jobs").fetch("publish"); File.write(ARGV[1], job.fetch("steps").find { |step| step["name"] == "Sync plugin.json version to the released tag" }.fetch("run")); File.write(ARGV[2], JSON.generate(workflow))' \
             .github/workflows/release.yml "$RUNNER_TEMP/sync-plugin.sh" "$RUNNER_TEMP/release-workflow.json"
           SYNC_PLUGIN_SCRIPT="$RUNNER_TEMP/sync-plugin.sh" \
           RELEASE_WORKFLOW_JSON="$RUNNER_TEMP/release-workflow.json" \

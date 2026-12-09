@@ -22,7 +22,7 @@ func TestReleaseUsesPinnedReusableFixedHelperWorkflow(t *testing.T) {
 		"project_dir: helper-app",
 		"scheme: CCNotesHelper",
 		"bundle_id: com.yasyf.cc-notes.helper",
-		"marketing_version: ${{ needs.version.outputs.marketing }}",
+		"marketing_version: ${{ needs.tag.outputs.marketing }}",
 		"assert_script: .github/scripts/assert-helper-app.sh",
 		"prebuild_brew_packages: macos-fuse-t/cask/fuse-t",
 		"prebuild_script: helper-app/prepare-release.sh",
@@ -77,16 +77,16 @@ func TestReleasePublishesOnlyOneCompleteCallerOwnedDraft(t *testing.T) {
 	workflow := filepath.Join("..", "..", ".github", "workflows", "release.yml")
 	assertFileContains(
 		t, workflow,
-		"needs: [pure, smoke-linux, smoke-macos, sign-darwin, helper-app]",
+		"needs: [build, sign-darwin, helper-app]",
 		// Every darwin CLI asset reaches the release Developer ID signed, and
-		// only through sign-darwin — pure's unsigned darwin build is never
+		// only through sign-darwin — build's unsigned darwin binary is never
 		// downloaded by the release job.
 		"pattern: cc-notes_linux_*",
 		"pattern: cc-notes-signed_darwin_*",
 		"MACOS_CODESIGN_IDENTIFIER: com.yasyf.cc-notes.cli",
-		`bash "$MACOS_CODESIGN_SCRIPT" "$binary" "darwin_${{ matrix.goarch }}"`,
+		`bash "$MACOS_CODESIGN_SCRIPT" "$binary" "darwin_${goarch}"`,
 		`test "${#cli_assets[@]}" = 4`,
-		"  bump-formula:\n    runs-on: ubuntu-latest\n    needs: [release, helper-app]",
+		"  publish:\n    runs-on: ubuntu-latest\n    needs: [release, helper-app]",
 		"name: ${{ needs.helper-app.outputs.artifact_name }}",
 		`mv "$checksums" dist/SHA256SUMS.txt`,
 		`cat dist/SHA256SUMS.txt`,
@@ -98,7 +98,7 @@ func TestReleasePublishesOnlyOneCompleteCallerOwnedDraft(t *testing.T) {
 		`release-id: ${{ steps.stage-release.outputs.release-id }}`,
 		"make-latest: false",
 		"monotonic-file: Formula/cc-notes.rb",
-		"  promote-latest:\n    needs: [release, helper-app, bump-formula, sync-plugin-version]",
+		"  promote-latest:\n    needs: [release, helper-app, publish]",
 		"      group: cc-notes-stable-promotion\n      queue: max\n      cancel-in-progress: false",
 		"RELEASE_ID: ${{ needs.release.outputs.release-id }}",
 		"run: python3 scripts/promote_latest.py",

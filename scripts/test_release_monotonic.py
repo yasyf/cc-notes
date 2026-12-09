@@ -265,7 +265,7 @@ class LatestReleaseTests(unittest.TestCase):
         self.assertEqual(promotion["concurrency"], {
             "group": "cc-notes-stable-promotion", "queue": "max", "cancel-in-progress": False,
         })
-        self.assertEqual(set(promotion["needs"]), {"release", "helper-app", "bump-formula", "sync-plugin-version"})
+        self.assertEqual(set(promotion["needs"]), {"release", "helper-app", "publish"})
         self.assertEqual(promotion["if"], "${{ !contains(github.ref_name, '-') }}")
         publication = next(step for step in jobs["release"]["steps"] if "publish-draft-release@" in step.get("uses", ""))
         self.assertIs(publication["with"]["make-latest"], False)
