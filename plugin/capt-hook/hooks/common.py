@@ -15,6 +15,7 @@ from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from captain_hook import BaseHookEvent, CommandLine, CustomCondition, SessionSlot
 from captain_hook.session import state_root
@@ -38,6 +39,9 @@ LLM_INPUT_CAP = 6000
 COMPACT_DIGEST_BUDGET = 1200
 COMPACT_OWNER_ORDERS_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
+RULING_QUESTION_CAP = 160
+RULING_WORDS_CAP = 240
+PACIFIC = ZoneInfo("America/Los_Angeles")
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
 AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
@@ -590,6 +594,14 @@ def answer_line(answer: dict[str, Any]) -> str:
     return f"{short_id(answer.get('id', ''))} {answer_question(answer)} → {answer_text(answer)}"
 
 
+def ruling_line(answer: dict[str, Any]) -> str:
+    body = answer.get("body", "")
+    said = next((line.removeprefix("Time: ") for line in body.split("\n") if line.startswith("Time: ")), None)
+    when = said or f"{datetime.fromisoformat(answer['updated_at']).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}"
+    asked = "" if "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RULING_QUESTION_CAP)} → "
+    return f"{short_id(answer['id'])} {when} {asked}{flat_clip(answer_text(answer), RULING_WORDS_CAP)}"
+
+
 def render_answer_line(entry: dict[str, Any]) -> str:
     answer = entry.get("answer", {})
     line = answer_line(answer)
@@ -685,8 +697,11 @@ def remember_first_prompt(evt: BaseHookEvent, text: str) -> bool:
     return repeated
 
 
-def matched_answers(evt: BaseHookEvent, text: str) -> list[dict[str, Any]]:
-    return parse_answers(read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", text[:LLM_INPUT_CAP])) if text.strip() else []
+def matched_answers(evt: BaseHookEvent, text: str, *, nearest: bool = False) -> list[dict[str, Any]]:
+    if not text.strip():
+        return []
+    reach = ["--nearest"] if nearest else []
+    return parse_answers(read_answers(evt, "answer", "match", "--json", *reach, "--label", "scope:durable", "--", text[:LLM_INPUT_CAP]))
 
 
 def seen_answer_ids(evt: BaseHookEvent) -> set[str]:
@@ -700,6 +715,12 @@ def unseen_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> list[di
 
 def remember_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> list[str]:
     return remember_answer_lines(evt, {a["id"]: answer_line(a) for a in answers})
+
+
+def keep_session_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> None:
+    with evt.ctx.s[SessionAnswers].mutate() as state:
+        state.lines.update({a["id"]: answer_line(a) for a in answers})
+        state.owners.update(dict.fromkeys((a["id"] for a in answers), agent_key(evt)))
 
 
 def remember_answer_lines(evt: BaseHookEvent, lines: dict[str, str]) -> list[str]:
