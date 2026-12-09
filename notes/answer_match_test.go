@@ -26,10 +26,11 @@ func createAnswers(t *testing.T, c *notes.Client, specs ...notes.NoteSpec) []mod
 
 func TestMatchAnswersRareWordOutranksCommonWords(t *testing.T) {
 	c, _ := newClient(t)
-	specs := []notes.NoteSpec{
-		{Title: "Common match", Body: "deploy service cache", Tags: []string{"scope:durable"}},
-		{Title: "Rare match", Body: "nebula edge note", Tags: []string{"scope:durable"}},
-	}
+	specs := make([]notes.NoteSpec, 0, 6)
+	specs = append(specs,
+		notes.NoteSpec{Title: "Common match", Body: "deploy service cache", Tags: []string{"scope:durable"}},
+		notes.NoteSpec{Title: "Rare match", Body: "nebula edge note", Tags: []string{"scope:durable"}},
+	)
 	for i := range 4 {
 		specs = append(specs, notes.NoteSpec{
 			Title: fmt.Sprintf("Filler %d", i),
@@ -101,9 +102,9 @@ func TestMatchAnswersMatchLabelCountsAsAnswerWords(t *testing.T) {
 func TestMatchAnswersDeterministicOrder(t *testing.T) {
 	c, _ := newClient(t)
 	createAnswers(t, c,
-		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
-		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
-		notes.NoteSpec{Title: "Same", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Same one", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Same two", Body: "shared signal token"},
+		notes.NoteSpec{Title: "Same six", Body: "shared signal token"},
 		notes.NoteSpec{Title: "Other", Body: "unrelated words"},
 	)
 

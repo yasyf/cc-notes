@@ -28,7 +28,7 @@ func statusDecodeFixture(kind model.Kind) queryMetadata {
 		UpdatedTime:      time.Unix(17, 29).UTC(),
 		AnswerTokenCount: 2,
 		AnswerTerms:      map[string]int{"question": 1, "body": 1},
-		TextDigest: "digest", DuplicateContent: "fingerprint", Priority: 2,
+		TextDigest:       "digest", DuplicateContent: "fingerprint", Priority: 2,
 		Parent: "parent", RunTasks: []model.EntityID{"run-task"},
 	}
 }
