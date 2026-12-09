@@ -306,6 +306,27 @@ func TestAnswerFeedDirectRefDeleteAndDeduplication(t *testing.T) {
 	}
 }
 
+func TestAnswerFeedReimportOfCurrentTipAppendsNothing(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	labels := []string{"scope:durable", "program:test"}
+	a := corpusAnswer(t, s, "alpha", "body a", labels, nil)
+	_, cursor, _, err := s.AnswerChanges(ctx, "", "", labels, AnswerFeedCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ImportFetchedRef(ctx, answerRef(a.ID), a.Head); err != nil {
+		t.Fatal(err)
+	}
+	changes, next, reset, err := s.AnswerChanges(ctx, "", "", labels, cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reset || next != cursor || len(changes) != 0 {
+		t.Fatalf("re-import of the current tip = reset:%t next:%+v changes:%+v; want nothing past %+v", reset, next, changes, cursor)
+	}
+}
+
 func TestAnswerFeedStaleBindingCatchUpViaSynchronizeSource(t *testing.T) {
 	s := initStore(t)
 	ctx := t.Context()

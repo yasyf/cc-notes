@@ -200,6 +200,9 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 		if err != nil {
 			return err
 		}
+		if after.Number == before.Number {
+			continue
+		}
 		if err := writeAnswerFeed(queryMetadataBinding(tx, binding), delta.answerFeed, before.Number, after.Number); err != nil {
 			return err
 		}
