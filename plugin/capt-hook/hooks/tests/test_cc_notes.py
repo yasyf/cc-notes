@@ -27,6 +27,7 @@ Run with the same toolchain the inline tests use::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -6611,12 +6612,29 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     check("precompact cc: pending state cleared after summary scan", not check_condition(PendingCompactEntities(), cc_prompt))
 
 
+def _prompt_id(text: str) -> str:
+    return f"prompt-{hashlib.sha1(text.encode()).hexdigest()[:12]}"
+
+
+def _typed_row(text: str) -> dict:
+    return {
+        "type": "user",
+        "uuid": f"u-{_prompt_id(text)}",
+        "promptId": _prompt_id(text),
+        "promptSource": "typed",
+        "message": {"role": "user", "content": text},
+    }
+
+
 def _chat_order_event(
     monkeypatch,
     tmp_path,
     prompt: str,
     *,
+    event: str = "UserPromptSubmit",
     transcript=None,
+    typed: tuple[str, ...] = (),
+    prompt_id: str | None = None,
     agent_id: str | None = None,
     decide_fn=None,
     retrieval_text: str | BaseException = "",
@@ -6624,7 +6642,11 @@ def _chat_order_event(
     added_ids: tuple[str, ...] = ("ord0001aaaa",),
     branch: str = "feat/x\n",
 ):
-    evt = mock_event("UserPromptSubmit", prompt=prompt, transcript=transcript, session_dir=tmp_path)
+    if transcript is None:
+        transcript = fixture_session([_typed_row(text) for text in (*typed, prompt) if text])
+    evt = mock_event(event, prompt=prompt, command="git status", transcript=transcript, session_dir=tmp_path)
+    if event == "UserPromptSubmit":
+        evt._raw["prompt_id"] = prompt_id or _prompt_id(prompt)
     if agent_id:
         evt._raw["agent_id"] = agent_id
     calls: list[list[str]] = []
@@ -6674,6 +6696,7 @@ def test_stage_chat_orders_foreground(monkeypatch, tmp_path) -> None:
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-fg")
     with reqenv.use_request(overrides):
         evt = mock_event("UserPromptSubmit", prompt="ship all of those fixes and merge them", session_dir=tmp_path)
+        evt._raw["prompt_id"] = "prompt-fg"
         evt.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
         monkeypatch.setattr(evt.ctx, "decide", _llm_boom)
         monkeypatch.setattr(evt.ctx, "call_cli", no_cli)
@@ -6681,10 +6704,11 @@ def test_stage_chat_orders_foreground(monkeypatch, tmp_path) -> None:
         check("stage foreground: returns None", stage_chat_orders(evt) is None)
         state = evt.ctx.s.load(ChatOrderState)
         check(
-            "stage foreground: stages candidate text and timestamp",
+            "stage foreground: stages candidate text, timestamp and prompt id",
             state.seen_prompt
             and len(state.pending) == 1
             and state.pending[0].text == "ship all of those fixes and merge them"
+            and state.pending[0].prompt_id == "prompt-fg"
             and datetime.fromisoformat(state.pending[0].at).tzinfo is not None,
             repr(state),
         )
@@ -6821,7 +6845,9 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
         evt1, _ = _chat_order_event(monkeypatch, dropped_dir, "never force push to main")
         check("dropped run: prompt 1 foreground stages", stage_chat_orders(evt1) is None and len(evt1.ctx.s.load(ChatOrderState).pending) == 1)
 
-        evt2, calls2 = _chat_order_event(monkeypatch, dropped_dir, "merge once green", added_ids=("drp0001aaaa", "drp0002bbbb"))
+        evt2, calls2 = _chat_order_event(
+            monkeypatch, dropped_dir, "merge once green", typed=("never force push to main",), added_ids=("drp0001aaaa", "drp0002bbbb")
+        )
         check("dropped run: prompt 2 foreground appends", stage_chat_orders(evt2) is None and len(evt2.ctx.s.load(ChatOrderState).pending) == 2)
         check("dropped run: prompt 2 background returns None", record_chat_orders(evt2) is None)
         check("dropped run: drains both staged candidates", evt2.ctx.s.load(ChatOrderState).pending == [])
@@ -6849,7 +6875,10 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
                 raise RuntimeError("background dropped mid-batch")
             return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
 
-        bg1, bg1_calls = _chat_order_event(monkeypatch, partial_dir, "", decide_fn=fail_second, added_ids=("prt0001aaaa",))
+        partial_typed = ("keep compact.py untouched", "stage notices through deferred")
+        bg1, bg1_calls = _chat_order_event(
+            monkeypatch, partial_dir, "", typed=partial_typed, decide_fn=fail_second, added_ids=("prt0001aaaa",)
+        )
         raised = False
         try:
             record_chat_orders(bg1)
@@ -6866,7 +6895,7 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
         check("mid-run abort: defers notice for handled candidate", partial_notice is not None and "`prt0001`" in partial_notice.message, repr(partial_notice))
         check("mid-run abort: recorded first candidate only", len([c for c in bg1_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(bg1_calls))
 
-        bg2, bg2_calls = _chat_order_event(monkeypatch, partial_dir, "", added_ids=("prt0002bbbb",))
+        bg2, bg2_calls = _chat_order_event(monkeypatch, partial_dir, "", typed=partial_typed, added_ids=("prt0002bbbb",))
         check("mid-run recovery: next run handles remaining candidate", record_chat_orders(bg2) is None and bg2.ctx.s.load(ChatOrderState).pending == [])
         recovery_notice = float_deferred_notices(bg2)
         check("mid-run recovery: floats notice for second candidate only", recovery_notice is not None and "`prt0002`" in recovery_notice.message and "`prt0001`" not in recovery_notice.message, repr(recovery_notice))
@@ -6884,7 +6913,12 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
     start_barrier = threading.Barrier(2)
 
     def make_locked_evt():
-        evt = mock_event("UserPromptSubmit", prompt="", session_dir=lock_dir)
+        evt = mock_event(
+            "UserPromptSubmit",
+            prompt="",
+            transcript=fixture_session([_typed_row("never push directly to main")]),
+            session_dir=lock_dir,
+        )
 
         def slow_decide(state, questions, **_kwargs):
             nonlocal decide_count
@@ -6902,6 +6936,7 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
             return None
 
         monkeypatch.setattr(evt.ctx, "decide", slow_decide)
+        monkeypatch.setattr(evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text=""))
         monkeypatch.setattr(evt.ctx, "call_cli", locked_cli)
         monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): "feat/x\n"}))
         return evt
@@ -7027,10 +7062,19 @@ def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
             record_chat_orders(stale_evt)
         except EvidenceIncomplete:
             stale_raised = True
-        check("stale lease: background propagates EvidenceIncomplete from queued scan", stale_raised)
-        check("stale lease: already-staged foreground candidate still recorded and drained", stale_evt.ctx.s.load(ChatOrderState).pending == [] and len([c for c in stale_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(stale_calls))
-        stale_notice = float_deferred_notices(stale_evt)
-        check("stale lease: deferred notice for staged candidate still floats", stale_notice is not None and "`stl0001`" in stale_notice.message, repr(stale_notice))
+        check("stale lease: background propagates EvidenceIncomplete from the transcript read", stale_raised)
+        check(
+            "stale lease: staged candidate stays pending and unrecorded while its prompt's origin is unreadable",
+            len(stale_evt.ctx.s.load(ChatOrderState).pending) == 1 and not stale_calls and float_deferred_notices(stale_evt) is None,
+            repr(stale_calls),
+        )
+        recover_evt, recover_calls = _chat_order_event(
+            monkeypatch, stale_dir, "", typed=("keep the lease safe",), added_ids=("stl0001aaaa",)
+        )
+        check("stale lease recovery: next readable run records the typed candidate", record_chat_orders(recover_evt) is None and recover_evt.ctx.s.load(ChatOrderState).pending == [])
+        stale_notice = float_deferred_notices(recover_evt)
+        check("stale lease recovery: notice floats", stale_notice is not None and "`stl0001`" in stale_notice.message, repr(stale_notice))
+        check("stale lease recovery: adds once", len([c for c in recover_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(recover_calls))
 
 
 def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) -> None:
@@ -7094,7 +7138,9 @@ def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) ->
                     "uuid": "asst-fg-1",
                     "timestamp": "2026-12-05T12:04:00Z",
                     "message": {"role": "assistant", "content": [{"type": "text", "text": "Ready to implement the migration plan?"}]},
-                }
+                },
+                _typed_row("imolenebt"),
+                _typed_row("nonraise it by 2500"),
             ]
         )
         fg_evt, fg_calls = _chat_order_event(
@@ -7221,6 +7267,135 @@ def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) 
         second_res = _run_chat_order_passes(second_evt)
         check("chat bg follow-up prompt: attached owner message records and floats", second_res is not None and "`att0001`" in second_res.message, repr(second_res))
         check("chat bg follow-up prompt: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in second_calls), repr(second_calls))
+
+
+def test_record_chat_orders_keys_on_prompt_origin(monkeypatch, tmp_path) -> None:
+    from captain_hook.transcripts import LazyTranscript, TranscriptPins
+
+    cron_text = "wake-weight-2 live check 4: from the replay dir, run live.py 1796815464 20 and post the before/after to operator."
+    cron_id = "c51eccc9-f067-4290-83cb-33085badbe74"
+    cron_fire = {
+        "type": "system",
+        "subtype": "scheduled_task_fire",
+        "content": "Running scheduled task (Dec 9 6:53am)",
+        "taskId": "fed80181",
+        "timestamp": "2026-12-09T14:53:00.192Z",
+    }
+    cron_row = {
+        "type": "user",
+        "uuid": "7fa6e5d8-bdbc-4b3f-8cf4-5a08bf3f143c",
+        "isMeta": True,
+        "promptId": cron_id,
+        "promptSource": "system",
+        "timestamp": "2026-12-09T14:53:00.212Z",
+        "message": {"role": "user", "content": cron_text},
+    }
+    owner_text = "none of the changes we already agreed on need the eval, stop delaying and do them"
+    owner_id = "b8d54696-3886-479f-a50a-789259607483"
+    owner_row = {
+        "type": "user",
+        "uuid": "owner-35559",
+        "isMeta": False,
+        "promptId": owner_id,
+        "promptSource": "queued",
+        "timestamp": "2026-12-09T08:47:54.568Z",
+        "message": {"role": "user", "content": owner_text},
+    }
+    assistant_row = {
+        "type": "assistant",
+        "uuid": "asst-35555",
+        "timestamp": "2026-12-09T08:47:54.000Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "An agent is timing every change from tonight."}]},
+    }
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-origin")
+    with reqenv.use_request(overrides):
+        cron_dir = tmp_path / "cron"
+        fire, fire_calls = _chat_order_event(
+            monkeypatch, cron_dir, cron_text, transcript=fixture_session([assistant_row]), prompt_id=cron_id, decide_fn=_llm_boom
+        )
+        check("cron fire: foreground stages its prompt id", stage_chat_orders(fire) is None and [i.prompt_id for i in fire.ctx.s.load(ChatOrderState).pending] == [cron_id])
+        check(
+            "cron fire: its own run waits for the row the hooks precede",
+            record_chat_orders(fire) is None and len(fire.ctx.s.load(ChatOrderState).pending) == 1 and not fire_calls,
+            repr(fire_calls),
+        )
+        tool, tool_calls = _chat_order_event(
+            monkeypatch,
+            cron_dir,
+            "",
+            event="PostToolUse",
+            transcript=fixture_session([assistant_row, cron_fire, cron_row]),
+            decide_fn=_llm_boom,
+        )
+        check(
+            "cron fire: a system-origin row drops the stage without a decide or an answer",
+            record_chat_orders(tool) is None and tool.ctx.s.load(ChatOrderState).pending == [] and not tool_calls and float_deferred_notices(tool) is None,
+            repr(tool_calls),
+        )
+
+        owner_dir = tmp_path / "owner"
+        turn, turn_calls = _chat_order_event(
+            monkeypatch, owner_dir, owner_text, transcript=fixture_session([assistant_row]), prompt_id=owner_id
+        )
+        stage_chat_orders(turn)
+        check(
+            "owner turn: its own run waits for the row",
+            record_chat_orders(turn) is None and len(turn.ctx.s.load(ChatOrderState).pending) == 1 and not turn_calls,
+            repr(turn_calls),
+        )
+        owner_tool, owner_calls = _chat_order_event(
+            monkeypatch, owner_dir, "", event="PostToolUse", transcript=fixture_session([assistant_row, owner_row])
+        )
+        check("owner turn: the first tool call after the row records it", record_chat_orders(owner_tool) is None and owner_tool.ctx.s.load(ChatOrderState).pending == [])
+        owner_adds = [c for c in owner_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "owner turn: one from:owner answer, and the queued scan skips the row it came from",
+            len(owner_adds) == 1
+            and "from:owner" in owner_adds[0]
+            and f"--body={owner_text}\nTime: " in "\n".join(owner_adds[0])
+            and not any(c[:3] == ["cc-notes", "answer", "edit"] and "--body" in " ".join(c) for c in owner_calls),
+            repr(owner_calls),
+        )
+        owner_notice = float_deferred_notices(owner_tool)
+        check("owner turn: notice floats", owner_notice is not None and "`ord0001`" in owner_notice.message, repr(owner_notice))
+
+        shared_dir = tmp_path / "shared-turn"
+        relay = 'Another Claude session sent a message: fix-landing is idle'
+        shared, shared_calls = _chat_order_event(
+            monkeypatch,
+            shared_dir,
+            "",
+            event="PostToolUse",
+            transcript=fixture_session(
+                [owner_row, {"type": "user", "uuid": "relay-35629", "promptId": owner_id, "message": {"role": "user", "content": relay}}]
+            ),
+            decide_fn=_llm_boom,
+        )
+        with shared.ctx.s[ChatOrderState].mutate() as state:
+            state.seen_uuids = ["owner-35559"]
+            state.pending = [StagedChatOrder(text=relay, at="2026-12-09T08:48:14+00:00", prompt_id=owner_id)]
+        check(
+            "shared prompt id: a mid-turn row is matched by its own text, not the turn's human row",
+            record_chat_orders(shared) is None and shared.ctx.s.load(ChatOrderState).pending == [] and not shared_calls,
+            repr(shared_calls),
+        )
+
+        blocked_dir = tmp_path / "blocked"
+        blocked, blocked_calls = _chat_order_event(monkeypatch, blocked_dir, "", transcript=fixture_session([assistant_row]), decide_fn=_llm_boom)
+        with blocked.ctx.s[ChatOrderState].mutate() as state:
+            state.pending = [StagedChatOrder(text="ship it", at="2026-12-09T08:00:00+00:00", prompt_id="p-blocked")]
+        check(
+            "earlier prompt whose row never landed: the next prompt's run drops it",
+            record_chat_orders(blocked) is None and blocked.ctx.s.load(ChatOrderState).pending == [] and not blocked_calls,
+            repr(blocked_calls),
+        )
+
+        def unavailable():
+            raise AssertionError("an empty stage must not read the transcript")
+
+        idle, idle_calls = _chat_order_event(monkeypatch, tmp_path / "idle", "", event="PostToolUse", decide_fn=_llm_boom)
+        idle.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
+        check("tool call with nothing staged: returns before the lock and the transcript", record_chat_orders(idle) is None and not idle_calls)
 
 
 def test_unsourced_summary_restrictions_matching() -> None:
@@ -8579,10 +8754,21 @@ def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
     check_detached_build("AskUserQuestion refine_user_answers", spawned, repo, hot_corpus)
 
     spawned.clear()
-    chat_evt = mock_event("UserPromptSubmit", prompt="", transcript=fixture_session([]), session_dir=tmp_path / "chat-build")
+    chat_evt = mock_event(
+        "UserPromptSubmit",
+        prompt="",
+        transcript=fixture_session([_typed_row("always keep the hybrid index warm")]),
+        session_dir=tmp_path / "chat-build",
+    )
     with chat_evt.ctx.s[ChatOrderState].mutate() as st:
         st.seen_prompt = True
-        st.pending = [StagedChatOrder(text="always keep the hybrid index warm", at="2026-12-09T12:00:00+00:00")]
+        st.pending = [
+            StagedChatOrder(
+                text="always keep the hybrid index warm",
+                at="2026-12-09T12:00:00+00:00",
+                prompt_id=_prompt_id("always keep the hybrid index warm"),
+            )
+        ]
     monkeypatch.setattr(chat_evt.ctx, "call_cli", lambda *_a, **_kw: '{"id":"anscht0001"}')
     monkeypatch.setattr(chat_evt.ctx, "git", lambda *_a, **_kw: "feat/x\n")
     monkeypatch.setattr(chat_evt.ctx, "decide", stub_decide({"order": binary(0.95)}))

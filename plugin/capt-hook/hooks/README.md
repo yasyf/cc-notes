@@ -113,7 +113,7 @@ re-weighed later. The session-start float is deterministic orientation, not a fi
 | `ExitPlanMode` (PostToolUse) | the approved plan's text (`planFilePath`, else inline) | (static, no model) the plan text is recorded verbatim as an approved `cc-notes plan`, or edited into the plan this session already holds for that file when the title is unchanged |
 | `Write` / `Edit` / `Bash` writing a `.md` file (`record_written_notes`, PostToolUse, synchronous, root only) | any `.md` path written by `Write` or `Edit`, or any literal absolute or `~` target of `>`, `>>`, or `tee` in a parsed `Bash` command | (static, no model) records unique target paths and the earliest write time in per-session state (`WrittenNotes`) without reading the transcript, for the root session's compaction restore |
 | First root `PostToolUse` while `WrittenNotes.backfilled` is false (`backfill_written_notes`, PostToolUse, `async_=True`, uncapped, root only) | every non-sidechain `AssistantEvent` `ToolUseBlock` in the root transcript whose raw line holds `"tool_use"` and `.md`, scanned once via `tree_lines` (root only, never reading `subagents/` lanes) | (static, no model) unions earlier `.md` write targets into `WrittenNotes`, lowers `started` to the earliest write timestamp, and sets `backfilled = True` so sessions started before the release keep their earlier writes |
-| `UserPromptSubmit` — foreground staging (`stage_chat_orders`) + background classify/record (`record_chat_orders`, `async_=True`, including queued human messages scanned from the transcript since `scanned_count`) | owner chat messages: prompts containing `<channel>`, `<cross-session-message>`, `<task-notification>`, `<teammate-message>`, or `<agent-message>` anywhere are rejected whole; `<system-reminder>` and `<pasted_content>` blocks are stripped; secrets, `Stop hook feedback:`, slash-command expansions (`<command-name>`/`<command-message>`), background-job/agent launch prompts, subagents, and headless sessions are excluded | foreground stages surviving candidates in session state without calling a model, `cc-notes`, or the transcript; the background pass serializes under `ChatOrderLock`, runs `evt.decide` to check whether each candidate orders, permits, or forbids something, records matches verbatim with local time and zone as `from:owner`, `source:chat`, `scope:durable` cc-notes answers (repeats within 10 minutes edit in place) into `SessionAnswers`, removes each candidate only after handling it, and stages the notice through `deferred.defer` for `float_deferred_notices` |
+| `UserPromptSubmit` — foreground staging (`stage_chat_orders`) + background classify/record (`record_chat_orders`, `async_=True` on `UserPromptSubmit` and `PostToolUse`, including queued human messages scanned from the transcript since `scanned_count`) | owner chat messages: prompts containing `<channel>`, `<cross-session-message>`, `<task-notification>`, `<teammate-message>`, or `<agent-message>` anywhere are rejected whole; `<system-reminder>` and `<pasted_content>` blocks are stripped; secrets, `Stop hook feedback:`, slash-command expansions (`<command-name>`/`<command-message>`), background-job/agent launch prompts, subagents, and headless sessions are excluded; a staged prompt records only when its own transcript row, matched on the hook input's `prompt_id` and text, shows a person typed or queued it (`promptSource` `typed` or `queued`, not `isMeta`), so a scheduled-task fire, a cross-session notice, or any other system prompt never records | foreground stages surviving candidates with their `prompt_id` in session state without calling a model, `cc-notes`, or the transcript; Claude Code writes a prompt's row only after its `UserPromptSubmit` hooks return, so the background pass keeps that prompt's candidate staged until a later run reads the row, usually the next `PostToolUse`, which returns at once when nothing is staged; a candidate whose row shows a system origin, or never appears, is dropped without a model call; the pass serializes under `ChatOrderLock`, runs `evt.decide` to check whether each candidate orders, permits, or forbids something, records matches verbatim with local time and zone as `from:owner`, `source:chat`, `scope:durable` cc-notes answers (repeats within 10 minutes edit in place) into `SessionAnswers`, removes each candidate only after handling it, and stages the notice through `deferred.defer` for `float_deferred_notices` |
 
 The internal-write, evidence-archive, and purge-bound-path nudges each speak at most once per
 agent; the plan capture fires
@@ -342,15 +342,22 @@ containing `<channel>`, `<cross-session-message>`, `<task-notification>`, `<team
 or `<agent-message>` whole, strips `<system-reminder>` and `<pasted_content>` blocks, excludes
 `Stop hook feedback:`, slash-command expansions, background-job or agent launch prompts,
 subagents, headless sessions, and secrets, and appends each surviving candidate's text and time to
-a durable stage in session state. The `async_=True` background pass (`record_chat_orders`) holds
-a session-scoped lock (`ChatOrderLock`) so overlapping runs never double-record, drains staged
-candidates and scans queued human messages (`queued_command` attachments and
-`prompt_source="queued"` user events from `scanned_count`), classifies each via `evt.decide`,
-records matches verbatim with local time and zone under `from:owner`, `source:chat`,
-`scope:durable` into `SessionAnswers` (editing repeats within 10 minutes in place), removes each
-candidate from the stage only after handling it so a dropped background run leaves its candidates
-for the next prompt, and stages the recorded/updated notice through `deferred.defer` for
-`float_deferred_notices`.
+a durable stage in session state with the hook input's `prompt_id`. A prompt counts as the owner's
+only when a person typed or queued it: the background pass finds the candidate's own transcript row
+(same `prompt_id`, same text) and keeps it only when that row's `promptSource` is `typed` or `queued`
+and it is not `isMeta`, so a `CronCreate` or `ScheduleWakeup` fire, a cross-session delivery notice,
+or any other system prompt is dropped without a model call. Claude Code writes the row only after
+the prompt's `UserPromptSubmit` hooks return, so the pass runs on `PostToolUse` as well (returning at
+once when nothing is staged): the prompt's own run keeps its candidate staged, the first tool call
+after it records it, and a later run drops one whose row never appears. The `async_=True`
+background pass (`record_chat_orders`) holds a session-scoped lock (`ChatOrderLock`) so
+overlapping runs never double-record, drains verified candidates and scans queued human messages
+(`queued_command` attachments and `prompt_source="queued"` user events from `scanned_count`),
+classifies each via `evt.decide`, records matches verbatim with local time and zone under
+`from:owner`, `source:chat`, `scope:durable` into `SessionAnswers` (editing repeats within 10
+minutes in place), removes each candidate from the stage only after handling it so a dropped
+background run leaves its candidates for the next run, and stages the recorded/updated notice
+through `deferred.defer` for `float_deferred_notices`.
 
 **The compact tracker.** Compaction wipes the window; the entities and owner orders the session
 touched should not vanish with it. Every cc-notes entity call — an MCP tool or a `cc-notes`/`ccn`

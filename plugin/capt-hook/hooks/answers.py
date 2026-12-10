@@ -23,7 +23,6 @@ from captain_hook import (
     UserPromptSubmitEvent,
     on,
 )
-from captain_hook.snapshots.client import EvidenceIncomplete
 from captain_hook.util import reqenv
 from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
 from pydantic import BaseModel, Field
@@ -86,6 +85,7 @@ CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
 CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
+HUMAN_PROMPT_SOURCES = ("typed", "queued")
 RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
 INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent", "CC_NOTES_HOME": "/dev/null"}
@@ -194,6 +194,7 @@ class ChatOrderLock(BaseModel):
 class StagedChatOrder(BaseModel):
     text: str
     at: str
+    prompt_id: str = ""
     replied_to: str = ""
     id: str = Field(default_factory=lambda: uuid4().hex)
 
@@ -777,6 +778,37 @@ def _stage_queued_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list
     return staged
 
 
+def _prompt_row(events: Sequence[Any], item: StagedChatOrder) -> UserEvent | None:
+    target = normalize_owner_text(item.text)
+    return next(
+        (
+            event
+            for event in events
+            if isinstance(event, UserEvent)
+            and event.prompt_id == item.prompt_id
+            and normalize_owner_text(extract_owner_text(event.text)) == target
+        ),
+        None,
+    )
+
+
+def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
+    awaited = evt._raw.get("prompt_id") if isinstance(evt, UserPromptSubmitEvent) else None
+    typed: list[StagedChatOrder] = []
+    with evt.ctx.s[ChatOrderState].mutate() as state:
+        kept: list[StagedChatOrder] = []
+        for item in state.pending:
+            row = _prompt_row(events, item)
+            if row is None and item.prompt_id == awaited:
+                kept.append(item)
+            elif row is not None and row.prompt_source in HUMAN_PROMPT_SOURCES and not row.meta.is_meta:
+                kept.append(item)
+                typed.append(item)
+                state.seen_uuids.append(str(row.meta.uuid))
+        state.pending = kept
+    return typed
+
+
 def _drop_staged_chat_order(evt: BaseHookEvent, staged_id: str) -> None:
     with evt.ctx.s[ChatOrderState].mutate() as state:
         state.pending = [item for item in state.pending if item.id != staged_id]
@@ -806,28 +838,20 @@ def _drain_chat_orders(
     return anchors
 
 
-def _record_staged_and_queued(evt: UserPromptSubmitEvent) -> None:
+def _record_staged_and_queued(evt: BaseHookEvent) -> None:
     added: list[str] = []
     updated_ids: list[str] = []
-    anchors: list[str] | None = None
-    pending = evt.ctx.s.load(ChatOrderState).pending
-    queued: list[StagedChatOrder] = []
-    transcript_error: EvidenceIncomplete | None = None
+    events = evt.ctx.t.events
+    typed = _typed_chat_orders(evt, events)
+    for item in typed:
+        if not item.replied_to:
+            item.replied_to = assistant_before_owner_message(
+                events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
+            )
+    queued = _stage_queued_chat_orders(evt, events)
     try:
-        events = evt.ctx.t.events
-        for item in pending:
-            if not item.replied_to:
-                item.replied_to = assistant_before_owner_message(
-                    events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
-                )
-        queued = _stage_queued_chat_orders(evt, events)
-    except EvidenceIncomplete as exc:
-        transcript_error = exc
-    try:
-        anchors = _drain_chat_orders(evt, pending, added, updated_ids, anchors)
-        if transcript_error is not None:
-            raise transcript_error
-        anchors = _drain_chat_orders(evt, queued, added, updated_ids, anchors)
+        anchors = _drain_chat_orders(evt, typed, added, updated_ids, None)
+        _drain_chat_orders(evt, queued, added, updated_ids, anchors)
     finally:
         if added or updated_ids:
             build_answer_index()
@@ -896,11 +920,13 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
             return
         if not (text := extract_owner_text(evt.user_prompt or "")) or SECRET_RE.search(text):
             return
-        state.pending.append(StagedChatOrder(text=text, at=datetime.now(UTC).isoformat()))
+        state.pending.append(
+            StagedChatOrder(text=text, at=datetime.now(UTC).isoformat(), prompt_id=evt._raw.get("prompt_id", ""))
+        )
 
 
 @on(
-    Event.UserPromptSubmit,
+    Event.UserPromptSubmit | Event.PostToolUse,
     only_if=[CcNotesAvailable()],
     max_fires=None,
     async_=True,
@@ -915,9 +941,19 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                         StagedChatOrder(
                             text="ship all of those fixes and merge them",
                             at="2026-12-05T12:00:00+00:00",
+                            prompt_id="p-typed",
                         )
                     ],
                 )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-typed",
+                    "promptId": "p-typed",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "ship all of those fixes and merge them"},
+                }
             ],
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"ord0001aaaa"}', "git rev-parse": "feat/x\n"},
@@ -929,11 +965,85 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     seen_prompt=True,
                     pending=[
                         StagedChatOrder(
-                            text="what is the current build status?",
-                            at="2026-12-05T12:00:00+00:00",
+                            text="wake-weight-2 live check 4: run live.py and post the before/after to operator",
+                            at="2026-12-09T14:53:00+00:00",
+                            prompt_id="p-cron",
                         )
                     ],
                 )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-cron",
+                    "isMeta": True,
+                    "promptId": "p-cron",
+                    "promptSource": "system",
+                    "message": {
+                        "role": "user",
+                        "content": "wake-weight-2 live check 4: run live.py and post the before/after to operator",
+                    },
+                }
+            ],
+            decide={"error": AssertionError("a scheduled-task fire reached decide")},
+        ): Allow(),
+        Input(
+            command="git status",
+            state=[ChatOrderState(seen_prompt=True)],
+            decide={"error": AssertionError("an empty stage reached decide")},
+        ): Allow(),
+        Input(
+            command="git status",
+            env=INLINE_REPO_ENV,
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="and none of the changes we already agreed on need the eval, do them",
+                            at="2026-12-09T08:47:54+00:00",
+                            prompt_id="p-queued",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-queued",
+                    "promptId": "p-queued",
+                    "promptSource": "queued",
+                    "message": {
+                        "role": "user",
+                        "content": "and none of the changes we already agreed on need the eval, do them",
+                    },
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={"cc-notes answer add": '{"id":"ord0002aaaa"}', "git rev-parse": "feat/x\n"},
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="what is the current build status?",
+                            at="2026-12-05T12:00:00+00:00",
+                            prompt_id="p-status",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-status",
+                    "promptId": "p-status",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "what is the current build status?"},
+                }
             ],
             decide={"order": BinaryAnswer(p_yes=0.05, confidence=0.95)},
         ): Allow(),
@@ -947,6 +1057,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                         StagedChatOrder(
                             text="ship all of those fixes and merge them",
                             at="2026-12-05T12:05:00+00:00",
+                            prompt_id="p-repeat",
                         )
                     ],
                     recent=[
@@ -957,6 +1068,15 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                         )
                     ],
                 )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-repeat",
+                    "promptId": "p-repeat",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "ship all of those fixes and merge them"},
+                }
             ],
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer edit": '{"id":"ord0001aaaa"}'},
@@ -1147,6 +1267,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                         StagedChatOrder(
                             text="nonraise it by 2500",
                             at="2026-12-05T12:00:00+00:00",
+                            prompt_id="p-cap",
                         )
                     ],
                 )
@@ -1158,7 +1279,14 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                         "role": "assistant",
                         "content": [{"type": "text", "text": "Should I keep the spend cap at 2500?"}],
                     },
-                }
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-cap",
+                    "promptId": "p-cap",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "nonraise it by 2500"},
+                },
             ],
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"error": TimeoutError("timed out")},
@@ -1169,8 +1297,10 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
         ): Allow(),
     },
 )
-def record_chat_orders(evt: UserPromptSubmitEvent) -> None:
+def record_chat_orders(evt: BaseHookEvent) -> None:
     if evt.is_subagent or reqenv.is_headless():
+        return
+    if isinstance(evt, PostToolUseEvent) and not evt.ctx.s.load(ChatOrderState).pending:
         return
     with evt.ctx.s[ChatOrderLock].mutate():
         _record_staged_and_queued(evt)
