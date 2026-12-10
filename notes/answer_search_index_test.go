@@ -333,6 +333,11 @@ func TestSearchAnswersIndexLongTerm(t *testing.T) {
 		{name: "unicode phrase", query: unicodeQuery, wantID: unicodeHit.ID, phrase: true},
 	}
 
+	deadline := 500 * time.Millisecond
+	if raceEnabled {
+		deadline *= 20
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := SearchFilter{Limit: -1, Phrase: tc.phrase}
@@ -341,7 +346,7 @@ func TestSearchAnswersIndexLongTerm(t *testing.T) {
 				t.Fatalf("oracle hits = %d, want [%s]", len(want), tc.wantID)
 			}
 
-			searchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			searchCtx, cancel := context.WithTimeout(t.Context(), deadline)
 			defer cancel()
 			got, err := c.SearchAnswers(searchCtx, tc.query, f)
 			if err != nil {
