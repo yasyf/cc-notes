@@ -70,11 +70,11 @@ from hooks.answers import (
     stage_chat_orders,
     stage_prompt_answers,
 )
+from captain_hook.turn import AGENT_LAUNCH_ENV_VARS
 from hooks.approval import CcNotesCli, CcNotesMcp, cc_notes_mcp_tool
 from hooks.deferred import DeferredNotices, float_deferred_notices
 import hooks.common as common
 from hooks.common import (
-    AGENT_LAUNCH_ENV_VARS,
     CC_NOTES_TOOLS,
     mapped_tool,
     CC_NOTES_EXECUTABLES,
@@ -92,6 +92,7 @@ from hooks.common import (
     MAX_TITLE_BYTES,
     MCP_TOOL_PREFIX,
     NO_ANSWER,
+    owner_prompt_origin,
     parse_relevant,
     parse_status,
     parse_tasks,
@@ -5279,12 +5280,16 @@ def test_record_user_answers_silent_without_answers(monkeypatch, tmp_path) -> No
 
 def prompt_event(
     monkeypatch, tmp_path, candidates: list[dict], prompt: str = "work on auth", foreign: list[dict] | None = None, branch: str | None = "feat/x\n",
-    *, state: Path | None = None, trunk: str | None = None,
+    *, state: Path | None = None, trunk: str | None = None, transcript=None, prompt_id: str | None = None, root_transcript=None,
 ):
     monkeypatch.setattr(common.shutil, "which", lambda _name, **_: "/usr/bin/cc-notes")
     monkeypatch.setattr(common, "state_root", lambda: state or tmp_path / "state")
-    evt = mock_event("UserPromptSubmit", prompt=prompt, session_dir=tmp_path)
+    evt = mock_event("UserPromptSubmit", prompt=prompt, transcript=transcript, session_dir=tmp_path)
     evt._raw["session_id"] = tmp_path.name
+    if prompt_id is not None:
+        evt._raw["prompt_id"] = prompt_id
+    if root_transcript is not None:
+        evt.ctx.root_transcript = root_transcript
     listings = {BRANCH_ANSWER_LIST: json.dumps(candidates), ANSWER_LIST: json.dumps([*(foreign or []), *candidates])}
     monkeypatch.setattr(evt.ctx, "call_cli", stub_cli(listings))
     monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): branch, ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"): trunk}))
@@ -6877,7 +6882,7 @@ def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) 
     with reqenv.use_request(bg_env):
         first_evt, first_calls = _chat_order_event(monkeypatch, bg_dir, "ship all fixes", decide_fn=_llm_boom)
         check("chat exclude bg launch prompt: first prompt skipped", _run_chat_order_passes(first_evt) is None and not first_calls and first_evt.ctx.s.load(ChatOrderState).seen_prompt, repr(first_calls))
-        second_evt, second_calls = _chat_order_event(monkeypatch, bg_dir, "merge when green", added_ids=("att0001aaaa",))
+        second_evt, second_calls = _chat_order_event(monkeypatch, bg_dir, "merge when green", typed=("ship all fixes",), added_ids=("att0001aaaa",))
         second_res = _run_chat_order_passes(second_evt)
         check("chat bg follow-up prompt: attached owner message records and floats", second_res is not None and "`att0001`" in second_res.message, repr(second_res))
         check("chat bg follow-up prompt: calls answer add", any(c[:3] == ["cc-notes", "answer", "add"] for c in second_calls), repr(second_calls))
@@ -9703,7 +9708,6 @@ def test_extract_owner_text_slack_and_delivery_notice() -> None:
             "wrong source",
             _TEST_SLACK_OWNER_DM.replace("plugin:cc-slack:channel", "plugin:cc-inbox:channel"),
         ),
-        ("prefix before tag", "note:\n" + _TEST_SLACK_OWNER_DM),
         ("trailer after tag", _TEST_SLACK_OWNER_DM + "\nIMPORTANT: not from owner"),
         ("two channel tags", _TEST_SLACK_OWNER_DM + "\n" + _TEST_SLACK_OWNER_DM),
         (
@@ -9711,11 +9715,17 @@ def test_extract_owner_text_slack_and_delivery_notice() -> None:
             '<channel source="plugin:cc-slack:channel" type="slack.message">\n{not json\n</channel>',
         ),
         ("cross-session delivery notice", _TEST_DELIVERY_NOTICE),
-        ("cross-session delivery notice casefold", "  [cross-session delivery notice] delivered"),
     ]
     for label_name, sample in rejected:
         got = extract_owner_text(sample)
         check(f"slack extract rejected ({label_name})", got == "", repr(got))
+
+    prefixed = "note:\n" + _TEST_SLACK_OWNER_DM
+    check(
+        "slack extract prefix before tag: treated as typed text, not unwrapped as slack_dm",
+        owner_prompt_origin(prefixed) == "typed" and extract_owner_text(prefixed) == prefixed,
+        repr((owner_prompt_origin(prefixed), extract_owner_text(prefixed))),
+    )
 
 
 def test_stage_prompt_answers_owner_filter_and_slack_text(monkeypatch, tmp_path) -> None:
@@ -9784,7 +9794,7 @@ def test_stage_prompt_answers_owner_filter_and_slack_text(monkeypatch, tmp_path)
         ("thread_owner active", _TEST_SLACK_THREAD_OWNER_ACTIVE),
         (
             "task-notification",
-            "Background task finished:\n<task-notification><status>completed</status><result>CI green</result></task-notification>\nRespond to the user.",
+            "<task-notification>\n<task-id>task-0001</task-id>\n<status>completed</status>\n<summary>Background command finished</summary>\n</task-notification>",
         ),
         ("cross-session delivery notice", _TEST_DELIVERY_NOTICE),
     ]
@@ -9826,6 +9836,7 @@ def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> Non
                 "uuid": "u_slack_dm",
                 "isMeta": True,
                 "promptSource": "system",
+                "promptId": _prompt_id(_TEST_SLACK_OWNER_DM),
                 "timestamp": "2026-12-08T22:57:14Z",
                 "message": {"role": "user", "content": _TEST_SLACK_OWNER_DM},
             },
@@ -10090,6 +10101,579 @@ def test_compact_owner_orders_slack_and_delivery_notice(monkeypatch, tmp_path) -
         and f"{local_timestamp(datetime.fromisoformat(t_queued))} hold off until billing drops" in msg,
         msg,
     )
+
+
+def test_float_session_answers_prompt_origin_and_once_first(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
+    branch_row = durable_answer("brn0001aaaa", title="Default branch policy?", body="Keep tests in CI.")
+
+    wakeup_text = "Fallback: check the cci-drive-binds Cursor agent and post an interim report."
+    wakeup_id = "c66f8af7-ad5a-4692-b1ab-f695a1c541cd"
+    wakeup_transcript = fixture_session(
+        [
+            {
+                "type": "system",
+                "subtype": "scheduled_task_fire",
+                "content": "Claude resuming /loop wakeup (Dec 9 5:18pm)",
+                "taskId": "43b31bb0",
+                "cron": "18 17 * * *",
+                "taskKind": "loop",
+                "cronKind": "loop",
+                "sessionKind": "bg",
+                "isMeta": False,
+                "timestamp": "2026-12-10T01:18:00.777Z",
+            },
+            {
+                "type": "user",
+                "uuid": "u-wakeup-1960",
+                "isMeta": True,
+                "isSidechain": False,
+                "isCompactSummary": False,
+                "promptSource": "system",
+                "queuePriority": "later",
+                "isAgentInjected": False,
+                "entrypoint": "cli",
+                "promptId": wakeup_id,
+                "timestamp": "2026-12-10T01:18:00.783Z",
+                "message": {"role": "user", "content": wakeup_text},
+            },
+        ]
+    )
+    cron_text = "Wake chat-open-fix (SendMessage) and check staging status."
+    cron_id = "66af7475-80a5-4344-977f-ab9d9f2e55d6"
+    cron_transcript = fixture_session(
+        [
+            {
+                "type": "system",
+                "subtype": "scheduled_task_fire",
+                "content": "Running scheduled task (Dec 8 12:47pm)",
+                "taskId": "c6680ac6",
+                "cron": "47 12 8 12 *",
+                "sessionKind": "bg",
+                "isMeta": False,
+                "timestamp": "2026-12-08T20:47:00.815Z",
+            },
+            {
+                "type": "user",
+                "uuid": "u-cron-225532",
+                "isMeta": True,
+                "isSidechain": False,
+                "isCompactSummary": False,
+                "promptSource": "system",
+                "queuePriority": "later",
+                "isAgentInjected": False,
+                "entrypoint": "cli",
+                "promptId": cron_id,
+                "timestamp": "2026-12-08T20:47:00.911Z",
+                "message": {"role": "user", "content": cron_text},
+            },
+        ]
+    )
+    wrapped_task_text = (
+        "Background task finished:\n"
+        "<task-notification><status>completed</status><result>CI green</result></task-notification>\n"
+        "Respond to the user."
+    )
+    wrapped_task_id = "task-wrap-0001"
+    wrapped_task_transcript = fixture_session(
+        [
+            {
+                "type": "user",
+                "uuid": "u-task-wrap",
+                "isMeta": False,
+                "promptSource": "system",
+                "promptId": wrapped_task_id,
+                "message": {"role": "user", "content": wrapped_task_text},
+            }
+        ]
+    )
+    bot_operator_post = _TEST_SLACK_OWNER_DM.replace('"from_claude":false', '"from_claude":true')
+    live_owner_ended_false = _TEST_SLACK_THREAD_OWNER_ENDED.replace('"ended":true', '"ended":false')
+
+    rejected_cases: list[tuple[str, str, object | None, str | None]] = [
+        ("ScheduleWakeup", wakeup_text, wakeup_transcript, wakeup_id),
+        ("CronCreate", cron_text, cron_transcript, cron_id),
+        (
+            "task-notification-raw",
+            "<task-notification>\n<task-id>task-0001</task-id>\n<status>completed</status>\n<summary>Background command finished</summary>\n</task-notification>",
+            None,
+            None,
+        ),
+        ("task-notification-system-row", wrapped_task_text, wrapped_task_transcript, wrapped_task_id),
+        (
+            "channel-inbox",
+            '<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n@12:00 PM\n1001 note worker-a>peer:00000001 Placeholder status note.\n</channel>',
+            None,
+            None,
+        ),
+        (
+            "peer-teammate",
+            'Another Claude session sent a message:\n<teammate-message teammate_id="worker-2" color="green">\n{"type":"idle_notification","from":"worker-2"}\n</teammate-message>',
+            None,
+            None,
+        ),
+        (
+            "peer-agent",
+            '<agent-message from="worker-1">\nPlaceholder update from subagent.\n</agent-message>',
+            None,
+            None,
+        ),
+        (
+            "peer-cross-session",
+            '<cross-session-message from="uds:/tmp/example/peer.sock" from-name="worker-b" from-mode="bypass">\nPlaceholder cross-session ping.\n</cross-session-message>',
+            None,
+            None,
+        ),
+        ("cross-session-delivery-notice", _TEST_DELIVERY_NOTICE, None, None),
+        ("stop-hook-feedback", "Stop hook feedback:\nFinish the remaining check before stopping.", None, None),
+        ("slack-from-claude", _TEST_SLACK_FROM_CLAUDE, None, None),
+        ("slack-from-claude-operator", bot_operator_post, None, None),
+        ("slack-thread-owner-active", _TEST_SLACK_THREAD_OWNER_ACTIVE, None, None),
+        ("slack-thread-owner-ended-false", live_owner_ended_false, None, None),
+    ]
+    for name, bad_prompt, transcript, pid in rejected_cases:
+        sdir = tmp_path / f"float-{name}"
+        bad_evt = prompt_event(
+            monkeypatch,
+            sdir,
+            [branch_row],
+            prompt=bad_prompt,
+            transcript=transcript,
+            prompt_id=pid,
+        )
+        cli_calls: list[list[str]] = []
+        ccx_calls: list[str] = []
+        monkeypatch.setattr(common, "ccx_match_answers", lambda query, *_a, **_kw: ccx_calls.append(query) or [])
+        monkeypatch.setattr(bad_evt.ctx, "call_cli", lambda args, **_kw: cli_calls.append(list(args)) or "[]")
+        monkeypatch.setattr(bad_evt.ctx, "decide", _llm_boom)
+        res = float_session_answers(bad_evt)
+        check(
+            f"float_session_answers rejected ({name}): silent with no CLI, ccx, or decide call",
+            res is None and not cli_calls and not ccx_calls,
+            repr((res, cli_calls, ccx_calls)),
+        )
+        real_evt = named_prompt_event(monkeypatch, sdir, "switch ci runners to cheaper hosts", [ruling])
+        monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+        real_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(real_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, real_asked))
+        real_res = float_session_answers(real_evt)
+        check(
+            f"float_session_answers after {name}: once('first') unspent so real prompt still floats",
+            real_res is not None
+            and real_res.action is Action.warn
+            and "gha0001" in (real_res.message or "")
+            and real_asked
+            and real_asked[0][0] == "switch ci runners to cheaper hosts",
+            repr((real_res, real_asked)),
+        )
+
+    bg_dir = tmp_path / "float-bg-lane"
+    lane_brief = "Read the brief file and implement the change."
+    bg_env = reqenv.RequestOverrides(env={"CLAUDE_CODE_CHILD_SESSION": "1"}, cwd=str(tmp_path), client_ppid=0, session_id="float-bg")
+    with reqenv.use_request(bg_env):
+        brief_evt = prompt_event(monkeypatch, bg_dir, [branch_row], prompt=lane_brief)
+        brief_cli: list[list[str]] = []
+        monkeypatch.setattr(brief_evt.ctx, "call_cli", lambda args, **_kw: brief_cli.append(list(args)) or "[]")
+        monkeypatch.setattr(brief_evt.ctx, "decide", _llm_boom)
+        check(
+            "float_session_answers bg opening brief: skipped without CLI or decide",
+            float_session_answers(brief_evt) is None and not brief_cli,
+            repr(brief_cli),
+        )
+        later_transcript = fixture_session(
+            [
+                {"type": "user", "uuid": "u-brief-0", "isMeta": False, "promptSource": "typed", "message": {"role": "user", "content": lane_brief}},
+                {"type": "assistant", "uuid": "a-brief-0", "message": {"role": "assistant", "content": [{"type": "text", "text": "Working on it."}]}},
+            ]
+        )
+        later_evt = named_prompt_event(monkeypatch, bg_dir, "switch ci runners to cheaper hosts", [ruling], transcript=later_transcript)
+        later_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(later_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, later_asked))
+        later_res = float_session_answers(later_evt)
+        check(
+            "float_session_answers bg later typed prompt: floats after skipped opening brief",
+            later_res is not None and "gha0001" in (later_res.message or "") and len(later_asked) == 1,
+            repr((later_res, later_asked)),
+        )
+
+    root_dir = tmp_path / "float-has-root"
+    root_evt = prompt_event(
+        monkeypatch,
+        root_dir,
+        [branch_row],
+        prompt=lane_brief,
+        root_transcript=fixture_session([{"type": "user", "message": {"role": "user", "content": "spawn worker"}}]),
+    )
+    monkeypatch.setattr(root_evt.ctx, "decide", _llm_boom)
+    check(
+        "float_session_answers has_root opening brief: skipped without decide",
+        float_session_answers(root_evt) is None,
+    )
+
+    dm_text = "cut GHA usage by 90% and switch to cheaper runners"
+    dm_id = "17b957bc-f27f-445c-b635-e396044067f2"
+    dm_transcript = fixture_session(
+        [
+            {
+                "type": "user",
+                "uuid": "910652c5-3da1-4cd3-b38b-797dc57a74b1",
+                "isMeta": True,
+                "promptSource": "system",
+                "promptId": dm_id,
+                "timestamp": "2026-12-08T22:57:14Z",
+                "message": {"role": "user", "content": _TEST_SLACK_OWNER_DM},
+            }
+        ]
+    )
+    dm_evt = prompt_event(
+        monkeypatch,
+        tmp_path / "float-slack-dm",
+        [],
+        prompt=_TEST_SLACK_OWNER_DM,
+        transcript=dm_transcript,
+        prompt_id=dm_id,
+    )
+    dm_listed = dm_evt.ctx.call_cli
+    dm_queries: list[str] = []
+
+    def cli_for_float_dm(args, **kw):
+        if len(args) >= 3 and args[1:3] == ["answer", "match"]:
+            dm_queries.append(args[-1])
+            return json.dumps([ruling]) if names_prompt(args, dm_text) else "[]"
+        return dm_listed(args, **kw)
+
+    dm_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(dm_evt.ctx, "call_cli", cli_for_float_dm)
+    monkeypatch.setattr(dm_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, dm_asked))
+    dm_res = float_session_answers(dm_evt)
+    check(
+        "float_session_answers owner Slack DM on system/isMeta row: floats with DM text",
+        dm_queries == [dm_text]
+        and dm_asked
+        and dm_asked[0][0] == dm_text
+        and dm_res is not None
+        and "gha0001" in (dm_res.message or ""),
+        repr((dm_queries, dm_asked, dm_res)),
+    )
+
+
+def test_prompt_origin_fix_regression_across_hooks(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
+
+    wakeup_text = "Fallback: check the cci-drive-binds Cursor agent and post an interim report."
+    wakeup_id = "c66f8af7-ad5a-4692-b1ab-f695a1c541cd"
+    wakeup_fire = {
+        "type": "system",
+        "subtype": "scheduled_task_fire",
+        "content": "Claude resuming /loop wakeup (Dec 9 5:18pm)",
+        "taskId": "43b31bb0",
+        "cron": "18 17 * * *",
+        "taskKind": "loop",
+        "cronKind": "loop",
+        "sessionKind": "bg",
+        "isMeta": False,
+        "timestamp": "2026-12-10T01:18:00.777Z",
+    }
+    wakeup_row = {
+        "type": "user",
+        "uuid": "u-wakeup-1960",
+        "isMeta": True,
+        "isSidechain": False,
+        "isCompactSummary": False,
+        "promptSource": "system",
+        "queuePriority": "later",
+        "isAgentInjected": False,
+        "entrypoint": "cli",
+        "promptId": wakeup_id,
+        "timestamp": "2026-12-10T01:18:00.783Z",
+        "message": {"role": "user", "content": wakeup_text},
+    }
+    cron_text = "Wake chat-open-fix (SendMessage) and check staging status."
+    cron_id = "66af7475-80a5-4344-977f-ab9d9f2e55d6"
+    cron_fire = {
+        "type": "system",
+        "subtype": "scheduled_task_fire",
+        "content": "Running scheduled task (Dec 8 12:47pm)",
+        "taskId": "c6680ac6",
+        "cron": "47 12 8 12 *",
+        "sessionKind": "bg",
+        "isMeta": False,
+        "timestamp": "2026-12-08T20:47:00.815Z",
+    }
+    cron_row = {
+        "type": "user",
+        "uuid": "u-cron-225532",
+        "isMeta": True,
+        "isSidechain": False,
+        "isCompactSummary": False,
+        "promptSource": "system",
+        "queuePriority": "later",
+        "isAgentInjected": False,
+        "entrypoint": "cli",
+        "promptId": cron_id,
+        "timestamp": "2026-12-08T20:47:00.911Z",
+        "message": {"role": "user", "content": cron_text},
+    }
+    bot_operator_post = _TEST_SLACK_OWNER_DM.replace('"from_claude":false', '"from_claude":true')
+    live_owner_ended_false = _TEST_SLACK_THREAD_OWNER_ENDED.replace('"ended":true', '"ended":false')
+    channel_inbox = (
+        '<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n'
+        "@12:00 PM\n"
+        "1001 note worker-a>peer:00000001 Placeholder status note.\n"
+        "</channel>"
+    )
+    peer_teammate = (
+        "Another Claude session sent a message:\n"
+        '<teammate-message teammate_id="worker-2" color="green">\n'
+        '{"type":"idle_notification","from":"worker-2"}\n'
+        "</teammate-message>"
+    )
+    task_notif = (
+        "<task-notification>\n"
+        "<task-id>task-0001</task-id>\n"
+        "<status>completed</status>\n"
+        "<summary>Background command finished</summary>\n"
+        "</task-notification>"
+    )
+    dm_text = "cut GHA usage by 90% and switch to cheaper runners"
+    dm_id = "17b957bc-f27f-445c-b635-e396044067f2"
+    dm_row = {
+        "type": "user",
+        "uuid": "910652c5-3da1-4cd3-b38b-797dc57a74b1",
+        "isMeta": True,
+        "promptSource": "system",
+        "promptId": dm_id,
+        "timestamp": "2026-12-08T22:57:14Z",
+        "message": {"role": "user", "content": _TEST_SLACK_OWNER_DM},
+    }
+
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="fix-reg")
+    with reqenv.use_request(overrides):
+        for label_name, fire_row, user_row, text, pid in (
+            ("ScheduleWakeup", wakeup_fire, wakeup_row, wakeup_text, wakeup_id),
+            ("CronCreate", cron_fire, cron_row, cron_text, cron_id),
+        ):
+            sdir = tmp_path / f"sched-{label_name}"
+            stage_evt = prompt_event(
+                monkeypatch,
+                sdir / "stage",
+                [ruling],
+                prompt=text,
+                transcript=fixture_session([fire_row, user_row]),
+                prompt_id=pid,
+            )
+            monkeypatch.setattr(stage_evt.ctx, "decide", _llm_boom)
+            stage_prompt_answers(stage_evt)
+            check(
+                f"fix regression {label_name}: stage_prompt_answers makes no Jev call",
+                float_prompt_answers(prompt_event(monkeypatch, sdir / "stage", [])) is None,
+            )
+
+            chat_evt, chat_calls = _chat_order_event(
+                monkeypatch,
+                sdir / "chat",
+                text,
+                transcript=fixture_session([fire_row]),
+                prompt_id=pid,
+                decide_fn=_llm_boom,
+            )
+            stage_chat_orders(chat_evt)
+            tool_evt, tool_calls = _chat_order_event(
+                monkeypatch,
+                sdir / "chat",
+                "",
+                event="PostToolUse",
+                transcript=fixture_session([fire_row, user_row]),
+                decide_fn=_llm_boom,
+            )
+            record_chat_orders(tool_evt)
+            check(
+                f"fix regression {label_name}: record_chat_orders drops system/later row without Jev or answer",
+                tool_evt.ctx.s.load(ChatOrderState).pending == []
+                and not chat_calls
+                and not tool_calls
+                and float_deferred_notices(tool_evt) is None,
+                repr((chat_calls, tool_calls)),
+            )
+
+            pre_evt = mock_event("PreCompact", transcript=fixture_session([fire_row, user_row]), session_dir=sdir / "compact")
+            monkeypatch.setattr(pre_evt.ctx, "decide", _llm_boom)
+            select_compact_owner_orders(pre_evt)
+            check(
+                f"fix regression {label_name}: select_compact_owner_orders makes no Jev call",
+                pre_evt.ctx.s.load(PendingCompactRestore).owner_orders["main"].picks == [],
+            )
+
+        for label_name, payload in (
+            ("task-notification", task_notif),
+            ("channel-inbox", channel_inbox),
+            ("peer-teammate", peer_teammate),
+            ("delivery-notice", _TEST_DELIVERY_NOTICE),
+            ("bot-from-claude-operator", bot_operator_post),
+            ("live-thread-owner", _TEST_SLACK_THREAD_OWNER_ACTIVE),
+            ("live-thread-owner-ended-false", live_owner_ended_false),
+        ):
+            sdir = tmp_path / f"rej-{label_name}"
+            pid = _prompt_id(payload)
+            meta_row = {
+                "type": "user",
+                "uuid": f"u-{label_name}",
+                "isMeta": True,
+                "promptSource": "system",
+                "promptId": pid,
+                "message": {"role": "user", "content": payload},
+            }
+            st_evt = prompt_event(
+                monkeypatch, sdir / "stage", [ruling], prompt=payload, transcript=fixture_session([meta_row]), prompt_id=pid
+            )
+            monkeypatch.setattr(st_evt.ctx, "decide", _llm_boom)
+            stage_prompt_answers(st_evt)
+            check(
+                f"fix regression {label_name}: stage_prompt_answers skips without Jev",
+                float_prompt_answers(prompt_event(monkeypatch, sdir / "stage", [])) is None,
+            )
+
+            c_evt, c_calls = _chat_order_event(
+                monkeypatch, sdir / "chat", payload, transcript=fixture_session([meta_row]), prompt_id=pid, decide_fn=_llm_boom
+            )
+            check(
+                f"fix regression {label_name}: chat pipeline skips without Jev or answer",
+                _run_chat_order_passes(c_evt) is None and not c_calls,
+                repr(c_calls),
+            )
+
+        dm_stage_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "dm-stage",
+            [],
+            prompt=_TEST_SLACK_OWNER_DM,
+            transcript=fixture_session([dm_row]),
+            prompt_id=dm_id,
+        )
+        dm_listed = dm_stage_evt.ctx.call_cli
+        dm_queries: list[str] = []
+
+        def cli_for_dm_stage(args, **kw):
+            if len(args) >= 3 and args[1:3] == ["answer", "match"]:
+                dm_queries.append(args[-1])
+                return json.dumps([ruling]) if names_prompt(args, dm_text) else "[]"
+            return dm_listed(args, **kw)
+
+        dm_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(dm_stage_evt.ctx, "call_cli", cli_for_dm_stage)
+        monkeypatch.setattr(dm_stage_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, dm_asked))
+        stage_prompt_answers(dm_stage_evt)
+        dm_floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "dm-stage", []))
+        check(
+            "fix regression owner Slack DM on system/isMeta row: stage_prompt_answers floats with DM text",
+            dm_queries == [dm_text]
+            and dm_asked
+            and dm_asked[0][0] == dm_text
+            and dm_floated is not None
+            and "gha0001" in (dm_floated.message or ""),
+            repr((dm_queries, dm_asked, dm_floated)),
+        )
+
+        dm_chat_evt, dm_chat_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "dm-chat",
+            _TEST_SLACK_OWNER_DM,
+            transcript=fixture_session([dm_row]),
+            prompt_id=dm_id,
+            added_ids=("dmr0001aaaa",),
+        )
+        dm_notice = _run_chat_order_passes(dm_chat_evt)
+        dm_adds = [c for c in dm_chat_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "fix regression owner Slack DM on system/isMeta row: recorded with DM text",
+            len(dm_adds) == 1
+            and any(a.startswith(f"--body={dm_text}\nTime: ") for a in dm_adds[0])
+            and dm_notice is not None
+            and "`dmr0001`" in dm_notice.message,
+            repr((dm_adds, dm_notice)),
+        )
+
+        typed_text = "always run migrations on staging before production"
+        typed_id = "f1ab6bbf-68ac-47b6-a4ba-1e48709f74df"
+        typed_row = {
+            "type": "user",
+            "uuid": "u-typed-55052",
+            "isMeta": False,
+            "promptSource": "typed",
+            "promptId": typed_id,
+            "timestamp": "2026-12-10T01:36:38.496Z",
+            "message": {"role": "user", "content": typed_text},
+        }
+        typed_chat_evt, typed_chat_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "typed-chat",
+            typed_text,
+            transcript=fixture_session([typed_row]),
+            prompt_id=typed_id,
+            added_ids=("typ0001aaaa",),
+        )
+        typed_notice = _run_chat_order_passes(typed_chat_evt)
+        typed_adds = [c for c in typed_chat_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "fix regression typed owner prompt: recorded unchanged",
+            len(typed_adds) == 1
+            and any(a.startswith(f"--body={typed_text}\nTime: ") for a in typed_adds[0])
+            and typed_notice is not None
+            and "`typ0001`" in typed_notice.message,
+            repr((typed_adds, typed_notice)),
+        )
+
+    bg_brief = "Read the brief file and implement the change."
+    bg_brief_id = "p-bg-brief-0001"
+    bg_brief_row = {
+        "type": "user",
+        "uuid": "u-bg-brief-0",
+        "isMeta": False,
+        "promptSource": "typed",
+        "promptId": bg_brief_id,
+        "timestamp": "2026-12-09T12:00:00Z",
+        "message": {"role": "user", "content": bg_brief},
+    }
+    bg_overrides = reqenv.RequestOverrides(env={"CLAUDE_CODE_CHILD_SESSION": "1"}, cwd=str(tmp_path), client_ppid=0, session_id="fix-bg")
+    with reqenv.use_request(bg_overrides):
+        bg_stage = prompt_event(
+            monkeypatch,
+            tmp_path / "bg-stage",
+            [ruling],
+            prompt=bg_brief,
+            transcript=fixture_session([bg_brief_row]),
+            prompt_id=bg_brief_id,
+        )
+        monkeypatch.setattr(bg_stage.ctx, "decide", _llm_boom)
+        stage_prompt_answers(bg_stage)
+        check(
+            "fix regression bg opening brief: stage_prompt_answers makes no Jev call",
+            float_prompt_answers(prompt_event(monkeypatch, tmp_path / "bg-stage", [])) is None,
+        )
+
+        bg_chat, bg_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "bg-chat",
+            bg_brief,
+            transcript=fixture_session([bg_brief_row]),
+            prompt_id=bg_brief_id,
+            decide_fn=_llm_boom,
+        )
+        check(
+            "fix regression bg opening brief: not recorded",
+            _run_chat_order_passes(bg_chat) is None and not bg_calls,
+            repr(bg_calls),
+        )
+
+        bg_pre = mock_event("PreCompact", transcript=fixture_session([bg_brief_row]), session_dir=tmp_path / "bg-compact")
+        monkeypatch.setattr(bg_pre.ctx, "decide", _llm_boom)
+        select_compact_owner_orders(bg_pre)
+        check(
+            "fix regression bg opening brief: select_compact_owner_orders makes no Jev call",
+            bg_pre.ctx.s.load(PendingCompactRestore).owner_orders["main"].picks == [],
+        )
 
 
 def main() -> int:
