@@ -19,11 +19,13 @@ from captain_hook import (
     PostToolUseEvent,
     PreCompactEvent,
     SessionStartEvent,
+    Tool,
     UserPromptSubmitEvent,
     Warn,
     on,
 )
 from captain_hook.cmd import Call
+from captain_hook.snapshots.client import EvidenceIncomplete
 from captain_hook.util import reqenv
 from cc_transcript.command import parse_command_line
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
@@ -327,6 +329,12 @@ class PendingCompactRestore(BaseModel):
     parts: dict[str, list[str]] = Field(default_factory=dict)
 
 
+class WrittenNotes(BaseModel):
+    paths: list[str] = Field(default_factory=list)
+    started: datetime | None = None
+    backfilled: bool = False
+
+
 class _OwnerTurn(NamedTuple):
     text: str
     at: datetime
@@ -365,11 +373,6 @@ def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
         if isinstance(event, UserEvent) and event.meta.is_compact_summary:
             return event
     return None
-
-
-def _latest_compact_summary_uuid(evt: BaseHookEvent) -> str:
-    summary = _latest_compact_summary(evt)
-    return str(summary.meta.uuid) if summary is not None else ""
 
 
 def _is_owner_prompt_event(event: UserEvent) -> bool:
@@ -572,11 +575,10 @@ def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> 
 )
 def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     agent = agent_key(evt)
-    latest = _latest_compact_summary_uuid(evt)
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         if agent not in pending.entities:
             pending.entities.append(agent)
-        pending.summary_scan[agent] = latest
+        pending.summary_scan[agent] = ""
         if not evt.is_subagent:
             current = pending.owner_orders.get(agent)
             gen = (current.generation + 1) if current is not None else 1
@@ -863,27 +865,41 @@ def _bash_md_targets(command: str) -> list[Path]:
     ]
 
 
-def _markdown_writes(events: Sequence[Any]) -> set[Path]:
-    pending: dict[str, list[Path]] = {}
-    written: set[Path] = set()
-    for event in events:
-        if isinstance(event, AssistantEvent) and not event.meta.is_sidechain:
-            for block in event.blocks:
-                if not isinstance(block, ToolUseBlock):
-                    continue
-                if block.name in WRITE_TOOLS and (path := str(block.input.get("file_path", ""))).lower().endswith(".md"):
-                    pending[str(block.id)] = [Path(path)]
-                elif block.name == "Bash" and (targets := _bash_md_targets(str(block.input.get("command") or ""))):
-                    pending[str(block.id)] = targets
-        elif isinstance(event, UserEvent):
-            for block in event.blocks:
-                if (
-                    isinstance(block, ToolResultBlock)
-                    and (paths := pending.pop(str(block.tool_use_id), None)) is not None
-                    and not block.is_error
-                ):
-                    written.update(paths)
-    return written
+def _md_targets(name: str, tool_input: Mapping[str, Any]) -> list[Path]:
+    if name in WRITE_TOOLS:
+        path = str(tool_input.get("file_path") or "")
+        return [Path(path)] if path.lower().endswith(".md") else []
+    if name == "Bash":
+        return _bash_md_targets(str(tool_input.get("command") or ""))
+    return []
+
+
+@on(
+    Event.PostToolUse,
+    only_if=[Tool("Write|Edit|Bash")],
+    tests={
+        Input(tool="Write", file="/tmp/plan.md"): Allow(),
+        Input(tool="Edit", file="/tmp/notes.md", state=[WrittenNotes(paths=["/tmp/notes.md"])]): Allow(),
+        Input(tool="Bash", command="cat <<'EOF' > /tmp/brief.md\nhello\nEOF", state=[WrittenNotes()]): Allow(),
+        Input(tool="Write", file="/tmp/main.py", state=[WrittenNotes()]): Allow(),
+        Input(tool="Read", file="/tmp/plan.md"): Allow(),
+        Input(tool="Write", file="/tmp/sub.md", agent_id="lane-1", state=[WrittenNotes()]): Allow(),
+    },
+)
+def record_written_notes(evt: PostToolUseEvent) -> HookResult | None:
+    targets = _md_targets(evt.tool_name or "", evt.input.raw)
+    if not targets:
+        return None
+    now = datetime.now(UTC)
+    with evt.ctx.s[WrittenNotes].mutate(claim=True) as state:
+        seen = set(state.paths)
+        for path in targets:
+            text = str(path)
+            if text not in seen:
+                state.paths.append(text)
+                seen.add(text)
+        state.started = now if state.started is None else min(state.started, now)
+    return None
 
 
 def _mtime(path: Path) -> datetime | None:
@@ -893,25 +909,26 @@ def _mtime(path: Path) -> datetime | None:
         return None
 
 
-def _written_notes(events: Sequence[Any]) -> list[tuple[Path, datetime]]:
-    seeds = _markdown_writes(events)
-    if not seeds:
+def _written_notes(evt: BaseHookEvent) -> list[tuple[Path, datetime]]:
+    state = evt.ctx.s.load(WrittenNotes)
+    if not state.paths:
         return []
-    start = next(e.meta.timestamp for e in events if isinstance(e, (UserEvent, AssistantEvent)))
+    seeds = {Path(path) for path in state.paths}
     found: dict[Path, datetime] = {}
     for path in seeds:
         if (at := _mtime(path)) is not None:
             found[path] = at
-    for directory in {path.parent for path in seeds}:
-        try:
-            entries = list(directory.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry in found or not entry.name.lower().endswith(".md"):
+    if state.started is not None:
+        for directory in {path.parent for path in seeds}:
+            try:
+                entries = list(directory.iterdir())
+            except OSError:
                 continue
-            if (at := _mtime(entry)) is not None and at >= start:
-                found[entry] = at
+            for entry in entries:
+                if entry in found or not entry.name.lower().endswith(".md"):
+                    continue
+                if (at := _mtime(entry)) is not None and at >= state.started:
+                    found[entry] = at
     return sorted(found.items(), key=lambda item: (item[1], item[0]), reverse=True)
 
 
@@ -930,7 +947,7 @@ def _written_notes_pointer(hidden: int) -> str:
 
 
 def _written_notes_section(evt: BaseHookEvent) -> list[str]:
-    candidates = _written_notes(evt.ctx.t.events)
+    candidates = _written_notes(evt)
     if not candidates:
         return []
     budget = WRITTEN_NOTES_BUDGET - utf8_len(WRITTEN_NOTES_LEAD) - utf8_len(_written_notes_pointer(len(candidates))) - 10
@@ -957,15 +974,24 @@ def _written_notes_section(evt: BaseHookEvent) -> list[str]:
 
 def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = False) -> HookResult | None:
     agent = agent_key(evt)
-    summary = _latest_compact_summary(evt)
+    from_post_tool = isinstance(evt, PostToolUseEvent)
+    defer_retry = from_session_start or from_post_tool
+    try:
+        summary = _latest_compact_summary(evt)
+    except EvidenceIncomplete:
+        summary = None
     summary_uuid = str(summary.meta.uuid) if summary is not None else ""
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         was_pending_entities = agent in pending.entities
+        if from_post_tool and not was_pending_entities:
+            queued = pending.parts.get(agent, [])
+            part = queued.pop(0) if queued else None
+            return evt.warn(part) if part else None
         if was_pending_entities:
             pending.entities.remove(agent)
         prior_uuid = pending.summary_scan.pop(agent, None)
         has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
-        if from_session_start and not has_new_summary:
+        if defer_retry and not has_new_summary:
             pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
         order_slot = pending.owner_orders.get(agent)
         picked_orders: list[PickedOwnerOrder] = []
@@ -974,7 +1000,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
                 picked_orders = list(order_slot.picks)
                 order_slot.picks = []
                 order_slot.pending = False
-            elif not from_session_start:
+            elif not defer_retry:
                 order_slot.pending = False
     include_full = from_session_start or was_pending_entities
     scan_summary = has_new_summary and summary is not None
@@ -1194,13 +1220,33 @@ def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
 
 @on(
     Event.PostToolUse,
-    only_if=[PendingRestoreParts()],
+    only_if=[PendingRestoreWork()],
     tests={
         Input(tool="Edit", file="m.py"): Allow(),
         Input(tool="Edit", file="m.py", state=[PendingCompactRestore(parts={"main": ["next part", "last part"]})]): Warn(pattern=r"^next part$"),
+        Input(
+            tool="Edit",
+            file="m.py",
+            state=[PendingCompactRestore(entities=["main"])],
+            commands={"cc-notes ledger list": "[]"},
+        ): Warn(pattern=r"Record a commitment: ccn ledger row set --session "),
+        Input(
+            tool="Edit",
+            file="m.py",
+            state=[PendingCompactRestore(summary_scan={"main": ""})],
+            transcript=[
+                {
+                    "type": "user",
+                    "isCompactSummary": True,
+                    "message": {"role": "user", "content": "Never merge without approval"},
+                }
+            ],
+        ): Allow(),
     },
 )
 def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
+    if agent_key(evt) in evt.ctx.s.load(PendingCompactRestore).entities:
+        return _restore_entities_digest(evt, from_session_start=False)
     return _next_restore_part(evt)
 
 
