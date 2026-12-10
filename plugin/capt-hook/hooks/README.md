@@ -360,9 +360,11 @@ attachments and verified prompts across mid-batch retries) and scan new queued h
 (`queued_command` attachments with `origin == "human"` and `prompt_source == "queued"` user events
 from `scanned_count`), classify each via `evt.decide`, record matches verbatim with local time and
 zone under `from:owner`, `source:chat`, `scope:durable` into `SessionAnswers` (editing repeats
-within 10 minutes in place), retire a candidate only after a successful write or a negative
-classification (keeping verified candidates staged on failed writes or classifier failures), and
-stage the recorded/updated notice through `deferred.defer` for `float_deferred_notices`. Cursor
+within 10 minutes in place), persist positive classifications on staged candidates so write retries
+never ask the classifier again, retire a candidate after a successful write, a negative
+classification, or `CHAT_ORDER_MAX_WRITE_FAILURES` failed writes (logging a warning and recording a
+captain-hook fault on give-up), and stage the recorded/updated notice through `deferred.defer` for
+`float_deferred_notices`. Cursor
 and Codex sessions carry no hook or transcript field distinguishing human-typed prompts from
 daemon-sent ones, so they currently record nothing.
 
