@@ -18,6 +18,13 @@ type AnswerCorpusFilter struct {
 // AnswerCorpusRecord describes a canonical Markdown document without its body.
 type AnswerCorpusRecord = store.CorpusRecord
 
+// AnswerFeedCursor marks a position in the answer change feed.
+type AnswerFeedCursor = store.AnswerFeedCursor
+
+// AnswerChange describes the current membership and rendered text of one
+// changed answer.
+type AnswerChange = store.AnswerChange
+
 // AnswerCorpusCut owns one validated selection and its captured canonical words.
 // Keep it open through ranking and Pick, and close it before releasing the client.
 type AnswerCorpusCut struct {
@@ -35,6 +42,16 @@ func (c *Client) OpenAnswerCorpus(ctx context.Context, f AnswerCorpusFilter) (*A
 		return nil, err
 	}
 	return &AnswerCorpusCut{Binding: view.Binding, Generation: view.Generation, Records: view.Records, view: view}, nil
+}
+
+// AnswerChanges returns answer membership and rendered text changes written
+// since since under f, along with the current feed cursor read in the same
+// transaction. When since has a zero or mismatched epoch, its sequence has
+// been pruned, the feed bucket has not been initialized yet, or a writer
+// bypassed the feed and moved the answer generation past the feed's stamp,
+// reset is true and changes holds every current member.
+func (c *Client) AnswerChanges(ctx context.Context, f AnswerCorpusFilter, since AnswerFeedCursor) (changes []AnswerChange, next AnswerFeedCursor, reset bool, err error) {
+	return c.s.AnswerChanges(ctx, f.Program, f.Branch, f.Labels, since)
 }
 
 // Text reads captured Markdown only for a document the caller needs to index.
