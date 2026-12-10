@@ -5439,6 +5439,23 @@ def test_branch_answers_float_nothing_on_a_detached_head(monkeypatch, tmp_path) 
     check("detached: nothing floats", float_prompt_answers(prompt_event(monkeypatch, tmp_path / "prompt", rows, branch="HEAD\n")) is None)
 
 
+def test_a_prompt_never_floats_its_own_capture(monkeypatch, tmp_path) -> None:
+    """The chat capture races the prompt's own stage, so neither float offers the answer recorded from that prompt; an older ruling this session recorded still floats."""
+    prompt = "But also fix jev"
+    own = durable_answer("own0001aaaa", title="2026-12-09 15:16 PST, chat: But also fix jev", body="But also  fix JEV\nTime: 2026-12-09 15:16 PST")
+    older = durable_answer("old0001aaaa", title="2026-12-09 14:12 PST, chat: fix jev latency first", body="fix jev latency first\nTime: 2026-12-09 14:12 PST")
+    evt = prompt_event(monkeypatch, tmp_path / "stage", [own, older], prompt=prompt)
+    keep_session_answers(evt, [older])
+    asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(evt.ctx, "decide", stub_decide(PICK_NONE, asked))
+    stage_prompt_answers(evt)
+    options = offered(asked, "answer")
+    check("own capture: the pick is never offered the prompt's own capture", "own0001aaaa" not in options and "old0001aaaa" in options, repr(options))
+    digest = float_session_answers(prompt_event(monkeypatch, tmp_path / "digest", [own, older], prompt=prompt))
+    message = (digest.message or "") if digest else ""
+    check("own capture: the first-prompt digest drops it and keeps the older ruling", "own0001" not in message and "old0001" in message, message)
+
+
 def test_a_recorded_answer_stays_unseen_for_the_prompt_pick(monkeypatch, tmp_path) -> None:
     """Recording an answer keeps it for compaction but never marks it seen, so a later prompt it bears on can still float it."""
     evt = prompt_event(monkeypatch, tmp_path, [])

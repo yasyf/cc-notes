@@ -944,6 +944,12 @@ def unseen_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> list[di
     return [a for a in answers if a["id"] not in seen]
 
 
+def drop_prompt_capture(prompt: str, answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not (own := normalize_owner_text(extract_owner_text(prompt))):
+        return answers
+    return [a for a in answers if normalize_owner_text(answer_body_text(a)) != own]
+
+
 def remember_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> list[str]:
     return remember_answer_lines(evt, {a["id"]: answer_line(a) for a in answers})
 
