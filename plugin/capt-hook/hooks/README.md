@@ -360,10 +360,9 @@ attachments and verified prompts across mid-batch retries) and scans new queued 
 from `scanned_count`), classifies each via `evt.decide`, records matches verbatim with local time and
 zone under `from:owner`, `source:chat`, `scope:durable` into `SessionAnswers` (editing repeats
 within 10 minutes in place), persists positive classifications on staged candidates so write retries
-never ask the classifier again, retires a candidate after a successful write, a negative
-classification, or `CHAT_ORDER_MAX_WRITE_FAILURES` failed writes (logging a warning and recording a
-captain-hook fault on give-up), and stages the recorded/updated notice through `deferred.defer` for
-`float_deferred_notices`. Cursor
+never ask the classifier again, retires a candidate only after a successful write or a negative
+classification (retrying classified candidates on each later async drain until a write succeeds),
+and stages the recorded/updated notice through `deferred.defer` for `float_deferred_notices`. Cursor
 and Codex sessions carry no hook or transcript field distinguishing human-typed prompts from
 daemon-sent ones, so they currently record nothing.
 

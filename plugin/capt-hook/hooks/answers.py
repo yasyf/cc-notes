@@ -21,12 +21,10 @@ from captain_hook import (
     Prompt,
     Tool,
     UserPromptSubmitEvent,
-    faults,
     on,
 )
 from captain_hook.util import reqenv
 from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
-from loguru import logger
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer, extract_sync
 
@@ -87,7 +85,6 @@ CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
 CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
-CHAT_ORDER_MAX_WRITE_FAILURES = 3
 HUMAN_PROMPT_SOURCES = ("typed", "queued")
 RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
@@ -201,7 +198,6 @@ class StagedChatOrder(BaseModel):
     replied_to: str = ""
     verified: bool = False
     classified_order: bool = False
-    write_failures: int = 0
     id: str = Field(default_factory=lambda: uuid4().hex)
 
 
@@ -860,33 +856,6 @@ def _mark_staged_chat_order_classified(evt: BaseHookEvent, staged_id: str) -> No
                 break
 
 
-def _record_staged_write_failure(evt: BaseHookEvent, item: StagedChatOrder) -> None:
-    dropped_after = 0
-    with evt.ctx.s[ChatOrderState].mutate() as state:
-        kept: list[StagedChatOrder] = []
-        for candidate in state.pending:
-            if candidate.id != item.id:
-                kept.append(candidate)
-                continue
-            candidate.write_failures += 1
-            if candidate.write_failures >= CHAT_ORDER_MAX_WRITE_FAILURES:
-                dropped_after = candidate.write_failures
-            else:
-                kept.append(candidate)
-        state.pending = kept
-    if dropped_after:
-        logger.warning(
-            "record_chat_orders: dropped staged chat order {} after {} failed writes",
-            item.id,
-            dropped_after,
-        )
-        faults.record(
-            "hook record_chat_orders",
-            RuntimeError(f"dropped chat order after {dropped_after} failed cc-notes writes"),
-            str(evt.cwd) if evt.cwd else None,
-        )
-
-
 def _drain_chat_orders(
     evt: BaseHookEvent,
     staged: Sequence[StagedChatOrder],
@@ -908,7 +877,6 @@ def _drain_chat_orders(
                 evt, item.text, datetime.fromisoformat(item.at), anchors, replied_to=item.replied_to
             )
         ) is None:
-            _record_staged_write_failure(evt, item)
             continue
         answer_id, edited, anchors = recorded
         if edited:

@@ -41,11 +41,9 @@ from types import SimpleNamespace
 # sys.path so its modules' ``from .common import ...`` resolves.
 sys.path.insert(0, str(Path(__file__).parents[2]))
 
-import hooks.answers as answers_module
 from hooks.answers import (
     ANSWER_ADDED,
     ANSWER_MUTATED,
-    CHAT_ORDER_MAX_WRITE_FAILURES,
     ChatOrderState,
     StagedChatOrder,
     RECENT_ANSWER_LIMIT,
@@ -7990,21 +7988,16 @@ def test_record_chat_orders_failed_write_recovery(monkeypatch, tmp_path) -> None
         )
 
 
-def test_record_chat_orders_permanent_write_failure_bounded(monkeypatch, tmp_path) -> None:
-    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-perm-fail")
-    recorded_faults: list[tuple[str, BaseException, str | None]] = []
-    monkeypatch.setattr(
-        answers_module.faults,
-        "record",
-        lambda source, exc, root=None: recorded_faults.append((source, exc, root)),
-    )
+def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-repeat-fail")
+    failures = 5
     with reqenv.use_request(overrides):
-        typed_dir = tmp_path / "perm-typed"
+        typed_dir = tmp_path / "repeat-typed"
         order_text = "Never ship without CI green"
         order_row = {
             "type": "user",
-            "uuid": "u-pf-1",
-            "promptId": "p-pf-1",
+            "uuid": "u-rf-1",
+            "promptId": "p-rf-1",
             "promptSource": "typed",
             "timestamp": "2026-12-09T13:00:00Z",
             "message": {"role": "user", "content": order_text},
@@ -8012,40 +8005,45 @@ def test_record_chat_orders_permanent_write_failure_bounded(monkeypatch, tmp_pat
         transcript = fixture_session([order_row])
         decide_calls = 0
         cli_calls: list[list[str]] = []
+        succeeded_adds: list[list[str]] = []
 
         def counting_decide(state, questions, **_kwargs):
             nonlocal decide_calls
             decide_calls += 1
             return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
 
-        def always_fail_cli(args, **_kwargs):
+        def flaky_cli(args, **_kwargs):
             cli_calls.append(list(args))
+            if len(cli_calls) <= failures:
+                return None
+            if args[:3] == ["cc-notes", "answer", "add"]:
+                succeeded_adds.append(list(args))
+                return json.dumps({"id": "rec0001aaaa"})
             return None
 
         first_evt, _ = _chat_order_event(
             monkeypatch,
             typed_dir,
             order_text,
-            prompt_id="p-pf-1",
+            prompt_id="p-rf-1",
             transcript=transcript,
             decide_fn=counting_decide,
         )
-        monkeypatch.setattr(first_evt.ctx, "call_cli", always_fail_cli)
+        monkeypatch.setattr(first_evt.ctx, "call_cli", flaky_cli)
         stage_chat_orders(first_evt)
         record_chat_orders(first_evt)
         state_after_first = first_evt.ctx.s.load(ChatOrderState)
         check(
-            "permanent write failure: first failure persists positive classification and increments count",
+            "repeated write failure typed: first failure persists positive classification and keeps candidate pending",
             decide_calls == 1
             and len(cli_calls) == 1
             and len(state_after_first.pending) == 1
             and state_after_first.pending[0].classified_order is True
-            and state_after_first.pending[0].write_failures == 1
-            and recorded_faults == [],
-            repr((decide_calls, cli_calls, state_after_first, recorded_faults)),
+            and float_deferred_notices(first_evt) is None,
+            repr((decide_calls, cli_calls, state_after_first)),
         )
 
-        for event_name in (*(["PostToolUse"] * (CHAT_ORDER_MAX_WRITE_FAILURES - 1)), "PostToolUse", "UserPromptSubmit", "SessionEnd"):
+        for event_name in (*(["PostToolUse"] * (failures - 2)), "UserPromptSubmit"):
             later_evt, _ = _chat_order_event(
                 monkeypatch,
                 typed_dir,
@@ -8054,56 +8052,93 @@ def test_record_chat_orders_permanent_write_failure_bounded(monkeypatch, tmp_pat
                 transcript=transcript,
                 decide_fn=counting_decide,
             )
-            monkeypatch.setattr(later_evt.ctx, "call_cli", always_fail_cli)
+            monkeypatch.setattr(later_evt.ctx, "call_cli", flaky_cli)
             record_chat_orders(later_evt)
 
+        state_after_failures = first_evt.ctx.s.load(ChatOrderState)
         check(
-            "permanent write failure typed: calls Jev once, bounds CLI attempts, drops candidate, records fault",
+            "repeated write failure typed: keeps classified candidate pending across N failed writes without re-asking Jev",
             decide_calls == 1
-            and len(cli_calls) == CHAT_ORDER_MAX_WRITE_FAILURES
-            and first_evt.ctx.s.load(ChatOrderState).pending == []
-            and len(recorded_faults) == 1
-            and recorded_faults[0][0] == "hook record_chat_orders",
-            repr((decide_calls, cli_calls, first_evt.ctx.s.load(ChatOrderState), recorded_faults)),
+            and len(cli_calls) == failures
+            and succeeded_adds == []
+            and len(state_after_failures.pending) == 1
+            and state_after_failures.pending[0].classified_order is True,
+            repr((decide_calls, cli_calls, state_after_failures)),
         )
 
-        recorded_faults.clear()
-        queued_dir = tmp_path / "perm-queued"
+        recover_evt, _ = _chat_order_event(
+            monkeypatch,
+            typed_dir,
+            "",
+            event="SessionEnd",
+            transcript=transcript,
+            decide_fn=counting_decide,
+        )
+        monkeypatch.setattr(recover_evt.ctx, "call_cli", flaky_cli)
+        record_chat_orders(recover_evt)
+        typed_notice = float_deferred_notices(recover_evt)
+
+        after_evt, _ = _chat_order_event(
+            monkeypatch,
+            typed_dir,
+            "",
+            event="SessionEnd",
+            transcript=transcript,
+            decide_fn=counting_decide,
+        )
+        monkeypatch.setattr(after_evt.ctx, "call_cli", flaky_cli)
+        record_chat_orders(after_evt)
+
+        typed_state = recover_evt.ctx.s.load(ChatOrderState)
+        check(
+            "repeated write failure typed: records once on recovery and calls Jev once",
+            decide_calls == 1
+            and len(cli_calls) == failures + 1
+            and len(succeeded_adds) == 1
+            and f"--body={order_text}\nTime: " in "\n".join(succeeded_adds[0])
+            and typed_state.pending == []
+            and [r.answer_id for r in typed_state.recent] == ["rec0001aaaa"]
+            and typed_notice is not None
+            and "`rec0001`" in typed_notice.message,
+            repr((decide_calls, cli_calls, succeeded_adds, typed_state, typed_notice)),
+        )
+
+        queued_dir = tmp_path / "repeat-queued"
+        queued_text = "always squash merge"
         queued_transcript = fixture_session(
             [
                 {
                     "type": "attachment",
-                    "uuid": "att-pf-1",
+                    "uuid": "att-rf-1",
                     "timestamp": "2026-12-09T13:10:00Z",
                     "attachment": {
                         "type": "queued_command",
                         "commandMode": "prompt",
                         "origin": {"kind": "human"},
-                        "prompt": "always squash merge",
+                        "prompt": queued_text,
                     },
                 }
             ]
         )
         q_decide_calls = 0
         q_cli_calls: list[list[str]] = []
+        q_succeeded_adds: list[list[str]] = []
 
         def counting_q_decide(state, questions, **_kwargs):
             nonlocal q_decide_calls
             q_decide_calls += 1
             return stub_decide({"order": binary(0.95)})(state, questions, **_kwargs)
 
-        def always_fail_q_cli(args, **_kwargs):
+        def flaky_q_cli(args, **_kwargs):
             q_cli_calls.append(list(args))
+            if len(q_cli_calls) <= failures:
+                return None
+            if args[:3] == ["cc-notes", "answer", "add"]:
+                q_succeeded_adds.append(list(args))
+                return json.dumps({"id": "rec0002bbbb"})
             return None
 
-        q_events = (
-            "UserPromptSubmit",
-            *(["PostToolUse"] * (CHAT_ORDER_MAX_WRITE_FAILURES - 1)),
-            "PostToolUse",
-            "UserPromptSubmit",
-            "SessionEnd",
-        )
-        for event_name in q_events:
+        for event_name in ("UserPromptSubmit", *(["PostToolUse"] * (failures - 2)), "UserPromptSubmit"):
             q_evt, _ = _chat_order_event(
                 monkeypatch,
                 queued_dir,
@@ -8112,17 +8147,55 @@ def test_record_chat_orders_permanent_write_failure_bounded(monkeypatch, tmp_pat
                 transcript=queued_transcript,
                 decide_fn=counting_q_decide,
             )
-            monkeypatch.setattr(q_evt.ctx, "call_cli", always_fail_q_cli)
+            monkeypatch.setattr(q_evt.ctx, "call_cli", flaky_q_cli)
             record_chat_orders(q_evt)
 
+        q_state_after_failures = q_evt.ctx.s.load(ChatOrderState)
         check(
-            "permanent write failure queued: calls Jev once, bounds CLI attempts, drops candidate, records fault",
+            "repeated write failure queued: keeps classified candidate pending across N failed writes without re-asking Jev",
             q_decide_calls == 1
-            and len(q_cli_calls) == CHAT_ORDER_MAX_WRITE_FAILURES
-            and q_evt.ctx.s.load(ChatOrderState).pending == []
-            and len(recorded_faults) == 1
-            and recorded_faults[0][0] == "hook record_chat_orders",
-            repr((q_decide_calls, q_cli_calls, q_evt.ctx.s.load(ChatOrderState), recorded_faults)),
+            and len(q_cli_calls) == failures
+            and q_succeeded_adds == []
+            and len(q_state_after_failures.pending) == 1
+            and q_state_after_failures.pending[0].classified_order is True,
+            repr((q_decide_calls, q_cli_calls, q_state_after_failures)),
+        )
+
+        q_recover_evt, _ = _chat_order_event(
+            monkeypatch,
+            queued_dir,
+            "",
+            event="SessionEnd",
+            transcript=queued_transcript,
+            decide_fn=counting_q_decide,
+        )
+        monkeypatch.setattr(q_recover_evt.ctx, "call_cli", flaky_q_cli)
+        record_chat_orders(q_recover_evt)
+        queued_notice = float_deferred_notices(q_recover_evt)
+
+        q_after_evt, _ = _chat_order_event(
+            monkeypatch,
+            queued_dir,
+            "",
+            event="SessionEnd",
+            transcript=queued_transcript,
+            decide_fn=counting_q_decide,
+        )
+        monkeypatch.setattr(q_after_evt.ctx, "call_cli", flaky_q_cli)
+        record_chat_orders(q_after_evt)
+
+        queued_state = q_recover_evt.ctx.s.load(ChatOrderState)
+        check(
+            "repeated write failure queued: records once on recovery and calls Jev once",
+            q_decide_calls == 1
+            and len(q_cli_calls) == failures + 1
+            and len(q_succeeded_adds) == 1
+            and f"--body={queued_text}\nTime: " in "\n".join(q_succeeded_adds[0])
+            and queued_state.pending == []
+            and [r.answer_id for r in queued_state.recent] == ["rec0002bbbb"]
+            and queued_notice is not None
+            and "`rec0002`" in queued_notice.message,
+            repr((q_decide_calls, q_cli_calls, q_succeeded_adds, queued_state, queued_notice)),
         )
 
 
