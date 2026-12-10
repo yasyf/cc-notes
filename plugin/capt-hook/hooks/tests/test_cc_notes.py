@@ -8309,6 +8309,50 @@ def test_answer_pick_side_by_side_and_equal_none(monkeypatch, tmp_path) -> None:
     )
 
 
+def test_relay_trims_message_and_drops_duplicate_chat_text(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    slower_id = json.loads(SLOWER_RULING)[0]["id"]
+    brief = "<system-reminder>hook context</system-reminder>\nDrop the slower S3 Express path: " + "b" * 4000
+    relay_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": brief},
+        cwd=str(tmp_path),
+        session_dir=tmp_path / "relay-trim",
+    )
+    asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(relay_evt.ctx, "call_cli", lambda *_a, **_kw: SLOWER_RULING)
+    monkeypatch.setattr(relay_evt.ctx, "decide", stub_decide(PICK_NONE, asked))
+    with reqenv.use_request(reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="relay-trim")):
+        surface_owner_rulings_before_relay(relay_evt)
+    state, questions = asked[0]
+    prefix = "The message about to be sent:\n"
+    check(
+        "relay context: state strips harness blocks and clips to PICK_MESSAGE_CAP",
+        state.startswith(f"{prefix}Drop the slower S3 Express path:")
+        and len(state) == len(prefix) + common.PICK_MESSAGE_CAP
+        and "hook context" not in state,
+        repr(state[:80]),
+    )
+    check(
+        "relay context: duplicate chat title is not sent twice",
+        questions["answer"].options[slower_id] == "Recorded answer: if ite slower we still want it as an option kist witj its cost",
+        repr(questions["answer"].options[slower_id]),
+    )
+
+    empty_evt = mock_tool_event(
+        tool="SendMessage",
+        tool_input={"to": "worker", "message": "<system-reminder>hook context</system-reminder>"},
+        cwd=str(tmp_path),
+        session_dir=tmp_path / "relay-empty",
+    )
+    empty_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(empty_evt.ctx, "call_cli", lambda *_a, **_kw: SLOWER_RULING)
+    monkeypatch.setattr(empty_evt.ctx, "decide", stub_decide(PICK_NONE, empty_asked))
+    with reqenv.use_request(reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="relay-empty")):
+        res = surface_owner_rulings_before_relay(empty_evt)
+    check("relay context: harness-only message skips decide", res is None and not empty_asked, repr((res, empty_asked)))
+
+
 def main() -> int:
     import inspect
     import tempfile

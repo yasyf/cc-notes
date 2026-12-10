@@ -30,11 +30,11 @@ from spawnllm import Label, LabelAnswer
 
 from .answers import NO_ANSWER_OPTION, PROMPT_ANSWER_INSTRUCTIONS
 from .common import (
-    LLM_INPUT_CAP,
     NO_ANSWER,
     answer_options,
     cc_notes_search_path,
     match_answer_pool,
+    pick_message,
     ruling_line,
 )
 
@@ -492,13 +492,15 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
 def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
     if not (text := relayed_text(evt).strip()):
         return None
+    if not (query := pick_message(text)):
+        return None
     matched = match_answers(evt, text, configured_repos())
     if not matched:
         return None
     answers = [answer for answer, _ in matched]
     by_id = {answer["id"]: (answer, repo) for answer, repo in matched}
     asked = {"answer": Label(RELAY_PICK_QUESTION, answer_options(answers, NO_ANSWER_OPTION))}
-    match (decision := evt.decide(f"The message about to be sent:\n{text[:LLM_INPUT_CAP]}", asked, timeout=RELAY_MATCH_TIMEOUT)) and decision.answers["answer"]:
+    match (decision := evt.decide(f"The message about to be sent:\n{query}", asked, timeout=RELAY_MATCH_TIMEOUT)) and decision.answers["answer"]:
         case LabelAnswer(choice=choice) if choice != NO_ANSWER and choice in by_id:
             answer, repo = by_id[choice]
             return evt.warn(relay_header(repo), "```", ruling_line(answer), "```")
