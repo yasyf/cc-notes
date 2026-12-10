@@ -23,7 +23,7 @@ jobs:
   # The tag gate: helper-app and build both start from it, so the macOS helper
   # build runs in parallel with the Linux CLI build.
   tag:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     outputs:
       marketing: ${{ steps.derive.outputs.marketing }}
     steps:
