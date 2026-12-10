@@ -14,7 +14,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/yasyf/cc-notes/internal/fold"
-	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/render"
 	"github.com/yasyf/cc-notes/model"
@@ -177,8 +176,21 @@ func (s *Store) readAnswerFeed(ctx context.Context, read func(*bolt.Tx, queryMet
 			if err := validateQueryMetadataBinding(tx, source); err != nil {
 				return err
 			}
-			if queryMetadataBinding(tx, source.binding) != nil && queryGenerationBinding(tx, source.binding) == nil {
-				return managed.ErrReindex
+			if bucket := queryMetadataBinding(tx, source.binding); bucket != nil {
+				current, err := readQueryGeneration(queryGenerationBinding(tx, source.binding), queryCurrentRoot)
+				if err != nil {
+					return err
+				}
+				epoch, _, stamp, hasStamp := readAnswerFeedHeader(bucket)
+				if epoch == "" || !hasStamp || stamp != current.Number {
+					if !writable {
+						needSync = true
+						return nil
+					}
+					if err := appendAnswerFeed(bucket, nil, current.Number, current.Number); err != nil {
+						return err
+					}
+				}
 			}
 			snapshot, err = read(tx, source)
 			if err != nil {
