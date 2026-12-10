@@ -6,7 +6,6 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from itertools import takewhile
-from pathlib import Path
 from typing import Any, NamedTuple
 
 from captain_hook import (
@@ -14,22 +13,18 @@ from captain_hook import (
     BaseHookEvent,
     CustomCondition,
     Event,
-    FromSubagent,
     HookResult,
     Input,
     PostToolUseEvent,
     PreCompactEvent,
     SessionStartEvent,
-    Tool,
     UserPromptSubmitEvent,
     Warn,
     on,
 )
 from captain_hook.cmd import Call
 from captain_hook.snapshots.client import EvidenceIncomplete
-from captain_hook.transcripts import tree_lines
 from captain_hook.util import reqenv
-from cc_transcript.command import parse_command_line
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer
@@ -49,7 +44,6 @@ from .common import (
     current_answers,
     extract_owner_text,
     fit_lines,
-    flat_clip,
     ids_match,
     is_single_command,
     keep_session_answers,
@@ -274,10 +268,6 @@ COMPACT_RESTORE_HEADER = (
 )
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
-WRITTEN_NOTES_BUDGET = RESTORE_PART_BUDGET - utf8_len(COMPACT_RESTORE_HEADER) - 100
-WRITE_TOOLS = frozenset({"Write", "Edit"})
-WRITTEN_NOTES_LEAD = "Markdown files this session wrote, newest first; reopen any that holds pending work:"
-WRITTEN_LINE_CAP = 40
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
@@ -331,12 +321,6 @@ class PendingCompactRestore(BaseModel):
     parts: dict[str, list[str]] = Field(default_factory=dict)
 
 
-class WrittenNotes(BaseModel):
-    paths: list[str] = Field(default_factory=list)
-    started: datetime | None = None
-    backfilled: bool = False
-
-
 class _OwnerTurn(NamedTuple):
     text: str
     at: datetime
@@ -368,12 +352,6 @@ class PendingRestoreWork(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
         return PendingCompactEntities().check(evt) or PendingRestoreParts().check(evt)
-
-
-class NeedsWrittenNotesBackfill(CustomCondition):
-
-    def check(self, evt: BaseHookEvent) -> bool:
-        return not evt.is_subagent and not evt.ctx.s.load(WrittenNotes).backfilled
 
 
 def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
@@ -856,180 +834,6 @@ def _digest(entries: list[TouchedEntity]) -> list[str]:
     return [*kept, _digest_pointer(len(entries) - len(kept))]
 
 
-def _bash_md_target(word: str) -> Path | None:
-    if len(word) >= 2 and word[0] == word[-1] and word[0] in ("'", '"'):
-        word = word[1:-1]
-    if not word.lower().endswith(".md") or "$" in word or "`" in word or not word.startswith(("/", "~/")):
-        return None
-    return Path(word).expanduser()
-
-
-def _bash_md_targets(command: str) -> list[Path]:
-    return [
-        path
-        for cmd in parse_command_line(command).commands
-        for word in (
-            *(r.target for r in cmd.redirects if r.op in (">", ">>")),
-            *(arg for arg in cmd.args if cmd.executable == "tee" and not arg.startswith("-")),
-        )
-        if (path := _bash_md_target(word)) is not None
-    ]
-
-
-def _md_targets(name: str, tool_input: Mapping[str, Any]) -> list[Path]:
-    if name in WRITE_TOOLS:
-        path = str(tool_input.get("file_path") or "")
-        return [Path(path)] if path.lower().endswith(".md") else []
-    if name == "Bash":
-        return _bash_md_targets(str(tool_input.get("command") or ""))
-    return []
-
-
-@on(
-    Event.PostToolUse,
-    only_if=[Tool("Write|Edit|Bash")],
-    skip_if=[FromSubagent()],
-    tests={
-        Input(tool="Write", file="/tmp/plan.md"): Allow(),
-        Input(tool="Edit", file="/tmp/notes.md", state=[WrittenNotes(paths=["/tmp/notes.md"])]): Allow(),
-        Input(tool="Bash", command="cat <<'EOF' > /tmp/brief.md\nhello\nEOF", state=[WrittenNotes()]): Allow(),
-        Input(tool="Write", file="/tmp/main.py", state=[WrittenNotes()]): Allow(),
-        Input(tool="Read", file="/tmp/plan.md"): Allow(),
-        Input(tool="Write", file="/tmp/sub.md", agent_id="lane-1"): Allow(),
-    },
-)
-def record_written_notes(evt: PostToolUseEvent) -> HookResult | None:
-    targets = _md_targets(evt.tool_name or "", evt.input.raw)
-    if not targets:
-        return None
-    now = datetime.now(UTC)
-    with evt.ctx.s[WrittenNotes].mutate(claim=True) as state:
-        seen = set(state.paths)
-        for path in targets:
-            text = str(path)
-            if text not in seen:
-                state.paths.append(text)
-                seen.add(text)
-        state.started = now if state.started is None else min(state.started, now)
-    return None
-
-
-@on(
-    Event.PostToolUse,
-    only_if=[NeedsWrittenNotesBackfill()],
-    max_fires=None,
-    async_=True,
-    tests={
-        Input(tool="Read", file="m.py"): Allow(),
-        Input(tool="Read", file="m.py", state=[WrittenNotes(backfilled=True)]): Allow(),
-        Input(tool="Read", file="m.py", agent_id="lane-1"): Allow(),
-    },
-)
-def backfill_written_notes(evt: PostToolUseEvent) -> None:
-    paths: list[str] = []
-    seen: set[str] = set()
-    earliest: datetime | None = None
-    if (root := next(tree_lines(evt, '"tool_use"', ".md"), None)) is not None:
-        _, session = root
-        for event in session.events:
-            if not isinstance(event, AssistantEvent) or event.meta.is_sidechain:
-                continue
-            targets = [
-                path
-                for block in event.blocks
-                if isinstance(block, ToolUseBlock)
-                for path in _md_targets(block.name, block.input)
-            ]
-            if not targets:
-                continue
-            for path in targets:
-                text = str(path)
-                if text not in seen:
-                    paths.append(text)
-                    seen.add(text)
-            ts = event.meta.timestamp
-            earliest = ts if earliest is None else min(earliest, ts)
-    with evt.ctx.s[WrittenNotes].mutate(claim=True) as state:
-        existing = set(state.paths)
-        for text in paths:
-            if text not in existing:
-                state.paths.append(text)
-                existing.add(text)
-        if earliest is not None:
-            state.started = earliest if state.started is None else min(state.started, earliest)
-        state.backfilled = True
-
-
-def _mtime(path: Path) -> datetime | None:
-    try:
-        return datetime.fromtimestamp(path.stat().st_mtime, UTC)
-    except OSError:
-        return None
-
-
-def _written_notes(evt: BaseHookEvent) -> list[tuple[Path, datetime]]:
-    state = evt.ctx.s.load(WrittenNotes)
-    if not state.paths:
-        return []
-    seeds = {Path(path) for path in state.paths}
-    found: dict[Path, datetime] = {}
-    for path in seeds:
-        if (at := _mtime(path)) is not None:
-            found[path] = at
-    if state.started is not None:
-        for directory in {path.parent for path in seeds}:
-            try:
-                entries = list(directory.iterdir())
-            except OSError:
-                continue
-            for entry in entries:
-                if entry in found or not entry.name.lower().endswith(".md"):
-                    continue
-                if (at := _mtime(entry)) is not None and at >= state.started:
-                    found[entry] = at
-    return sorted(found.items(), key=lambda item: (item[1], item[0]), reverse=True)
-
-
-def _written_note_line(path: Path, at: datetime) -> str | None:
-    try:
-        with path.open(encoding="utf-8", errors="replace") as fh:
-            first = next((stripped for line in fh if (stripped := line.strip())), "")
-    except OSError:
-        return None
-    parts = (path.name, local_timestamp(at).partition("-")[2], flat_clip(first, WRITTEN_LINE_CAP))
-    return "  " + " | ".join(part for part in parts if part)
-
-
-def _written_notes_pointer(hidden: int) -> str:
-    return f"+{hidden} older; ls -t the directories above for the rest."
-
-
-def _written_notes_section(evt: BaseHookEvent) -> list[str]:
-    candidates = _written_notes(evt)
-    if not candidates:
-        return []
-    budget = WRITTEN_NOTES_BUDGET - utf8_len(WRITTEN_NOTES_LEAD) - utf8_len(_written_notes_pointer(len(candidates))) - 10
-    groups: dict[Path, list[str]] = {}
-    used = 0
-    hidden = 0
-    for i, (path, at) in enumerate(candidates):
-        if (line := _written_note_line(path, at)) is None:
-            continue
-        directory = path.parent
-        cost = utf8_len(line) + 1 + (0 if directory in groups else utf8_len(f"{directory}/") + 1)
-        if used + cost > budget:
-            hidden = len(candidates) - i
-            break
-        groups.setdefault(directory, []).append(line)
-        used += cost
-    if not groups and not hidden:
-        return []
-    section = [WRITTEN_NOTES_LEAD, *(line for directory, lines in groups.items() for line in (f"{directory}/", *lines))]
-    if hidden:
-        section.append(_written_notes_pointer(hidden))
-    return section
-
-
 def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = False) -> HookResult | None:
     agent = agent_key(evt)
     from_post_tool = isinstance(evt, PostToolUseEvent)
@@ -1070,8 +874,6 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
         sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
-        if written_notes := _written_notes_section(evt):
-            sections.append(written_notes)
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
