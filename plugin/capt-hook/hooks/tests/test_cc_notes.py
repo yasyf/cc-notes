@@ -7725,6 +7725,270 @@ def test_record_chat_orders_queued_attachment_recovery(monkeypatch, tmp_path) ->
         )
 
 
+def test_record_chat_orders_failed_write_recovery(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-fail-write")
+    with reqenv.use_request(overrides):
+        add_dir = tmp_path / "fail-add-stop"
+        prior_assistant = {
+            "type": "assistant",
+            "uuid": "asst-fw-1",
+            "timestamp": "2026-12-09T12:00:00Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Should I deploy once CI is green?"}]},
+        }
+        order_text = "Never deploy without asking me"
+        order_id = "p-fw-1"
+        order_row = {
+            "type": "user",
+            "uuid": "u-fw-1",
+            "promptId": order_id,
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T12:00:05Z",
+            "message": {"role": "user", "content": order_text},
+        }
+        transcript = fixture_session([prior_assistant, order_row])
+        prompt_evt, _ = _chat_order_event(monkeypatch, add_dir, order_text, prompt_id=order_id, transcript=transcript)
+        stage_chat_orders(prompt_evt)
+
+        fail_calls: list[list[str]] = []
+
+        def fail_add_cli(args, **_kwargs):
+            fail_calls.append(list(args))
+            return None
+
+        monkeypatch.setattr(prompt_evt.ctx, "call_cli", fail_add_cli)
+        check("failed write: background returns None", record_chat_orders(prompt_evt) is None)
+        state_after_fail = prompt_evt.ctx.s.load(ChatOrderState)
+        check(
+            "failed write: retains verified candidate with persisted replied_to after UUID consumed",
+            len(state_after_fail.pending) == 1
+            and state_after_fail.pending[0].verified is True
+            and state_after_fail.pending[0].text == order_text
+            and state_after_fail.pending[0].replied_to == "Should I deploy once CI is green?"
+            and "u-fw-1" in state_after_fail.seen_uuids
+            and float_deferred_notices(prompt_evt) is None,
+            repr((state_after_fail, fail_calls)),
+        )
+
+        stop_prompts: list[str] = []
+
+        def capture_stop_llm(template, *args, response_model=None, **kwargs):
+            stop_prompts.append(str(template))
+            return RetrievalText(retrieval_text="Never deploy without asking the owner first.")
+
+        stop_evt, stop_calls = _chat_order_event(
+            monkeypatch,
+            add_dir,
+            "",
+            event="Stop",
+            transcript=transcript,
+            llm_fn=capture_stop_llm,
+            added_ids=("fwr0001aaaa",),
+        )
+        check("failed write retry on Stop: returns None", record_chat_orders_on_stop(stop_evt) is None)
+        stop_adds = [c for c in stop_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        stop_notice = float_deferred_notices(stop_evt)
+        check(
+            "failed write retry on Stop: records retained order with preserved replied_to and retires candidate",
+            stop_evt.ctx.s.load(ChatOrderState).pending == []
+            and len(stop_adds) == 1
+            and f"--body={order_text}\nTime: " in "\n".join(stop_adds[0])
+            and any("Should I deploy once CI is green?" in p for p in stop_prompts)
+            and stop_notice is not None
+            and "`fwr0001`" in stop_notice.message,
+            repr((stop_adds, stop_prompts, stop_notice)),
+        )
+
+        next_dir = tmp_path / "fail-add-next-prompt"
+        p1_text = "never force push to main"
+        p1_row = {
+            "type": "user",
+            "uuid": "u-fw-2",
+            "promptId": "p-fw-2",
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T12:05:00Z",
+            "message": {"role": "user", "content": p1_text},
+        }
+        p1_evt, _ = _chat_order_event(
+            monkeypatch, next_dir, p1_text, prompt_id="p-fw-2", transcript=fixture_session([p1_row])
+        )
+        stage_chat_orders(p1_evt)
+        monkeypatch.setattr(p1_evt.ctx, "call_cli", lambda *_a, **_kw: None)
+        record_chat_orders(p1_evt)
+        check(
+            "failed write before next prompt: verified candidate stays pending",
+            len(p1_evt.ctx.s.load(ChatOrderState).pending) == 1
+            and p1_evt.ctx.s.load(ChatOrderState).pending[0].verified is True,
+            repr(p1_evt.ctx.s.load(ChatOrderState)),
+        )
+
+        p2_evt, p2_calls = _chat_order_event(
+            monkeypatch,
+            next_dir,
+            "hold the release until tomorrow",
+            prompt_id="p-fw-next",
+            transcript=fixture_session([p1_row]),
+            added_ids=("fwr0002bbbb",),
+        )
+        stage_chat_orders(p2_evt)
+        check("failed write retry on next prompt: returns None", record_chat_orders(p2_evt) is None)
+        p2_adds = [c for c in p2_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "failed write retry on next prompt: records prior verified candidate and leaves new prompt staged",
+            len(p2_adds) == 1
+            and f"--body={p1_text}\nTime: " in "\n".join(p2_adds[0])
+            and [item.prompt_id for item in p2_evt.ctx.s.load(ChatOrderState).pending] == ["p-fw-next"],
+            repr((p2_adds, p2_evt.ctx.s.load(ChatOrderState))),
+        )
+
+        queued_dir = tmp_path / "fail-add-queued-end"
+        queued_transcript = fixture_session(
+            [
+                {
+                    "type": "assistant",
+                    "uuid": "asst-fw-q",
+                    "timestamp": "2026-12-09T12:10:00Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Wait for CI before merging?"}]},
+                },
+                {
+                    "type": "attachment",
+                    "uuid": "att-fw-1",
+                    "timestamp": "2026-12-09T12:10:05Z",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": "merge once green",
+                    },
+                },
+            ]
+        )
+        q_evt, _ = _chat_order_event(monkeypatch, queued_dir, "", transcript=queued_transcript)
+        monkeypatch.setattr(q_evt.ctx, "call_cli", lambda *_a, **_kw: None)
+        record_chat_orders(q_evt)
+        q_state = q_evt.ctx.s.load(ChatOrderState)
+        check(
+            "failed write queued: retains verified attachment after cursor and UUID consumed",
+            q_state.scanned_count == len(queued_transcript.events)
+            and "att-fw-1" in q_state.seen_uuids
+            and len(q_state.pending) == 1
+            and q_state.pending[0].verified is True
+            and q_state.pending[0].text == "merge once green",
+            repr(q_state),
+        )
+        end_evt, end_calls = _chat_order_event(
+            monkeypatch,
+            queued_dir,
+            "",
+            event="SessionEnd",
+            transcript=queued_transcript,
+            added_ids=("fwr0003cccc",),
+        )
+        record_chat_orders(end_evt)
+        end_adds = [c for c in end_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "failed write queued retry on SessionEnd: records once and retires candidate",
+            len(end_adds) == 1
+            and "--body=merge once green\nTime: " in "\n".join(end_adds[0])
+            and end_evt.ctx.s.load(ChatOrderState).pending == [],
+            repr((end_adds, end_evt.ctx.s.load(ChatOrderState))),
+        )
+
+        edit_dir = tmp_path / "fail-edit"
+        edit_text = "keep compact.py untouched"
+        e1_evt, _ = _chat_order_event(monkeypatch, edit_dir, edit_text, added_ids=("fwr0004dddd",))
+        _run_chat_order_passes(e1_evt)
+        check(
+            "failed edit setup: initial order recorded into recent",
+            [r.answer_id for r in e1_evt.ctx.s.load(ChatOrderState).recent] == ["fwr0004dddd"],
+            repr(e1_evt.ctx.s.load(ChatOrderState)),
+        )
+        e2_row = {
+            "type": "user",
+            "uuid": "u-edit-2",
+            "promptId": "p-edit-2",
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T12:15:00Z",
+            "message": {"role": "user", "content": edit_text},
+        }
+        e2_evt, _ = _chat_order_event(
+            monkeypatch, edit_dir, edit_text, prompt_id="p-edit-2", transcript=fixture_session([e2_row])
+        )
+        stage_chat_orders(e2_evt)
+        monkeypatch.setattr(e2_evt.ctx, "call_cli", lambda *_a, **_kw: None)
+        record_chat_orders(e2_evt)
+        check(
+            "failed edit: retains verified candidate when dedup answer edit fails",
+            len(e2_evt.ctx.s.load(ChatOrderState).pending) == 1
+            and e2_evt.ctx.s.load(ChatOrderState).pending[0].verified is True,
+            repr(e2_evt.ctx.s.load(ChatOrderState)),
+        )
+        e2_retry, e2_retry_calls = _chat_order_event(
+            monkeypatch, edit_dir, "", event="SessionEnd", transcript=fixture_session([e2_row])
+        )
+        record_chat_orders(e2_retry)
+        check(
+            "failed edit retry: succeeds on SessionEnd and retires candidate",
+            any(c[:4] == ["cc-notes", "answer", "edit", "fwr0004dddd"] for c in e2_retry_calls)
+            and e2_retry.ctx.s.load(ChatOrderState).pending == [],
+            repr((e2_retry_calls, e2_retry.ctx.s.load(ChatOrderState))),
+        )
+
+        verdict_dir = tmp_path / "verdict-retention"
+        neg_evt, neg_calls = _chat_order_event(
+            monkeypatch, verdict_dir, "what is the status?", decide_fn=stub_decide({"order": binary(0.05)})
+        )
+        _run_chat_order_passes(neg_evt)
+        check(
+            "negative classification: retires candidate immediately without writing",
+            neg_evt.ctx.s.load(ChatOrderState).pending == [] and not neg_calls,
+            repr((neg_evt.ctx.s.load(ChatOrderState), neg_calls)),
+        )
+
+        def decide_timeout(*_a, **_kw):
+            raise TimeoutError("classifier timed out")
+
+        to_text = "always run migrations first"
+        to_row = {
+            "type": "user",
+            "uuid": "u-to-1",
+            "promptId": "p-to-1",
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T12:20:00Z",
+            "message": {"role": "user", "content": to_text},
+        }
+        to_evt, _ = _chat_order_event(
+            monkeypatch,
+            verdict_dir,
+            to_text,
+            prompt_id="p-to-1",
+            transcript=fixture_session([to_row]),
+            decide_fn=decide_timeout,
+        )
+        stage_chat_orders(to_evt)
+        record_chat_orders(to_evt)
+        check(
+            "classifier timeout: retains verified candidate for retry",
+            len(to_evt.ctx.s.load(ChatOrderState).pending) == 1
+            and to_evt.ctx.s.load(ChatOrderState).pending[0].verified is True,
+            repr(to_evt.ctx.s.load(ChatOrderState)),
+        )
+        to_retry, to_retry_calls = _chat_order_event(
+            monkeypatch,
+            verdict_dir,
+            "",
+            event="SessionEnd",
+            transcript=fixture_session([to_row]),
+            added_ids=("fwr0005eeee",),
+        )
+        record_chat_orders(to_retry)
+        check(
+            "classifier timeout retry: records on next hook and retires candidate",
+            len([c for c in to_retry_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1
+            and to_retry.ctx.s.load(ChatOrderState).pending == [],
+            repr((to_retry_calls, to_retry.ctx.s.load(ChatOrderState))),
+        )
+
+
 def test_record_chat_orders_tool_free_final_turn(monkeypatch, tmp_path) -> None:
     from captain_hook.transcripts import LazyTranscript, TranscriptPins
 

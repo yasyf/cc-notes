@@ -678,8 +678,10 @@ def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tupl
     return found, new_uuids
 
 
-def is_chat_order(evt: BaseHookEvent, text: str) -> bool:
-    match (decision := evt.decide(text[:LLM_INPUT_CAP], {"order": CHAT_ORDER_QUESTION})) and decision.answers["order"]:
+def is_chat_order(evt: BaseHookEvent, text: str) -> bool | None:
+    if (decision := evt.decide(text[:LLM_INPUT_CAP], {"order": CHAT_ORDER_QUESTION})) is None:
+        return None
+    match decision.answers["order"]:
         case BinaryAnswer(p_yes=p_yes):
             return p_yes >= CHAT_ORDER_FLOOR
     return False
@@ -829,6 +831,10 @@ def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[Staged
                     kept.append(item)
             elif _is_human_prompt_row(row):
                 item.verified = True
+                if not item.replied_to and item.prompt_id:
+                    item.replied_to = assistant_before_owner_message(
+                        events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
+                    )
                 kept.append(item)
                 typed.append(item)
                 if (uuid := str(row.meta.uuid)) not in state.seen_uuids:
@@ -850,18 +856,24 @@ def _drain_chat_orders(
     anchors: list[str] | None,
 ) -> list[str] | None:
     for item in staged:
-        if is_chat_order(evt, item.text):
-            if (
-                recorded := _record_chat_order(
-                    evt, item.text, datetime.fromisoformat(item.at), anchors, replied_to=item.replied_to
-                )
-            ) is not None:
-                answer_id, edited, anchors = recorded
-                if edited:
-                    if answer_id not in added and answer_id not in updated_ids:
-                        updated_ids.append(answer_id)
-                elif answer_id not in added:
-                    added.append(answer_id)
+        verdict = is_chat_order(evt, item.text)
+        if verdict is None:
+            continue
+        if not verdict:
+            _drop_staged_chat_order(evt, item.id)
+            continue
+        if (
+            recorded := _record_chat_order(
+                evt, item.text, datetime.fromisoformat(item.at), anchors, replied_to=item.replied_to
+            )
+        ) is None:
+            continue
+        answer_id, edited, anchors = recorded
+        if edited:
+            if answer_id not in added and answer_id not in updated_ids:
+                updated_ids.append(answer_id)
+        elif answer_id not in added:
+            added.append(answer_id)
         _drop_staged_chat_order(evt, item.id)
     return anchors
 
@@ -871,11 +883,6 @@ def _record_staged_and_queued(evt: BaseHookEvent) -> None:
     updated_ids: list[str] = []
     events = evt.ctx.t.events
     typed = _typed_chat_orders(evt, events)
-    for item in typed:
-        if not item.replied_to and item.prompt_id:
-            item.replied_to = assistant_before_owner_message(
-                events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
-            )
     queued = _stage_queued_chat_orders(evt, events)
     try:
         anchors = _drain_chat_orders(evt, typed, added, updated_ids, None)
