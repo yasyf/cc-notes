@@ -17,10 +17,10 @@ from contextlib import suppress
 from datetime import datetime
 from itertools import takewhile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
-from captain_hook import BaseHookEvent, CommandLine, CustomCondition, SessionSlot
+from captain_hook import BaseHookEvent, CommandLine, CustomCondition, HarnessOrigin, SessionSlot, UserPromptSubmitEvent, prompt_origin
 from captain_hook.session import state_root
 from captain_hook.state import SeenKeys
 from captain_hook.util import reqenv
@@ -35,7 +35,7 @@ RECENT_PROMPT_LIMIT = 20
 SHINGLE_WORDS = 4
 TEMPLATE_SHARE = 0.5
 ANSWERS_SCOPE = "answers"
-AGENT_LAUNCH_ENV_VARS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_LONG_RUNNING_LANE")
+OWNER_PROMPT_ORIGINS = frozenset({"typed", "queued", "slack_dm"})
 ANSWER_METADATA_PREFIXES = ("Question: ", "Options: ", "Notes: ", "Preview: ", "Time: ")
 NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
@@ -58,9 +58,9 @@ CC_NOTES_KEY_LEN = 32
 AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
 STORAGE_KEY = "storage"
 
-EXCLUDED_PROMPT_PREFIX_RE = re.compile(
-    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:)",
-    re.IGNORECASE,
+CHANNEL_BODY_RE = re.compile(
+    r"\A\s*<channel\s+[^>]*>(?P<body>.*)</channel>\s*\Z",
+    re.DOTALL,
 )
 STRIPPED_PROMPT_BLOCK_RE = re.compile(
     r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
@@ -553,17 +553,139 @@ def answer_text(answer: dict[str, Any]) -> str:
     return " / ".join(answer_body_text(answer).split("\n"))
 
 
-def extract_owner_text(raw: str) -> str:
-    if not raw or EXCLUDED_PROMPT_PREFIX_RE.match(raw):
+class OwnerPrompt(NamedTuple):
+    origin: str
+    text: str
+    query: str
+
+
+def _slack_dm_text(raw: str) -> str:
+    if not (match := CHANNEL_BODY_RE.match(raw)):
         return ""
+    payload = json.loads(match.group("body"))
+    text = payload.get("text")
+    return text.strip() if isinstance(text, str) else ""
+
+
+def clean_owner_words(raw: str) -> str:
     cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
-    if (
-        not cleaned
-        or EXCLUDED_PROMPT_PREFIX_RE.match(cleaned)
-        or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned)
-    ):
+    if not cleaned or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned):
         return ""
     return cleaned
+
+
+def _source_raw_text(source: str | UserEvent | AttachmentEvent) -> str:
+    match source:
+        case str():
+            return source
+        case UserEvent():
+            return source.text
+        case AttachmentEvent():
+            return source.detail.prompt or "" if isinstance(source.detail, QueuedCommand) else ""
+    return ""
+
+
+def is_user_prompt_row(event: Any) -> bool:
+    return (
+        isinstance(event, UserEvent)
+        and not event.meta.is_meta
+        and not event.meta.is_sidechain
+        and not event.meta.is_compact_summary
+        and not event.is_agent_injected
+        and not event.mcp_meta
+        and event.prompt_source != "system"
+        and event.source_tool_use_id is None
+        and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
+    )
+
+
+def first_user_prompt_index(events: Sequence[Any], *, window_start: int = 0) -> int | None:
+    if window_start > 0:
+        return None
+    return next((i for i, event in enumerate(events) if is_user_prompt_row(event)), None)
+
+
+def owner_prompt_origin(
+    source: str | UserEvent | AttachmentEvent,
+    *,
+    first: bool = False,
+    has_root: bool = False,
+    harness: HarnessOrigin | None = None,
+) -> str | None:
+    origin = prompt_origin(source, first=first, has_root=has_root, harness=harness)
+    return origin if origin in OWNER_PROMPT_ORIGINS else None
+
+
+def prompt_match_text(raw: str) -> str:
+    if prompt_origin(raw) == "slack_dm":
+        return _slack_dm_text(raw)
+    return clean_owner_words(raw)
+
+
+def _find_prompt_row(
+    events: Sequence[Any],
+    raw: str,
+    prompt_id: str | None,
+) -> tuple[int, UserEvent] | None:
+    target = normalize_owner_text(prompt_match_text(raw))
+    if not target:
+        return None
+    if prompt_id:
+        for idx, event in enumerate(events):
+            if (
+                isinstance(event, UserEvent)
+                and event.prompt_id == prompt_id
+                and normalize_owner_text(prompt_match_text(event.text)) == target
+            ):
+                return idx, event
+        return None
+    for idx in range(len(events) - 1, -1, -1):
+        event = events[idx]
+        if isinstance(event, UserEvent) and normalize_owner_text(prompt_match_text(event.text)) == target:
+            return idx, event
+    return None
+
+
+def owner_prompt_for_event(
+    evt: UserPromptSubmitEvent,
+    *,
+    first: bool | None = None,
+    read_transcript: bool = True,
+) -> OwnerPrompt | None:
+    raw = evt.user_prompt or ""
+    has_root = evt.ctx.root_transcript is not None
+    source: str | UserEvent = raw
+    if read_transcript:
+        events = evt.ctx.t.events
+        first_idx = first_user_prompt_index(events, window_start=evt.ctx.window_start)
+        if (found := _find_prompt_row(events, raw, evt._raw.get("prompt_id"))) is not None:
+            row_idx, source = found
+            is_first = evt.ctx.window_start == 0 and (first_idx is None or row_idx <= first_idx)
+        else:
+            is_first = evt.ctx.window_start == 0 and first_idx is None
+    else:
+        is_first = bool(first)
+    if not (origin := owner_prompt_origin(source, first=is_first, has_root=has_root, harness=evt.harness_origin)):
+        return None
+    if origin == "slack_dm":
+        return OwnerPrompt(origin, text, text) if (text := _slack_dm_text(raw)) else None
+    return OwnerPrompt(origin, cleaned, raw) if (cleaned := clean_owner_words(raw)) else None
+
+
+def extract_owner_text(
+    source: str | UserEvent | AttachmentEvent,
+    *,
+    first: bool = False,
+    has_root: bool = False,
+) -> str:
+    if not isinstance(source, (str, UserEvent, AttachmentEvent)):
+        return ""
+    if not (origin := owner_prompt_origin(source, first=first, has_root=has_root)):
+        return ""
+    raw = _source_raw_text(source)
+    if origin == "slack_dm":
+        return _slack_dm_text(raw)
+    return clean_owner_words(raw)
 
 
 def local_timestamp(at: datetime) -> str:
@@ -588,30 +710,6 @@ def normalize_question_answer(raw_answer: object, options: Sequence[Mapping[str,
             if isinstance(item, str) and item
         ]
         return ", ".join(parts) if parts else None
-    return None
-
-
-def queued_owner_raw(event: Any) -> str | None:
-    if (
-        isinstance(event, AttachmentEvent)
-        and not event.meta.is_sidechain
-        and isinstance(event.detail, QueuedCommand)
-        and event.detail.origin == "human"
-        and event.detail.command_mode in (None, "prompt")
-    ):
-        return event.detail.prompt or ""
-    if (
-        isinstance(event, UserEvent)
-        and event.prompt_source == "queued"
-        and not event.meta.is_meta
-        and not event.meta.is_sidechain
-        and not event.meta.is_compact_summary
-        and not event.interrupted
-        and event.source_tool_use_id is None
-        and not event.mcp_meta
-        and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
-    ):
-        return event.text
     return None
 
 
@@ -691,17 +789,6 @@ def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
             current.pop(head["id"], None)
             current[head["id"]] = head
     return list(current.values())
-
-
-def is_agent_launched(evt: BaseHookEvent) -> bool:
-    if evt.ctx.root_transcript is not None:
-        return True
-    if any(reqenv.getenv(var) for var in AGENT_LAUNCH_ENV_VARS):
-        return True
-    if reqenv.getenv("CLAUDE_CODE_SESSION_ATTENDED") == "0":
-        return True
-    entrypoint = reqenv.getenv("CLAUDE_CODE_ENTRYPOINT") or ""
-    return bool(entrypoint) and entrypoint != "cli"
 
 
 def current_branch(evt: BaseHookEvent) -> str:
@@ -967,7 +1054,7 @@ def unseen_answers(evt: BaseHookEvent, answers: list[dict[str, Any]]) -> list[di
 
 
 def drop_prompt_capture(prompt: str, answers: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not (own := normalize_owner_text(extract_owner_text(prompt))):
+    if not (own := normalize_owner_text(clean_owner_words(prompt))):
         return answers
     return [a for a in answers if normalize_owner_text(answer_body_text(a)) != own]
 
