@@ -25,7 +25,7 @@ from captain_hook import (
 )
 from captain_hook.util import reqenv
 from cc_transcript.filterspec import event_meta
-from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
+from cc_transcript.models import AssistantEvent, AttachmentEvent, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer, extract_sync
 
@@ -53,25 +53,26 @@ from .common import (
     drop_prompt_capture,
     durable_answers,
     extract_owner_text,
+    first_user_prompt_index,
     fit_lines,
     flat_clip,
-    is_agent_launched,
     json_field,
     keep_session_answers,
     local_timestamp,
     matched_answers,
     normalize_owner_text,
     normalize_question_answer,
+    owner_prompt_for_event,
+    owner_prompt_origin,
     parse_answers,
     pick_message,
-    queued_owner_raw,
+    prompt_match_text,
     remember_answer_lines,
     repeats_recent_prompts,
     ruling_line,
     run_cc_notes,
     seen_answer_ids,
     short_id,
-    slack_owner_text,
     tool_output,
     unseen_answers,
     utf8_len,
@@ -87,7 +88,6 @@ CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
 CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
-HUMAN_PROMPT_SOURCES = ("typed", "queued")
 RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
 INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent", "CC_NOTES_HOME": "/dev/null"}
@@ -426,18 +426,6 @@ def _clip_tail(text: str, cap: int = REPLIED_TO_CAP) -> str:
     return text if len(text) <= cap else text[-cap:]
 
 
-def _event_owner_text(event: Any) -> str | None:
-    if (raw := queued_owner_raw(event)) is not None:
-        return extract_owner_text(raw)
-    if isinstance(event, UserEvent) and not (event.meta.is_sidechain or event.meta.is_compact_summary):
-        if any(isinstance(b, ToolResultBlock) for b in event.blocks):
-            return None
-        if event.meta.is_meta:
-            return slack_owner_text(event.text) or None
-        return extract_owner_text(event.text)
-    return None
-
-
 def assistant_before_owner_message(
     events: Sequence[Any],
     text: str,
@@ -454,7 +442,7 @@ def assistant_before_owner_message(
             continue
         if not target:
             continue
-        if (owner_text := _event_owner_text(event)) and normalize_owner_text(owner_text) == target:
+        if (owner_text := extract_owner_text(event)) and normalize_owner_text(owner_text) == target:
             matches.append((event.meta.timestamp, last_assistant))
     if matches:
         if at is not None:
@@ -684,6 +672,22 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
             prompt=_SLACK_OWNER_DM,
             env=INLINE_REPO_ENV,
             state=[PromptAnswerPicks()],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-slack-dm-stage",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "message": {"role": "user", "content": _SLACK_OWNER_DM},
+                }
+            ],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
+        ): Allow(),
+        Input(
+            prompt="cut GHA usage by 90% and switch to cheaper runners",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
             commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
             decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
         ): Allow(),
@@ -716,11 +720,25 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
             decide={"error": AssertionError("active thread_owner message reached decide")},
         ): Allow(),
         Input(
-            prompt="Background task finished:\n<task-notification><status>completed</status><result>CI green</result></task-notification>\nRespond to the user.",
+            prompt="<task-notification>\n<task-id>task-0001</task-id>\n<status>completed</status>\n<summary>Background command finished</summary>\n</task-notification>",
             env=INLINE_REPO_ENV,
             state=[PromptAnswerPicks()],
             commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
             decide={"error": AssertionError("task-notification prompt reached decide")},
+        ): Allow(),
+        Input(
+            prompt='<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n@12:00 PM\n1001 note worker-a>peer:00000001 Placeholder status note.\n</channel>',
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("channel prompt reached decide")},
+        ): Allow(),
+        Input(
+            prompt='Another Claude session sent a message:\n<teammate-message teammate_id="worker-2" color="green">\nPlaceholder peer message.\n</teammate-message>',
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("peer message reached decide")},
         ): Allow(),
         Input(
             prompt=_CROSS_SESSION_DELIVERY_NOTICE,
@@ -729,22 +747,70 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
             commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
             decide={"error": AssertionError("cross-session delivery notice reached decide")},
         ): Allow(),
+        Input(
+            prompt="Fallback: check the cci-drive-binds Cursor agent and post an interim report.",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-wakeup-stage",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "c66f8af7-ad5a-4692-b1ab-f695a1c541cd",
+                    "message": {
+                        "role": "user",
+                        "content": "Fallback: check the cci-drive-binds Cursor agent and post an interim report.",
+                    },
+                }
+            ],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("ScheduleWakeup row reached decide")},
+        ): Allow(),
+        Input(
+            prompt="Wake chat-open-fix (SendMessage) and check staging status.",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-cron-stage",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "66af7475-80a5-4344-977f-ab9d9f2e55d6",
+                    "message": {
+                        "role": "user",
+                        "content": "Wake chat-open-fix (SendMessage) and check staging status.",
+                    },
+                }
+            ],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("CronCreate row reached decide")},
+        ): Allow(),
+        Input(
+            prompt="Read the brief file and implement the change.",
+            env=INLINE_REPO_ENV | {"CLAUDE_JOB_DIR": "/tmp/job-1"},
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("lane brief reached decide")},
+        ): Allow(),
     },
 )
 def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
-    prompt = evt.user_prompt or ""
-    if slack := slack_owner_text(prompt):
-        query = slack
-    elif extract_owner_text(prompt):
-        query = prompt
-    else:
+    if not (owner := owner_prompt_for_event(evt)):
         return
-    if repeats_recent_prompts(evt, query):
+    if repeats_recent_prompts(evt, owner.query):
         return
-    named = matched_answers(evt, query)
-    if not (fresh := drop_prompt_capture(prompt, unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values())))):
+    named = matched_answers(evt, owner.query)
+    if not (fresh := drop_prompt_capture(owner.text, unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values())))):
         return
-    if not (picked := pick_prompt_answer(evt, query, fresh)):
+    if not (picked := pick_prompt_answer(evt, owner.query, fresh)):
         return
     with evt.ctx.s[PromptAnswerPicks].mutate() as state:
         state.lines[picked["id"]] = ruling_line(picked)
@@ -765,27 +831,39 @@ def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     return evt.warn(PROMPT_ANSWERS_HEADER, *lines)
 
 
-def _queued_owner_messages(events: Sequence[Any], state: ChatOrderState) -> tuple[list[tuple[str, datetime, str]], list[str]]:
+def _queued_owner_messages(
+    evt: BaseHookEvent,
+    events: Sequence[Any],
+    state: ChatOrderState,
+) -> tuple[list[tuple[str, datetime, str]], list[str]]:
     start = state.scanned_count if state.scanned_count <= len(events) else 0
     last_assistant = ""
     for event in events[:start]:
         if reply := _assistant_text(event):
             last_assistant = _clip_tail(reply)
+    has_root = evt.ctx.root_transcript is not None
+    first_idx = first_user_prompt_index(events, window_start=evt.ctx.window_start)
     seen = set(state.seen_uuids)
     found: list[tuple[str, datetime, str]] = []
     new_uuids: list[str] = []
-    for event in events[start:]:
+    for idx, event in enumerate(events[start:], start=start):
         if reply := _assistant_text(event):
             last_assistant = _clip_tail(reply)
             continue
-        if (raw := queued_owner_raw(event)) is None:
+        if not (
+            isinstance(event, AttachmentEvent)
+            or (isinstance(event, UserEvent) and event.prompt_source == "queued")
+        ):
+            continue
+        cleaned = extract_owner_text(event, first=idx == first_idx, has_root=has_root)
+        if not cleaned:
             continue
         uuid = str(event.meta.uuid)
         if uuid in seen:
             continue
         seen.add(uuid)
         new_uuids.append(uuid)
-        if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
+        if not SECRET_RE.search(cleaned):
             found.append((cleaned, event.meta.timestamp, last_assistant))
     return found, new_uuids
 
@@ -876,7 +954,7 @@ def _record_chat_order(
 
 def _stage_queued_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
     state = evt.ctx.s.load(ChatOrderState)
-    queued, new_uuids = _queued_owner_messages(events, state)
+    queued, new_uuids = _queued_owner_messages(evt, events, state)
     if len(events) == state.scanned_count and not new_uuids and not queued:
         return []
     deduped: dict[str, tuple[str, datetime, str]] = {}
@@ -894,28 +972,16 @@ def _stage_queued_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list
     return staged
 
 
-def _is_human_prompt_row(event: Any) -> bool:
-    return (
-        isinstance(event, UserEvent)
-        and event.prompt_source in HUMAN_PROMPT_SOURCES
-        and not event.meta.is_meta
-        and not event.meta.is_sidechain
-        and not event.meta.is_compact_summary
-    )
-
-
-def _prompt_row(events: Sequence[Any], item: StagedChatOrder) -> UserEvent | None:
+def _prompt_row(events: Sequence[Any], item: StagedChatOrder) -> tuple[int, UserEvent] | None:
     target = normalize_owner_text(item.text)
-    return next(
-        (
-            event
-            for event in events
-            if isinstance(event, UserEvent)
+    for idx, event in enumerate(events):
+        if (
+            isinstance(event, UserEvent)
             and event.prompt_id == item.prompt_id
-            and normalize_owner_text(extract_owner_text(event.text)) == target
-        ),
-        None,
-    )
+            and normalize_owner_text(prompt_match_text(event.text)) == target
+        ):
+            return idx, event
+    return None
 
 
 def _view_start(events: Sequence[Any]) -> datetime | None:
@@ -927,34 +993,46 @@ def _view_start(events: Sequence[Any]) -> datetime | None:
 
 def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
     typed: list[StagedChatOrder] = []
+    has_root = evt.ctx.root_transcript is not None
+    first_idx = first_user_prompt_index(events, window_start=evt.ctx.window_start)
+
+    def is_owner_row(idx: int, event: UserEvent) -> bool:
+        return owner_prompt_origin(event, first=idx == first_idx, has_root=has_root) is not None
+
     with evt.ctx.s[ChatOrderState].mutate() as state:
         rows = [_prompt_row(events, item) if not item.verified else None for item in state.pending]
-        last_human_pending = max((i for i, row in enumerate(rows) if _is_human_prompt_row(row)), default=-1)
-        matched_uuids = {str(row.meta.uuid) for row in rows if row is not None}
+        last_owner_pending = max(
+            (i for i, match in enumerate(rows) if match is not None and is_owner_row(*match)),
+            default=-1,
+        )
+        matched_uuids = {str(match[1].meta.uuid) for match in rows if match is not None}
         view_start = _view_start(events)
-        later_human_at = max(
+        later_owner_at = max(
             (
                 _utc(event.meta.timestamp)
-                for event in events
-                if _is_human_prompt_row(event) and str(event.meta.uuid) not in matched_uuids
+                for idx, event in enumerate(events)
+                if isinstance(event, UserEvent)
+                and is_owner_row(idx, event)
+                and str(event.meta.uuid) not in matched_uuids
             ),
             default=None,
         )
         kept: list[StagedChatOrder] = []
-        for idx, (item, row) in enumerate(zip(state.pending, rows, strict=True)):
+        for idx, (item, match) in enumerate(zip(state.pending, rows, strict=True)):
             if item.verified:
                 kept.append(item)
                 typed.append(item)
-            elif row is None:
+            elif match is None:
                 item_at = _utc(datetime.fromisoformat(item.at))
                 superseded = (
                     view_start is not None
                     and view_start <= item_at
-                    and (idx < last_human_pending or (later_human_at is not None and later_human_at > item_at))
+                    and (idx < last_owner_pending or (later_owner_at is not None and later_owner_at > item_at))
                 )
                 if not superseded:
                     kept.append(item)
-            elif _is_human_prompt_row(row):
+            elif is_owner_row(*match):
+                row = match[1]
                 item.verified = True
                 if not item.replied_to and item.prompt_id:
                     item.replied_to = assistant_before_owner_message(
@@ -1090,16 +1168,14 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
     if evt.is_subagent or reqenv.is_headless():
         return
     with evt.ctx.s[ChatOrderState].mutate() as state:
-        is_launch = (not state.seen_prompt) and is_agent_launched(evt)
+        first = not state.seen_prompt
         state.seen_prompt = True
-        if is_launch:
-            return
         if not (prompt_id := evt._raw.get("prompt_id")):
             return
-        if not (text := extract_owner_text(evt.user_prompt or "")) or SECRET_RE.search(text):
+        if not (owner := owner_prompt_for_event(evt, first=first, read_transcript=False)) or SECRET_RE.search(owner.text):
             return
         state.pending.append(
-            StagedChatOrder(text=text, at=datetime.now(UTC).isoformat(), prompt_id=prompt_id)
+            StagedChatOrder(text=owner.text, at=datetime.now(UTC).isoformat(), prompt_id=prompt_id)
         )
 
 
@@ -1662,6 +1738,148 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                 },
             ],
             decide={"error": AssertionError("non-owner channel attachment or delivery notice reached decide")},
+        ): Allow(),
+        Input(
+            prompt="",
+            env=INLINE_REPO_ENV,
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="cut GHA usage by 90% and switch to cheaper runners",
+                            at="2026-12-08T22:57:15+00:00",
+                            prompt_id="17b957bc-f27f-445c-b635-e396044067f2",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "910652c5-3da1-4cd3-b38b-797dc57a74b1",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "promptId": "17b957bc-f27f-445c-b635-e396044067f2",
+                    "message": {"role": "user", "content": _SLACK_OWNER_DM},
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0003aaaa"}',
+                "git rev-parse": "feat/x\n",
+            },
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="Fallback: check the cci-drive-binds Cursor agent and post an interim report.",
+                            at="2026-12-10T01:18:00+00:00",
+                            prompt_id="c66f8af7-ad5a-4692-b1ab-f695a1c541cd",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "system",
+                    "subtype": "scheduled_task_fire",
+                    "content": "Claude resuming /loop wakeup (Dec 9 5:18pm)",
+                    "taskId": "43b31bb0",
+                    "cron": "18 17 * * *",
+                    "taskKind": "loop",
+                    "cronKind": "loop",
+                    "sessionKind": "bg",
+                    "isMeta": False,
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-wakeup-row",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "c66f8af7-ad5a-4692-b1ab-f695a1c541cd",
+                    "message": {
+                        "role": "user",
+                        "content": "Fallback: check the cci-drive-binds Cursor agent and post an interim report.",
+                    },
+                },
+            ],
+            decide={"error": AssertionError("ScheduleWakeup fire reached decide")},
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="Wake chat-open-fix (SendMessage) and check staging status.",
+                            at="2026-12-08T20:47:00+00:00",
+                            prompt_id="66af7475-80a5-4344-977f-ab9d9f2e55d6",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "system",
+                    "subtype": "scheduled_task_fire",
+                    "content": "Running scheduled task (Dec 8 12:47pm)",
+                    "taskId": "c6680ac6",
+                    "cron": "47 12 8 12 *",
+                    "sessionKind": "bg",
+                    "isMeta": False,
+                },
+                {
+                    "type": "user",
+                    "uuid": "u-cron-row",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "66af7475-80a5-4344-977f-ab9d9f2e55d6",
+                    "message": {
+                        "role": "user",
+                        "content": "Wake chat-open-fix (SendMessage) and check staging status.",
+                    },
+                },
+            ],
+            decide={"error": AssertionError("CronCreate fire reached decide")},
+        ): Allow(),
+        Input(
+            prompt="",
+            env={"CLAUDE_JOB_DIR": "/tmp/job-1"},
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="Read the brief file and implement the change.",
+                            at="2026-12-09T12:00:00+00:00",
+                            prompt_id="p-lane-brief",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-lane-brief",
+                    "isMeta": False,
+                    "promptSource": "typed",
+                    "promptId": "p-lane-brief",
+                    "message": {"role": "user", "content": "Read the brief file and implement the change."},
+                }
+            ],
+            decide={"error": AssertionError("bg lane opening brief reached decide")},
         ): Allow(),
     },
 )

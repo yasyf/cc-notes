@@ -30,7 +30,6 @@ from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer
 
 from .common import (
-    is_agent_launched,
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
     LLM_INPUT_CAP,
@@ -41,8 +40,10 @@ from .common import (
     answer_notes,
     answer_question,
     cc_notes_mcp_tool,
+    clean_owner_words,
     current_answers,
     extract_owner_text,
+    first_user_prompt_index,
     fit_lines,
     ids_match,
     is_single_command,
@@ -50,12 +51,10 @@ from .common import (
     local_timestamp,
     normalize_owner_text,
     normalize_question_answer,
-    queued_owner_raw,
     resolve_cli_tool,
     ruling_line,
     run_cc_notes,
     short_id,
-    slack_owner_text,
     tool_output,
     utf8_len,
 )
@@ -362,22 +361,6 @@ def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
     return None
 
 
-def _is_owner_prompt_event(event: UserEvent) -> bool:
-    if (
-        event.meta.is_sidechain
-        or event.meta.is_compact_summary
-        or event.interrupted
-        or event.is_agent_injected
-        or event.source_tool_use_id is not None
-        or event.mcp_meta
-        or any(isinstance(b, ToolResultBlock) for b in event.blocks)
-    ):
-        return False
-    if event.meta.is_meta or event.prompt_source == "system":
-        return event.prompt_source in (None, "typed", "queued", "system") and bool(slack_owner_text(event.text))
-    return event.prompt_source in (None, "typed", "queued")
-
-
 def _format_ask_pick(
     question: str,
     raw_answer: object,
@@ -387,10 +370,10 @@ def _format_ask_pick(
     if not question or SECRET_RE.search(question):
         return ""
     answer = normalize_question_answer(raw_answer, options)
-    if not answer or not (cleaned_answer := extract_owner_text(answer)) or SECRET_RE.search(cleaned_answer):
+    if not answer or not (cleaned_answer := clean_owner_words(answer)) or SECRET_RE.search(cleaned_answer):
         return ""
     raw_notes = annotation.get("notes") if isinstance(annotation, Mapping) and isinstance(annotation.get("notes"), str) else ""
-    notes = "" if SECRET_RE.search(raw_notes) else extract_owner_text(raw_notes)
+    notes = "" if SECRET_RE.search(raw_notes) else clean_owner_words(raw_notes)
     text = f"{question} → {cleaned_answer}"
     return f"{text} (Notes: {notes})" if notes else text
 
@@ -444,11 +427,17 @@ def _ask_question_picks(block: ToolResultBlock, use: ToolUseBlock | None) -> lis
     return picks
 
 
-def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) -> list[_OwnerTurn]:
+def _extract_owner_turns(
+    events: Sequence[Any],
+    *,
+    has_root: bool = False,
+    window_start: int = 0,
+) -> list[_OwnerTurn]:
     tool_uses: dict[str, ToolUseBlock] = {}
     turns: list[list[Any]] = []
     by_norm: dict[str, int] = {}
-    for event in events:
+    first_idx = first_user_prompt_index(events, window_start=window_start)
+    for idx, event in enumerate(events):
         if isinstance(event, AssistantEvent) and not event.meta.is_sidechain:
             for block in event.blocks:
                 if isinstance(block, ToolUseBlock):
@@ -461,22 +450,16 @@ def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) ->
                 turns[-1][2] = combined
             continue
         candidates: list[str] = []
-        if (raw := queued_owner_raw(event)) is not None:
-            if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
-                candidates.append(cleaned)
-        elif isinstance(event, UserEvent) and not (event.meta.is_sidechain or event.meta.is_compact_summary):
-            tool_results = [] if event.meta.is_meta else [b for b in event.blocks if isinstance(b, ToolResultBlock)]
+        if isinstance(event, UserEvent) and not (event.meta.is_meta or event.meta.is_sidechain or event.meta.is_compact_summary):
+            tool_results = [b for b in event.blocks if isinstance(b, ToolResultBlock)]
             if tool_results:
                 for block in tool_results:
                     use = tool_uses.get(str(block.tool_use_id))
                     if use is not None and use.name not in ASK_QUESTION_TOOLS:
                         continue
                     candidates.extend(_ask_question_picks(block, use))
-            elif _is_owner_prompt_event(event):
-                if skip_launch and not event.meta.is_meta and event.prompt_source != "system":
-                    skip_launch = False
-                elif (cleaned := extract_owner_text(event.text)) and not SECRET_RE.search(cleaned):
-                    candidates.append(cleaned)
+        if not candidates and (cleaned := extract_owner_text(event, first=idx == first_idx, has_root=has_root)) and not SECRET_RE.search(cleaned):
+            candidates.append(cleaned)
         for text in candidates:
             norm = normalize_owner_text(text)
             if (old := by_norm.get(norm)) is not None:
@@ -732,6 +715,32 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                     "type": "user",
                     "isMeta": True,
                     "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "c66f8af7-ad5a-4692-b1ab-f695a1c541cd",
+                    "message": {
+                        "role": "user",
+                        "content": "Fallback: check the cci-drive-binds Cursor agent and post an interim report.",
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "66af7475-80a5-4344-977f-ab9d9f2e55d6",
+                    "message": {
+                        "role": "user",
+                        "content": "Wake chat-open-fix (SendMessage) and check staging status.",
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
                     "message": {"role": "user", "content": "never run meta commands"},
                 },
                 {
@@ -739,7 +748,19 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                     "message": {"role": "user", "content": "[Cross-session delivery notice] Your message to lane-1 was delivered."},
                 },
             ],
-            decide={"error": AssertionError("non-owner Slack, meta, or delivery notice reached decide")},
+            decide={"error": AssertionError("non-owner Slack, scheduled, meta, or delivery notice reached decide")},
+        ): Allow(),
+        Input(
+            env={"CLAUDE_JOB_DIR": "/tmp/job-1"},
+            transcript=[
+                {
+                    "type": "user",
+                    "isMeta": False,
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "Read the brief file and implement the change."},
+                }
+            ],
+            decide={"error": AssertionError("bg lane opening brief reached decide")},
         ): Allow(),
     },
 )
@@ -749,7 +770,14 @@ def select_compact_owner_orders(evt: PreCompactEvent) -> None:
     agent = agent_key(evt)
     current = evt.ctx.s.load(PendingCompactRestore).owner_orders.get(agent)
     gen = current.generation if current is not None else 0
-    picks = _select_in_force_orders(evt, _extract_owner_turns(evt.ctx.t.events, skip_launch=is_agent_launched(evt)))
+    picks = _select_in_force_orders(
+        evt,
+        _extract_owner_turns(
+            evt.ctx.t.events,
+            has_root=evt.ctx.root_transcript is not None,
+            window_start=evt.ctx.window_start,
+        ),
+    )
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         slot = pending.owner_orders.get(agent)
         if slot is not None and slot.generation > gen:
