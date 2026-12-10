@@ -201,6 +201,7 @@ func newSyncCmd() *cobra.Command {
 					Deferred:      report.Deferred,
 					Restored:      report.Restored,
 					Rounds:        report.Rounds,
+					Queued:        queuedDTOs(report.Queued),
 				}); perr != nil {
 					return perr
 				}
@@ -231,6 +232,14 @@ func newSyncCmd() *cobra.Command {
 				if _, perr := fmt.Fprintf(out, "kept local by default: %s %s, %s; publish it with `ccn local unmark %s`\n", one.Kind, shortID(one.ID), one.Reason, shortID(one.ID)); perr != nil {
 					return perr
 				}
+			}
+			for _, queued := range report.Queued {
+				if _, perr := fmt.Fprintf(out, "queued: another sync of %s is running, held %s; it syncs again for this run before it exits\n", queued.Remote, queued.Holder); perr != nil {
+					return perr
+				}
+			}
+			if report.Rounds == 0 {
+				return syncErr
 			}
 			if _, perr := fmt.Fprintf(out, "rounds: %d\n", report.Rounds); perr != nil {
 				return perr
@@ -271,6 +280,20 @@ type syncDTO struct {
 	Deferred      int            `json:"deferred"`
 	Restored      int            `json:"restored"`
 	Rounds        int            `json:"rounds"`
+	Queued        []queuedDTO    `json:"queued,omitempty"`
+}
+
+type queuedDTO struct {
+	Remote string `json:"remote"`
+	Holder string `json:"holder"`
+}
+
+func queuedDTOs(queued []notes.QueuedSync) []queuedDTO {
+	dtos := make([]queuedDTO, len(queued))
+	for i, q := range queued {
+		dtos[i] = queuedDTO{Remote: q.Remote, Holder: q.Holder}
+	}
+	return dtos
 }
 
 type defaultedDTO struct {

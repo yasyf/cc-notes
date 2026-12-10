@@ -63,6 +63,11 @@ const (
 	checkpointPushBatch = 512
 )
 
+// pushRefBatch bounds the refs one push carries. A host advertising many refs
+// spends a fixed few seconds per push and a fraction of a second per ref it
+// updates, so a bounded batch lands in about a minute.
+var pushRefBatch = 256
+
 var (
 	// ErrSyncContended reports a Sync that exhausted its rounds, or a ref
 	// that never settled under concurrent writers.
@@ -105,6 +110,11 @@ type Report struct {
 	// Deferred counts the remote refs the final round left unfolded and
 	// unpushed because the remote did not send objects their chains lack.
 	Deferred int
+	// QueuedBehind names the process holding this sync's turn when the run
+	// found another sync of the same remote and prefix running and left the
+	// work to it, which syncs again before it exits. A run that took the turn
+	// leaves it empty.
+	QueuedBehind string
 }
 
 // outcome reports what one advance attempt did to a ref.
@@ -159,6 +169,9 @@ type engine struct {
 	// outgoing maps each ref the current round's push carries to its local tip
 	// and the tip the remote last showed.
 	outgoing map[string]gitcmd.RefUpdate
+	// wanted reports whether another sync of this turn's key was requested
+	// since the turn began, so the push yields after its current batch.
+	wanted func() (bool, error)
 }
 
 // Sync converges the local refs/cc-notes/ namespace with remote and pushes
@@ -189,8 +202,10 @@ func Sync(ctx context.Context, s *store.Store, remote string, full bool) (Report
 // as one ledger's ref: it lists, fetches, folds, pushes, and moves the
 // attachments of those refs alone, so converging one entity never waits on
 // the whole namespace. A prefix outside refs/cc-notes/ is an error. One
-// process at a time syncs a prefix: a call while another runs returns an empty
-// Report at once, and the running one syncs again before it returns.
+// process at a time syncs a prefix: a call while another runs returns at once
+// with the holder in QueuedBehind, and the running one syncs again before it
+// returns, stopping its push after the batch in flight so the next run plans
+// afresh.
 func Prefixed(ctx context.Context, s *store.Store, remote string, full bool, prefix string) (Report, error) {
 	if !strings.HasPrefix(prefix, namespace) {
 		return Report{}, fmt.Errorf("sync %s: prefix %q is outside %s", remote, prefix, namespace)
@@ -201,13 +216,16 @@ func Prefixed(ctx context.Context, s *store.Store, remote string, full bool, pre
 	if err := ensureRemote(ctx, s.RecordsGit, remote); err != nil {
 		return Report{}, fmt.Errorf("sync %s: %w", remote, err)
 	}
-	turn, err := s.TakeSyncTurn(trackingLockKey(remote, prefix))
+	turn, holder, err := s.TakeSyncTurn(trackingLockKey(remote, prefix))
 	if err != nil {
 		return Report{}, fmt.Errorf("sync %s: %w", remote, err)
 	}
+	if turn == nil {
+		return Report{QueuedBehind: holder}, nil
+	}
 	var total Report
 	for turn != nil {
-		report, err := converge(ctx, s, remote, full, prefix)
+		report, err := converge(ctx, s, remote, full, prefix, turn.Wanted)
 		total = total.plus(report)
 		if err != nil {
 			return total, errors.Join(err, turn.Close())
@@ -234,8 +252,8 @@ func (r Report) plus(o Report) Report {
 	}
 }
 
-func converge(ctx context.Context, s *store.Store, remote string, full bool, prefix string) (Report, error) {
-	e := &engine{store: s, remote: remote, full: full, prefix: prefix}
+func converge(ctx context.Context, s *store.Store, remote string, full bool, prefix string, wanted func() (bool, error)) (Report, error) {
+	e := &engine{store: s, remote: remote, full: full, prefix: prefix, wanted: wanted}
 	trackingPrefix := syncNamespace + remote + "/"
 	trackingScope := trackingPrefix + strings.TrimPrefix(prefix, namespace)
 	fetchSpec := "+" + prefix + "*:" + trackingScope + "*"
@@ -278,12 +296,12 @@ func converge(ctx context.Context, s *store.Store, remote string, full bool, pre
 		unblocked := slices.DeleteFunc(slices.Clone(pending), func(ref string) bool { return e.blocked[ref] })
 		e.held = len(pending) - len(unblocked)
 		pending = unblocked
-		switch err := e.push(ctx, pending); {
+		switch pushed, err := e.push(ctx, pending); {
 		case err == nil:
 			if err := e.pushCheckpoints(ctx, checkpoints); err != nil {
-				return e.report(round, len(pending)-len(e.rejected)), fmt.Errorf("sync %s: %w", remote, err)
+				return e.report(round, pushed), fmt.Errorf("sync %s: %w", remote, err)
 			}
-			return e.finish(round, len(pending)-len(e.rejected))
+			return e.finish(round, pushed)
 		case errors.Is(err, gitcmd.ErrNonFastForward):
 			if err := contendedBackoff(ctx, round); err != nil {
 				return e.report(round, 0), fmt.Errorf("sync %s: %w", remote, err)
@@ -686,7 +704,15 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 			e.withheld++
 		}
 	}
-	slices.Sort(pending)
+	slices.SortFunc(pending, func(a, b string) int {
+		if created := e.outgoing[a].Old == ""; created != (e.outgoing[b].Old == "") {
+			if created {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
 	return pending, secluded, nil
 }
 
@@ -704,24 +730,37 @@ func contendedBackoff(ctx context.Context, round int) error {
 	}
 }
 
-func (e *engine) push(ctx context.Context, pending []string) (err error) {
+// push pushes pending in batches and returns how many refs landed. Once a
+// batch lands while another sync of this turn is wanted, it stops: the turn's
+// next run plans afresh, new refs first, and pushes the rest.
+func (e *engine) push(ctx context.Context, pending []string) (pushed int, err error) {
 	defer Phase(ctx, fmt.Sprintf("pushing %d refs", len(pending)))()
 	e.rejected = make(map[string]error)
 	if len(pending) == 0 {
-		return nil
+		return 0, nil
 	}
 	lock, err := e.store.TrackingLock(ctx, trackingLockKey(e.remote, e.prefix))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
 	git := e.store.RecordsGit.Holding(lock)
 	for _, batch := range pushBatches(pending) {
-		if err := e.pushRefs(ctx, git, batch); err != nil {
-			return err
+		if pushed > 0 {
+			wanted, err := e.wanted()
+			if err != nil {
+				return pushed - len(e.rejected), err
+			}
+			if wanted {
+				break
+			}
 		}
+		if err := e.pushRefs(ctx, git, batch); err != nil {
+			return pushed - len(e.rejected), err
+		}
+		pushed += len(batch)
 	}
-	return nil
+	return pushed - len(e.rejected), nil
 }
 
 func (e *engine) pushRefs(ctx context.Context, git gitcmd.Held, refs []string) error {
@@ -748,7 +787,7 @@ func pushBatches(pending []string) [][]string {
 	var batches [][]string
 	start, size := 0, 0
 	for i, ref := range pending {
-		if i > start && size+len(ref) > pushArgBudget {
+		if i > start && (size+len(ref) > pushArgBudget || i-start == pushRefBatch) {
 			batches = append(batches, pending[start:i])
 			start, size = i, 0
 		}

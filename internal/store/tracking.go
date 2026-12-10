@@ -93,19 +93,31 @@ type SyncTurn struct {
 }
 
 // TakeSyncTurn records that key's sync is wanted and returns the turn to run
-// it, or nil when another process holds the turn: that process runs the sync
-// again once its current run ends.
-func (s *Store) TakeSyncTurn(key string) (*SyncTurn, error) {
+// it, or nil and the holder's description when another process holds the
+// turn: that process runs the sync again once its current run ends.
+func (s *Store) TakeSyncTurn(key string) (*SyncTurn, string, error) {
 	dir := filepath.Join(s.recordsCommonDir, filepath.Dir(LocalPushInclude))
 	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return nil, fmt.Errorf("sync turn %s: %w", key, err)
+		return nil, "", fmt.Errorf("sync turn %s: %w", key, err)
 	}
 	sum := sha256.Sum256([]byte(syncTurnDomain + key))
 	path := filepath.Join(dir, "sync-"+hex.EncodeToString(sum[:]))
 	if err := os.WriteFile(path+".wanted", nil, 0o600); err != nil {
-		return nil, fmt.Errorf("sync turn %s: %w", key, err)
+		return nil, "", fmt.Errorf("sync turn %s: %w", key, err)
 	}
 	return takeSyncTurn(path)
+}
+
+// Wanted reports whether another sync of this turn's key was requested since
+// the turn began.
+func (t *SyncTurn) Wanted() (bool, error) {
+	switch _, err := os.Stat(t.path + ".wanted"); {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return true, nil
 }
 
 // Next ends the turn and returns the next one when the sync was wanted again
@@ -114,35 +126,34 @@ func (t *SyncTurn) Next() (*SyncTurn, error) {
 	if err := t.lock.Close(); err != nil {
 		return nil, err
 	}
-	switch _, err := os.Stat(t.path + ".wanted"); {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil, nil
-	case err != nil:
+	wanted, err := t.Wanted()
+	if err != nil || !wanted {
 		return nil, err
 	}
-	return takeSyncTurn(t.path)
+	turn, _, err := takeSyncTurn(t.path)
+	return turn, err
 }
 
 // Close ends the turn without running the sync again.
 func (t *SyncTurn) Close() error { return t.lock.Close() }
 
-func takeSyncTurn(path string) (*SyncTurn, error) {
+func takeSyncTurn(path string) (*SyncTurn, string, error) {
 	//nolint:gosec // G304: the lock is this records repository's own file under its git common directory, named by a digest.
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	switch err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); {
 	case errors.Is(err, syscall.EWOULDBLOCK):
-		return nil, lock.Close()
+		return nil, managed.DescribeHolder(lock), lock.Close()
 	case err != nil:
-		return nil, errors.Join(err, lock.Close())
+		return nil, "", errors.Join(err, lock.Close())
 	}
 	if err := os.Remove(path + ".wanted"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, errors.Join(err, lock.Close())
+		return nil, "", errors.Join(err, lock.Close())
 	}
 	if err := managed.RecordHolder(lock); err != nil {
-		return nil, errors.Join(err, lock.Close())
+		return nil, "", errors.Join(err, lock.Close())
 	}
-	return &SyncTurn{lock: lock, path: path}, nil
+	return &SyncTurn{lock: lock, path: path}, "", nil
 }

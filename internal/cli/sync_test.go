@@ -290,6 +290,39 @@ func TestSyncLeanAndJSON(t *testing.T) {
 	}
 }
 
+func TestSyncWhileAnotherHoldsTheTurnSaysItQueued(t *testing.T) {
+	dir, bare := initRepoWithRemote(t)
+	mustRun(t, dir, "note", "add", "Queued")
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	turn, _, err := s.TakeSyncTurn("origin")
+	if err != nil || turn == nil {
+		t.Fatalf("TakeSyncTurn(origin) = %v, %v, want the free turn", turn, err)
+	}
+	t.Cleanup(func() { _ = turn.Close() })
+
+	out := mustRun(t, dir, "sync")
+	if want := "queued: another sync of origin is running, held by pid "; !strings.HasPrefix(out, want) || strings.Contains(out, "rounds: ") {
+		t.Fatalf("sync while the turn is held = %q, want a line starting %q and no rounds", out, want)
+	}
+	report := mustJSON[struct {
+		Rounds int `json:"rounds"`
+		Queued []struct {
+			Remote string `json:"remote"`
+			Holder string `json:"holder"`
+		} `json:"queued"`
+	}](t, mustRun(t, dir, "sync", "--json"))
+	if report.Rounds != 0 || len(report.Queued) != 1 || report.Queued[0].Remote != "origin" || !strings.HasPrefix(report.Queued[0].Holder, "by pid ") {
+		t.Fatalf("sync --json while the turn is held = %+v, want origin queued behind a pid", report)
+	}
+	if refs := gittest.Git(t, bare, "for-each-ref", "refs/cc-notes/"); refs != "" {
+		t.Fatalf("remote refs = %q, want none while queued", refs)
+	}
+}
+
 // TestSyncCmdDerivesWiredRemote proves `cc-notes sync` with no --remote targets
 // the sole cc-notes-wired remote (here a non-origin "upstream") rather than the
 // hard-coded origin: reverting the wired-remote fan-out in newSyncCmd makes this
