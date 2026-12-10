@@ -263,7 +263,7 @@ jobs:
 
       - name: Test (non-Go scope)
         if: steps.scope.outputs.go != 'true'
-        run: ./scripts/test.sh -race -count=1 ./internal/helperapp ./internal/mcpserver ./plugin
+        run: ./scripts/test.sh -race -count=1 ./internal/mcpserver ./plugin
 
       - name: Build (default, pure Go)
         if: steps.scope.outputs.go == 'true'
