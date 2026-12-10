@@ -186,6 +186,7 @@ from hooks.compact import (
     PendingCompactEntities,
     PendingCompactRestore,
     PendingRestoreParts,
+    PendingRestoreWork,
     PickedOwnerOrder,
     RESTORE_PART_BUDGET,
     TouchedEntities,
@@ -194,11 +195,13 @@ from hooks.compact import (
     WRITTEN_LINE_CAP,
     WRITTEN_NOTES_BUDGET,
     WRITTEN_NOTES_LEAD,
+    WrittenNotes,
     _classify,
     _next_restore_part,
     continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
+    record_written_notes,
     restore_after_compact,
     restore_after_precompact,
     select_compact_owner_orders,
@@ -4575,79 +4578,6 @@ SESSION_START_ISO = "2026-12-09T22:00:00Z"
 SESSION_START_TS = datetime.fromisoformat(SESSION_START_ISO).timestamp()
 
 
-def _session_start_entry(timestamp: str = SESSION_START_ISO) -> dict:
-    return {"type": "user", "timestamp": timestamp, "message": {"role": "user", "content": "start"}}
-
-
-def _tool_entries(
-    tool_id: str,
-    tool: str,
-    tool_input: dict,
-    timestamp: str,
-    *,
-    sidechain: bool = False,
-    is_error: bool = False,
-    include_result: bool = True,
-) -> list[dict]:
-    assistant: dict = {
-        "type": "assistant",
-        "timestamp": timestamp,
-        "message": {
-            "role": "assistant",
-            "content": [{"type": "tool_use", "id": tool_id, "name": tool, "input": tool_input}],
-        },
-    }
-    if sidechain:
-        assistant["isSidechain"] = True
-    entries = [assistant]
-    if include_result:
-        entries.append(
-            {
-                "type": "user",
-                "timestamp": timestamp,
-                "message": {
-                    "role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": "ok", "is_error": is_error}],
-                },
-            }
-        )
-    return entries
-
-
-def _md_write_entries(
-    tool_id: str,
-    path: Path,
-    timestamp: str,
-    *,
-    tool: str = "Write",
-    sidechain: bool = False,
-    is_error: bool = False,
-    include_result: bool = True,
-) -> list[dict]:
-    tool_input = (
-        {"file_path": str(path), "old_string": "a", "new_string": "b"}
-        if tool == "Edit"
-        else {"file_path": str(path), "content": "..."}
-    )
-    return _tool_entries(
-        tool_id, tool, tool_input, timestamp, sidechain=sidechain, is_error=is_error, include_result=include_result
-    )
-
-
-def _bash_entries(
-    tool_id: str,
-    command: str,
-    timestamp: str,
-    *,
-    sidechain: bool = False,
-    is_error: bool = False,
-    include_result: bool = True,
-) -> list[dict]:
-    return _tool_entries(
-        tool_id, "Bash", {"command": command}, timestamp, sidechain=sidechain, is_error=is_error, include_result=include_result
-    )
-
-
 def _write_md(path: Path, text: str, ts: float) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -4668,13 +4598,12 @@ def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
     a = _write_md(d1 / "a.md", "\n\n# Plan A\nbody\n", ts_a)
     b = _write_md(d1 / "b.md", "# Plan B\nmore\n", ts_b)
     c = _write_md(d2 / "c.md", "# Plan C\nheredoc\n", ts_c)
-    entries = [
-        _session_start_entry(),
-        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
-        *_md_write_entries("tu-2", b, "2026-12-09T22:02:00Z", tool="Edit"),
-        *_bash_entries("tu-3", f"cat > {c} <<'EOF'\n# Plan C\nEOF", "2026-12-09T22:03:00Z"),
-    ]
-    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(a), session_dir=tmp_path))
+    record_written_notes(mock_tool_event(tool="Edit", event=Event.PostToolUse, file=str(b), session_dir=tmp_path))
+    record_written_notes(
+        mock_tool_event(tool="Bash", event=Event.PostToolUse, command=f"cat > {c} <<'EOF'\n# Plan C\nEOF", session_dir=tmp_path)
+    )
+    evt = compact_start(monkeypatch, tmp_path)
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     want = [
@@ -4705,11 +4634,8 @@ def test_compact_restore_written_notes_mtime_window(monkeypatch, tmp_path) -> No
     _write_md(d / "notes.txt", "plain text\n", ts_loop)
     _write_md(d / "sub" / "nested.md", "# Nested\n", ts_loop)
     _write_md(other / "x.md", "# Unseeded\n", ts_loop)
-    entries = [
-        _session_start_entry(),
-        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
-    ]
-    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    evt = compact_start(monkeypatch, tmp_path)
+    evt.ctx.s[WrittenNotes].set(WrittenNotes(paths=[str(a)], started=datetime.fromisoformat(SESSION_START_ISO)))
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     want = [
@@ -4727,13 +4653,12 @@ def test_compact_restore_written_notes_mtime_window(monkeypatch, tmp_path) -> No
 
 
 def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> None:
-    """Bash parsing includes literal tee and redirect targets and skips variable, relative, unknown-user, and errored commands."""
+    """Bash parsing includes literal tee and redirect targets and skips variable, relative, and unknown-user commands."""
     tee_dir = tmp_path / "tee"
     home_dir = tmp_path / "home"
     quoted_dir = tmp_path / "quoted"
     var_dir = tmp_path / "var"
     rel_dir = tmp_path / "rel"
-    err_dir = tmp_path / "err"
     monkeypatch.setenv("HOME", str(home_dir))
     ts_quoted = SESSION_START_TS + 60
     ts_tilde = SESSION_START_TS + 120
@@ -4743,18 +4668,16 @@ def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> No
     quoted_md = _write_md(quoted_dir / "q.md", "# Quoted Target\n", ts_quoted)
     _write_md(var_dir / "v.md", "# Var Target\n", ts_log)
     _write_md(rel_dir / "rel.md", "# Relative Target\n", ts_log)
-    err_md = _write_md(err_dir / "err.md", "# Failed Bash\n", ts_log)
-    entries = [
-        _session_start_entry(),
-        *_bash_entries("tu-tee", f"echo hi | tee -a {log_md}", "2026-12-09T22:01:00Z"),
-        *_bash_entries("tu-tilde", "cat >> ~/sub/tilde.md <<'EOF'\nhi\nEOF", "2026-12-09T22:02:00Z"),
-        *_bash_entries("tu-quoted", f'cat >> "{quoted_md}" <<\'EOF\'\nhi\nEOF', "2026-12-09T22:03:00Z"),
-        *_bash_entries("tu-var", f'd={var_dir}; cat > "$d/v.md" <<\'EOF\'\nhi\nEOF', "2026-12-09T22:04:00Z"),
-        *_bash_entries("tu-rel", f"cd {rel_dir} && cat > rel.md <<'EOF'\nhi\nEOF", "2026-12-09T22:05:00Z"),
-        *_bash_entries("tu-user", "cat > ~no_such_user_ccn/u.md <<'EOF'\nhi\nEOF", "2026-12-09T22:06:00Z"),
-        *_bash_entries("tu-err", f"cat > {err_md} <<'EOF'\nhi\nEOF", "2026-12-09T22:07:00Z", is_error=True),
-    ]
-    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    for command in (
+        f"echo hi | tee -a {log_md}",
+        "cat >> ~/sub/tilde.md <<'EOF'\nhi\nEOF",
+        f'cat >> "{quoted_md}" <<\'EOF\'\nhi\nEOF',
+        f'd={var_dir}; cat > "$d/v.md" <<\'EOF\'\nhi\nEOF',
+        f"cd {rel_dir} && cat > rel.md <<'EOF'\nhi\nEOF",
+        "cat > ~no_such_user_ccn/u.md <<'EOF'\nhi\nEOF",
+    ):
+        record_written_notes(mock_tool_event(tool="Bash", event=Event.PostToolUse, command=command, session_dir=tmp_path))
+    evt = compact_start(monkeypatch, tmp_path)
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     want = [
@@ -4772,21 +4695,18 @@ def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> No
         "```",
     ]
     check(
-        "compact written notes bash parsing: literal tee, tilde, and quoted redirects appear while variable, relative, unknown-user, and errored seed nothing",
+        "compact written notes bash parsing: literal tee, tilde, and quoted redirects appear while variable, relative, and unknown-user seed nothing",
         lines == want,
         repr((lines, want)),
     )
 
 
 def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None:
-    """Non-markdown, failed, sidechain, unanswered, deleted, directory, and plain-file-parent writes never reach the restore."""
+    """Non-markdown, deleted, directory, and plain-file-parent writes never reach the restore."""
     ts = SESSION_START_TS + 60
     py_dir = tmp_path / "py"
     py_file = _write_md(py_dir / "code.py", "x = 1\n", ts)
     _write_md(py_dir / "beside.md", "# Beside Python\n", ts)
-    err_md = _write_md(tmp_path / "err" / "failed.md", "# Failed\n", ts)
-    side_md = _write_md(tmp_path / "side" / "side.md", "# Sidechain\n", ts)
-    pending_md = _write_md(tmp_path / "pend" / "pending.md", "# Pending\n", ts)
     gone_md = _write_md(tmp_path / "gone" / "gone.md", "# Gone\n", ts)
     gone_md.unlink()
     dir_md = tmp_path / "dir_case" / "dir.md"
@@ -4794,20 +4714,13 @@ def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None
     os.utime(dir_md, (ts, ts))
     plain = _write_md(tmp_path / "plain_case" / "plain", "x\n", ts)
     under_md = plain / "under.md"
-    entries = [
-        _session_start_entry(),
-        *_md_write_entries("tu-py", py_file, "2026-12-09T22:01:00Z"),
-        *_md_write_entries("tu-err", err_md, "2026-12-09T22:02:00Z", is_error=True),
-        *_md_write_entries("tu-side", side_md, "2026-12-09T22:03:00Z", sidechain=True),
-        *_md_write_entries("tu-pend", pending_md, "2026-12-09T22:04:00Z", include_result=False),
-        *_md_write_entries("tu-gone", gone_md, "2026-12-09T22:05:00Z"),
-        *_md_write_entries("tu-dir", dir_md, "2026-12-09T22:06:00Z"),
-        *_md_write_entries("tu-under", under_md, "2026-12-09T22:07:00Z"),
-    ]
-    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    for target in (py_file, gone_md, dir_md, under_md):
+        record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(target), session_dir=tmp_path))
+    evt = compact_start(monkeypatch, tmp_path)
+    check("compact written notes exclusions: non-md never enters state", str(py_file) not in evt.ctx.s.load(WrittenNotes).paths)
     result = restore_after_compact(evt)
     check(
-        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, deleted, directory, and plain-parent stay out",
+        "compact written notes exclusions: non-md, deleted, directory, and plain-parent stay out",
         result is not None and result.message == COMMANDS_ONLY,
         repr(result),
     )
@@ -4825,11 +4738,8 @@ def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
     """Written notes fill up to WRITTEN_NOTES_BUDGET behind a directory-ls pointer, clipping first lines to WRITTEN_LINE_CAP, spilling past part 1 after the commitments."""
     d = tmp_path / "notes"
     notes = [_write_md(d / f"n{i:03d}.md", f"note-{i:03d}-" + "x" * 300 + "\n", SESSION_START_TS + i + 1) for i in range(120)]
-    entries = [
-        _session_start_entry(),
-        *_md_write_entries("tu-0", notes[0], "2026-12-09T22:01:00Z"),
-    ]
-    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    evt = compact_start(monkeypatch, tmp_path)
+    evt.ctx.s[WrittenNotes].set(WrittenNotes(paths=[str(notes[0])], started=datetime.fromisoformat(SESSION_START_ISO)))
     lines = _drained_restore_lines(evt, restore_after_compact(evt))
     start = lines.index(WRITTEN_NOTES_LEAD)
     end = next((i for i in range(start, len(lines)) if lines[i] == ""), len(lines))
@@ -4863,23 +4773,275 @@ def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
 
 
 def test_compact_restore_written_notes_subagent_excluded(monkeypatch, tmp_path) -> None:
-    """A subagent restore lists no written files, since Claude Code hands it the parent transcript."""
+    """A subagent write lands in shared state for the root restore, while a subagent's own restore still returns nothing."""
     d1, d2 = tmp_path / "d1", tmp_path / "d2"
     ts = SESSION_START_TS + 60
     a = _write_md(d1 / "a.md", "# Plan A\n", ts)
     c = _write_md(d2 / "c.md", "# Plan C\n", ts + 60)
-    entries = [
-        _session_start_entry(),
-        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
-        *_bash_entries("tu-2", f"cat > {c} <<'EOF'\n# Plan C\nEOF", "2026-12-09T22:02:00Z"),
-    ]
-    evt = compact_start(
-        monkeypatch,
-        tmp_path,
-        agent_id="lane-1",
-        transcript=fixture_session(entries),
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(a), session_dir=tmp_path))
+    record_written_notes(
+        mock_tool_event(
+            tool="Bash",
+            event=Event.PostToolUse,
+            command=f"cat > {c} <<'EOF'\n# Plan C\nEOF",
+            agent_id="lane-1",
+            session_dir=tmp_path,
+        )
     )
+    evt = compact_start(monkeypatch, tmp_path, agent_id="lane-1")
     check("compact written notes subagent: excluded and returns None when nothing else restores", restore_after_compact(evt) is None)
+
+
+def test_record_written_notes_records_md_and_subagent_writes(monkeypatch, tmp_path) -> None:
+    """Write, Edit, Bash heredoc/tee, and subagent .md writes land in WrittenNotes for the root restore; non-md and relative/var Bash leave state untouched."""
+    session_dir = tmp_path / "session"
+    d = tmp_path / "notes"
+    ts = SESSION_START_TS + 60
+    x = _write_md(d / "x.md", "# X\n", ts)
+    y = _write_md(d / "y.md", "# Y\n", ts + 10)
+    z = _write_md(d / "z.md", "# Z\n", ts + 20)
+    t = _write_md(d / "t.md", "# T\n", ts + 30)
+    sub = _write_md(d / "sub.md", "# Sub\n", ts + 40)
+
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(x), session_dir=session_dir))
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(x), session_dir=session_dir))
+    record_written_notes(mock_tool_event(tool="Edit", event=Event.PostToolUse, file=str(y), session_dir=session_dir))
+    record_written_notes(
+        mock_tool_event(tool="Bash", event=Event.PostToolUse, command=f"cat <<'EOF' > {z}\n# Z\nEOF", session_dir=session_dir)
+    )
+    record_written_notes(
+        mock_tool_event(tool="Bash", event=Event.PostToolUse, command=f"echo hi | tee {t}", session_dir=session_dir)
+    )
+    record_written_notes(
+        mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(sub), agent_id="lane-1", session_dir=session_dir)
+    )
+
+    loader = mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(x), session_dir=session_dir)
+    state = loader.ctx.s.load(WrittenNotes)
+    check(
+        "recorder: dedupes and stores Write, Edit, Bash heredoc, tee, and subagent .md targets",
+        state.paths == [str(x), str(y), str(z), str(t), str(sub)]
+        and state.started is not None
+        and state.started.tzinfo is not None
+        and state.backfilled is False,
+        repr(state),
+    )
+
+    earlier = datetime(2020, 1, 1, tzinfo=UTC)
+    loader.ctx.s[WrittenNotes].set(WrittenNotes(paths=list(state.paths), started=earlier))
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(x), session_dir=session_dir))
+    check("recorder: keeps earlier started via min(started, now)", loader.ctx.s.load(WrittenNotes).started == earlier)
+
+    later = datetime(2099, 1, 1, tzinfo=UTC)
+    loader.ctx.s[WrittenNotes].set(WrittenNotes(paths=list(state.paths), started=later))
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(x), session_dir=session_dir))
+    lowered = loader.ctx.s.load(WrittenNotes).started
+    check("recorder: lowers later started via min(started, now)", lowered is not None and lowered < later, repr(lowered))
+
+    root_res = restore_after_compact(compact_start(monkeypatch, session_dir))
+    root_msg = root_res.message if root_res else ""
+    check(
+        "recorder: root restore lists subagent write alongside root writes",
+        root_res is not None and all(name in root_msg for name in ("x.md", "y.md", "z.md", "t.md", "sub.md")),
+        repr(root_res),
+    )
+    check(
+        "recorder: subagent restore still returns nothing",
+        restore_after_compact(compact_start(monkeypatch, session_dir, agent_id="lane-1")) is None,
+    )
+
+    untouched = tmp_path / "untouched"
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(d / "code.py"), session_dir=untouched))
+    record_written_notes(mock_tool_event(tool="Bash", event=Event.PostToolUse, command="cat > rel.md <<'EOF'\nhi\nEOF", session_dir=untouched))
+    record_written_notes(mock_tool_event(tool="Bash", event=Event.PostToolUse, command='cat > "$DIR/v.md" <<\'EOF\'\nhi\nEOF', session_dir=untouched))
+    check(
+        "recorder: non-md, relative, and variable Bash leave state untouched",
+        not (untouched / "written_notes.json").exists(),
+    )
+
+
+def test_compact_restore_written_notes_window_independent(monkeypatch, tmp_path) -> None:
+    """Recorded WrittenNotes appear in the restore even when the transcript holds none of those writes."""
+    d = tmp_path / "notes"
+    ts = SESSION_START_TS + 60
+    a = _write_md(d / "brief.md", "# Brief\n", ts)
+    b = _write_md(d / "checklist.md", "# Checklist\n", ts + 60)
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(a), session_dir=tmp_path))
+    record_written_notes(mock_tool_event(tool="Edit", event=Event.PostToolUse, file=str(b), session_dir=tmp_path))
+    unrelated_transcript = fixture_session(
+        [{"type": "user", "timestamp": SESSION_START_ISO, "message": {"role": "user", "content": "keep going"}}]
+    )
+    res = restore_after_compact(compact_start(monkeypatch, tmp_path, transcript=unrelated_transcript))
+    msg = res.message if res else ""
+    check(
+        "written notes window independence: lists recorded files absent from transcript",
+        res is not None and "brief.md | " in msg and "checklist.md | " in msg,
+        repr(res),
+    )
+
+
+def test_compact_restore_post_tool_fallback(monkeypatch, tmp_path) -> None:
+    """When SessionStart was skipped, the next PostToolUse runs the restore and re-arms summary_scan without running summary-only retries."""
+    fallback_dir = tmp_path / "fallback"
+    d = fallback_dir / "notes"
+    ts = SESSION_START_TS + 60
+    plan = _write_md(d / "plan.md", "# Pending Work\n", ts)
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(plan), session_dir=fallback_dir))
+    mark_pending_compact_restore(mock_event("PreCompact", session_dir=fallback_dir))
+
+    tool_evt = mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=fallback_dir)
+    tool_evt._raw["session_id"] = "s-restore"
+    monkeypatch.setattr(
+        tool_evt.ctx,
+        "call_cli",
+        stub_cli(
+            {
+                ledger_list(tool_evt): json.dumps([{"id": "led1111aaaa"}]),
+                ("ledger", "show", "led1111aaaa", "--json"): json.dumps(
+                    {"rows": [{"key": "ship", "fields": {"item": "ship it", "status": "open"}}]}
+                ),
+            }
+        ),
+    )
+    check("post-tool fallback: PendingRestoreWork matches pending entities", check_condition(PendingRestoreWork(), tool_evt))
+    res = continue_compact_restore(tool_evt)
+    msg = res.message if res else ""
+    check(
+        "post-tool fallback: returns part 1 with commitments and md list",
+        res is not None
+        and COMMITMENT_COMMANDS[0] in msg
+        and "ship [open] ship it" in msg
+        and WRITTEN_NOTES_LEAD in msg
+        and f"plan.md | {_short_time(ts)} | # Pending Work" in msg,
+        repr(res),
+    )
+    pending = tool_evt.ctx.s.load(PendingCompactRestore)
+    check(
+        "post-tool fallback: clears entities and re-arms summary_scan",
+        "main" not in pending.entities and pending.summary_scan.get("main") == "",
+        repr(pending),
+    )
+
+    summary_transcript = fixture_session(
+        [{"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Never merge without approval"}}]
+    )
+    second_tool = mock_tool_event(
+        tool="Edit", event=Event.PostToolUse, file="m.py", transcript=summary_transcript, session_dir=fallback_dir
+    )
+    check(
+        "post-tool fallback: second PostToolUse does not run summary-only scan",
+        continue_compact_restore(second_tool) is None and second_tool.ctx.s.load(PendingCompactRestore).summary_scan.get("main") == "",
+        repr(second_tool.ctx.s.load(PendingCompactRestore)),
+    )
+
+    prompt_evt = mock_event("UserPromptSubmit", prompt="continue", transcript=summary_transcript, session_dir=fallback_dir)
+    monkeypatch.setattr(prompt_evt.ctx, "call_cli", stub_cli({RESTORE_LIST: "[]"}))
+    monkeypatch.setattr(prompt_evt.ctx, "git", lambda *a: None)
+    prompt_res = restore_after_precompact(prompt_evt)
+    check(
+        "post-tool fallback: UserPromptSubmit still runs the deferred summary scan",
+        prompt_res is not None and f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval" in prompt_res.message,
+        repr(prompt_res),
+    )
+
+    parts_dir = tmp_path / "parts"
+    seed_evt = mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=parts_dir)
+    seed_evt.ctx.s[PendingCompactRestore].set(PendingCompactRestore(parts={"main": ["next part", "last part"]}))
+    next_res = continue_compact_restore(seed_evt)
+    check(
+        "post-tool fallback: with only parts queued returns the next part",
+        next_res is not None
+        and next_res.message == "next part"
+        and seed_evt.ctx.s.load(PendingCompactRestore).parts.get("main") == ["last part"],
+        repr((next_res, seed_evt.ctx.s.load(PendingCompactRestore))),
+    )
+
+
+def test_precompact_marks_pending_without_reading_transcript(tmp_path) -> None:
+    """PreCompact marks pending entities and empty summary_scan even when reading the transcript raises EvidenceIncomplete."""
+    from captain_hook.snapshots.client import EvidenceIncomplete
+    from captain_hook.transcripts import LazyTranscript, TranscriptPins
+
+    def boom():
+        raise EvidenceIncomplete("stale", "deadline exceeded")
+
+    pre = mock_event("PreCompact", session_dir=tmp_path)
+    pre.ctx.transcript = LazyTranscript(TranscriptPins(boom), seed=True)
+    res = mark_pending_compact_restore(pre)
+    pending = pre.ctx.s.load(PendingCompactRestore)
+    check(
+        "precompact no-transcript: warns and marks entities with empty summary_scan",
+        res is not None
+        and res.message == PRECOMPACT_STEERING
+        and "main" in pending.entities
+        and pending.summary_scan.get("main") == "",
+        repr((res, pending)),
+    )
+
+
+def test_compact_restore_survives_evidence_incomplete_summary(monkeypatch, tmp_path) -> None:
+    """When reading the compaction summary raises EvidenceIncomplete, SessionStart and PostToolUse restore still return part 1 and keep summary_scan armed."""
+    from captain_hook.snapshots.client import EvidenceIncomplete
+    from captain_hook.transcripts import LazyTranscript, TranscriptPins
+
+    def boom():
+        raise EvidenceIncomplete("stale", "deadline exceeded")
+
+    ss_dir = tmp_path / "session-start"
+    ts = SESSION_START_TS + 60
+    note = _write_md(ss_dir / "notes" / "todo.md", "# Todo\n", ts)
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(note), session_dir=ss_dir))
+    mark_pending_compact_restore(mock_event("PreCompact", session_dir=ss_dir))
+
+    ss_evt = compact_start(monkeypatch, ss_dir)
+    monkeypatch.setattr(
+        ss_evt.ctx,
+        "call_cli",
+        stub_cli(
+            {
+                ledger_list(ss_evt): json.dumps([{"id": "led2222bbbb"}]),
+                ("ledger", "show", "led2222bbbb", "--json"): json.dumps(
+                    {"rows": [{"key": "verify", "fields": {"item": "verify CI", "status": "open"}}]}
+                ),
+            }
+        ),
+    )
+    ss_evt.ctx.transcript = LazyTranscript(TranscriptPins(boom), seed=True)
+    ss_res = restore_after_compact(ss_evt)
+    ss_msg = ss_res.message if ss_res else ""
+    ss_pending = ss_evt.ctx.s.load(PendingCompactRestore)
+    check(
+        "summary EvidenceIncomplete SessionStart: still returns part 1 with commitments and md list and keeps summary_scan armed",
+        ss_res is not None
+        and COMMITMENT_COMMANDS[0] in ss_msg
+        and "verify [open] verify CI" in ss_msg
+        and f"todo.md | {_short_time(ts)} | # Todo" in ss_msg
+        and "main" not in ss_pending.entities
+        and ss_pending.summary_scan.get("main") == "",
+        repr((ss_res, ss_pending)),
+    )
+
+    post_dir = tmp_path / "post-tool"
+    post_note = _write_md(post_dir / "notes" / "next.md", "# Next\n", ts)
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(post_note), session_dir=post_dir))
+    mark_pending_compact_restore(mock_event("PreCompact", session_dir=post_dir))
+
+    post_evt = mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=post_dir)
+    post_evt._raw["session_id"] = "s-restore"
+    monkeypatch.setattr(post_evt.ctx, "call_cli", stub_cli({ledger_list(post_evt): "[]"}))
+    post_evt.ctx.transcript = LazyTranscript(TranscriptPins(boom), seed=True)
+    post_res = continue_compact_restore(post_evt)
+    post_msg = post_res.message if post_res else ""
+    post_pending = post_evt.ctx.s.load(PendingCompactRestore)
+    check(
+        "summary EvidenceIncomplete PostToolUse: still returns part 1 with commitments and md list and keeps summary_scan armed",
+        post_res is not None
+        and COMMITMENT_COMMANDS[0] in post_msg
+        and f"next.md | {_short_time(ts)} | # Next" in post_msg
+        and "main" not in post_pending.entities
+        and post_pending.summary_scan.get("main") == "",
+        repr((post_res, post_pending)),
+    )
 
 
 def test_compact_tracker_reads_wrapped_responses(tmp_path) -> None:
@@ -7186,7 +7348,7 @@ def test_compact_owner_orders_excludes_non_owner_text(monkeypatch, tmp_path) -> 
 
     check("compact exclude: decide called once for surviving owner prompts", len(decide_calls) == 1 and decide_calls[0][1] == ["c0", "c1"], repr(decide_calls))
     jev_state = str(decide_calls[0][0])
-    compact_evt = restore_event(monkeypatch, mixed_dir, [], transcript=transcript)
+    compact_evt = restore_event(monkeypatch, mixed_dir, [])
     monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
     result = restore_after_compact(compact_evt)
     msg = result.message if result else ""
