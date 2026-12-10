@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **The compaction restore records written markdown as the session writes it and falls back on the next tool call.** Successful `Write`, `Edit`, and `Bash` (`>`, `>>`, `tee`) calls targeting `.md` files — subagent writes included — now record their paths into per-session state as they happen instead of scanning the 4 MiB transcript tail window, a one-time background pass recovers writes from before the release across the whole transcript history (subagents included), `PreCompact` and the restore no longer fail when the transcript snapshot is slow or incomplete, and a skipped `SessionStart` restore runs on the next `PostToolUse` tool call.
+- **The compaction restore records written markdown as the session writes it and falls back on the next tool call.** Only the root session's own successful `Write`, `Edit`, and `Bash` (`>`, `>>`, `tee`) calls targeting `.md` files now record their paths into per-session state as they happen instead of scanning the 4 MiB transcript tail window, a one-time background pass recovers the root session's earlier writes from before the release across the root transcript history (sidechains and subagents excluded), `PreCompact` and the restore no longer fail when the transcript snapshot is slow or incomplete, and a skipped `SessionStart` restore runs on the next `PostToolUse` tool call.
 
 - **Answer reads work again right after an upgrade.** Since 0.80.1, `answer match`, `answer show`, `answer list --label`, `status`, `relevant` and `answer add` failed with "run cc-notes reindex" on any index an older release wrote. Now the first read after an upgrade builds the new answer index itself.
 

@@ -14,6 +14,7 @@ from captain_hook import (
     BaseHookEvent,
     CustomCondition,
     Event,
+    FromSubagent,
     HookResult,
     Input,
     PostToolUseEvent,
@@ -884,13 +885,14 @@ def _md_targets(name: str, tool_input: Mapping[str, Any]) -> list[Path]:
 @on(
     Event.PostToolUse,
     only_if=[Tool("Write|Edit|Bash")],
+    skip_if=[FromSubagent()],
     tests={
         Input(tool="Write", file="/tmp/plan.md"): Allow(),
         Input(tool="Edit", file="/tmp/notes.md", state=[WrittenNotes(paths=["/tmp/notes.md"])]): Allow(),
         Input(tool="Bash", command="cat <<'EOF' > /tmp/brief.md\nhello\nEOF", state=[WrittenNotes()]): Allow(),
         Input(tool="Write", file="/tmp/main.py", state=[WrittenNotes()]): Allow(),
         Input(tool="Read", file="/tmp/plan.md"): Allow(),
-        Input(tool="Write", file="/tmp/sub.md", agent_id="lane-1", state=[WrittenNotes()]): Allow(),
+        Input(tool="Write", file="/tmp/sub.md", agent_id="lane-1"): Allow(),
     },
 )
 def record_written_notes(evt: PostToolUseEvent) -> HookResult | None:
@@ -921,14 +923,13 @@ def record_written_notes(evt: PostToolUseEvent) -> HookResult | None:
     },
 )
 def backfill_written_notes(evt: PostToolUseEvent) -> None:
-    if evt.is_subagent:
-        return
     paths: list[str] = []
     seen: set[str] = set()
     earliest: datetime | None = None
-    for _, session in tree_lines(evt, '"tool_use"', ".md"):
+    if (root := next(tree_lines(evt, '"tool_use"', ".md"), None)) is not None:
+        _, session = root
         for event in session.events:
-            if not isinstance(event, AssistantEvent):
+            if not isinstance(event, AssistantEvent) or event.meta.is_sidechain:
                 continue
             targets = [
                 path
