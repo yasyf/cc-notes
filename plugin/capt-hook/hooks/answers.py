@@ -1,10 +1,16 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import subprocess
+import threading
+import time
 from collections.abc import Sequence
+from concurrent.futures import Future, wait as wait_futures
+from contextlib import ExitStack
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -22,9 +28,15 @@ from captain_hook import (
     StopEvent,
     Tool,
     UserPromptSubmitEvent,
+    app as captain_app,
+    faults,
     on,
 )
+from captain_hook.dispatch import ASYNC_HOOK_TIMEOUT_SECONDS, background_pool
+from captain_hook.snapshots.client import CURRENT_CLIENT, EvidenceIncomplete, client_scope
+from captain_hook.transcripts import fork_transcript, lazy_transcript, release_transcript
 from captain_hook.util import reqenv
+from captain_hook.worker.service import BACKGROUND_SNAPSHOT_CLIENT
 from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer, extract_sync
@@ -1392,6 +1404,117 @@ def record_chat_orders(evt: BaseHookEvent) -> None:
         _record_staged_and_queued(evt)
 
 
+_STOP_DRAIN_LOCK = threading.Lock()
+_STOP_DRAIN_FUTURES: set[Future[None]] = set()
+
+
+def _stop_drain_overrides(overrides: reqenv.RequestOverrides | None) -> reqenv.RequestOverrides | None:
+    if overrides is None:
+        return None
+    deadline = int((time.time() + ASYNC_HOOK_TIMEOUT_SECONDS) * 1000) if overrides.deadline_unix_ms else 0
+    return replace(
+        overrides,
+        deadline_unix_ms=deadline,
+        abandon=threading.Event(),
+        abandoned=[],
+        evidence_gaps=[],
+        warmups=[],
+        mandatory_completed=[],
+        memo=reqenv.RequestMemo(),
+        mandatory_phase=reqenv.MandatoryPhase(),
+    )
+
+
+def _run_stop_chat_order_drain(
+    evt: StopEvent,
+    app_state: Any,
+    overrides: reqenv.RequestOverrides | None,
+    bg_client: Any,
+    source_path: str | None,
+    use_client_scope: bool,
+) -> None:
+    with ExitStack() as stack:
+        stack.enter_context(captain_app.use_state(app_state))
+        if overrides is not None:
+            stack.enter_context(reqenv.use_request(overrides))
+        if bg_client is not None:
+            token = CURRENT_CLIENT.set(bg_client)
+            stack.callback(CURRENT_CLIENT.reset, token)
+        elif use_client_scope:
+            stack.enter_context(client_scope())
+        transcript = (
+            lazy_transcript(source_path)
+            if source_path and (bg_client is not None or use_client_scope)
+            else evt.ctx.transcript
+        )
+        stack.callback(release_transcript, transcript)
+        fresh = StopEvent(_raw=dict(evt._raw), ctx=evt.ctx.fork(transcript))
+        with fresh.ctx.s[ChatOrderLock].mutate():
+            if not fresh.ctx.s.load(ChatOrderState).pending:
+                return
+            _record_staged_and_queued(fresh)
+
+
+def _finish_stop_chat_order_drain(
+    done: Future[None],
+    overrides: reqenv.RequestOverrides | None,
+    cwd: str | None,
+) -> None:
+    with _STOP_DRAIN_LOCK:
+        _STOP_DRAIN_FUTURES.discard(done)
+    if (exc := done.exception()) is None or isinstance(exc, EvidenceIncomplete):
+        return
+    with ExitStack() as stack:
+        if overrides is not None:
+            stack.enter_context(reqenv.use_request(overrides))
+        faults.record("hook record_chat_orders_on_stop", exc, cwd)
+
+
+def _schedule_stop_chat_order_drain(evt: StopEvent) -> Future[None]:
+    app_state = captain_app.current_state()
+    overrides = _stop_drain_overrides(reqenv.current())
+    bg_client = BACKGROUND_SNAPSHOT_CLIENT.get()
+    raw_path = evt._raw.get("transcript_path")
+    source_path = raw_path if isinstance(raw_path, str) and raw_path else None
+    use_client_scope = bg_client is None and source_path is not None and CURRENT_CLIENT.get() is not None
+    if source_path and (bg_client is not None or use_client_scope):
+        hand_off = evt
+    else:
+        hand_off = StopEvent(_raw=dict(evt._raw), ctx=evt.ctx.fork(fork_transcript(evt.ctx.transcript)))
+    cwd = str(evt.cwd) if evt.cwd else None
+    with _STOP_DRAIN_LOCK:
+        future = background_pool().submit(
+            contextvars.Context().run,
+            _run_stop_chat_order_drain,
+            hand_off,
+            app_state,
+            overrides,
+            bg_client,
+            source_path,
+            use_client_scope,
+        )
+        _STOP_DRAIN_FUTURES.add(future)
+    future.add_done_callback(lambda done: _finish_stop_chat_order_drain(done, overrides, cwd))
+    return future
+
+
+def wait_stop_chat_order_drains(timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with _STOP_DRAIN_LOCK:
+            pending = tuple(_STOP_DRAIN_FUTURES)
+        if not pending:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"stop chat-order drain did not finish within {timeout}s")
+        done, not_done = wait_futures(pending, timeout=remaining)
+        if not_done:
+            raise TimeoutError(f"stop chat-order drain did not finish within {timeout}s")
+        for future in done:
+            future.result()
+
+
 @on(
     Event.Stop,
     only_if=[CcNotesAvailable()],
@@ -1402,7 +1525,7 @@ def record_chat_orders(evt: BaseHookEvent) -> None:
             decide={"error": AssertionError("an empty stage reached decide")},
         ): Allow(),
         Input(
-            env=INLINE_REPO_ENV,
+            agent_id="lane-1",
             state=[
                 ChatOrderState(
                     seen_prompt=True,
@@ -1415,22 +1538,23 @@ def record_chat_orders(evt: BaseHookEvent) -> None:
                     ],
                 )
             ],
-            transcript=[
-                {
-                    "type": "user",
-                    "uuid": "u-final",
-                    "promptId": "p-final",
-                    "promptSource": "typed",
-                    "message": {"role": "user", "content": "Never deploy without asking me"},
-                },
-                {
-                    "type": "assistant",
-                    "uuid": "a-final",
-                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood, I will ask first."}]},
-                },
+            decide={"error": AssertionError("a subagent stop reached decide")},
+        ): Allow(),
+        Input(
+            env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"},
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="Never deploy without asking me",
+                            at="2026-12-09T15:00:00+00:00",
+                            prompt_id="p-final",
+                        )
+                    ],
+                )
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
-            commands={"cc-notes answer add": '{"id":"ord0009aaaa"}', "git rev-parse": "feat/x\n"},
+            decide={"error": AssertionError("a headless stop reached decide")},
         ): Allow(),
     },
 )
@@ -1439,10 +1563,7 @@ def record_chat_orders_on_stop(evt: StopEvent) -> None:
         return
     if not evt.ctx.s.load(ChatOrderState).pending:
         return
-    with evt.ctx.s[ChatOrderLock].mutate():
-        if not evt.ctx.s.load(ChatOrderState).pending:
-            return
-        _record_staged_and_queued(evt)
+    _schedule_stop_chat_order_drain(evt)
 
 
 ANSWER_MUTATION_VERBS = ("add", "edit", "supersede")

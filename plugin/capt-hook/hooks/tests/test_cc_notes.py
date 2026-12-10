@@ -33,6 +33,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,6 +71,7 @@ from hooks.answers import (
     refine_user_answers,
     stage_chat_orders,
     stage_prompt_answers,
+    wait_stop_chat_order_drains,
 )
 from hooks.approval import CcNotesCli, CcNotesMcp, cc_notes_mcp_tool
 from hooks.deferred import DeferredNotices, float_deferred_notices
@@ -7785,6 +7787,7 @@ def test_record_chat_orders_failed_write_recovery(monkeypatch, tmp_path) -> None
             added_ids=("fwr0001aaaa",),
         )
         check("failed write retry on Stop: returns None", record_chat_orders_on_stop(stop_evt) is None)
+        wait_stop_chat_order_drains()
         stop_adds = [c for c in stop_calls if c[:3] == ["cc-notes", "answer", "add"]]
         stop_notice = float_deferred_notices(stop_evt)
         check(
@@ -8046,7 +8049,13 @@ def test_record_chat_orders_tool_free_final_turn(monkeypatch, tmp_path) -> None:
             transcript=fixture_session([prior_assistant, final_row, reply_assistant]),
             added_ids=("stp0001aaaa",),
         )
-        check("tool-free turn: Stop records the final instruction and returns None", record_chat_orders_on_stop(stop_evt) is None and stop_evt.ctx.s.load(ChatOrderState).pending == [])
+        check("tool-free turn: Stop hands off drain and returns None", record_chat_orders_on_stop(stop_evt) is None)
+        wait_stop_chat_order_drains()
+        check(
+            "tool-free turn: async Stop drain retires staged candidate",
+            stop_evt.ctx.s.load(ChatOrderState).pending == [],
+            repr(stop_evt.ctx.s.load(ChatOrderState)),
+        )
         stop_adds = [c for c in stop_calls if c[:3] == ["cc-notes", "answer", "add"]]
         check(
             "tool-free turn: recorded from:owner answer on Stop without any PostToolUse",
@@ -8084,6 +8093,172 @@ def test_record_chat_orders_tool_free_final_turn(monkeypatch, tmp_path) -> None:
             "session end: records from:owner answer",
             len([c for c in end_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1,
             repr(end_calls),
+        )
+
+
+def test_record_chat_orders_stop_returns_immediately_under_slow_worker(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-stop-async")
+    with reqenv.use_request(overrides):
+        lock_dir = tmp_path / "slow-worker-lock"
+        slow_text = "keep compact.py untouched"
+        slow_id = "p-slow-1"
+        slow_row = {
+            "type": "user",
+            "uuid": "u-slow-1",
+            "promptId": slow_id,
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T13:00:00Z",
+            "message": {"role": "user", "content": slow_text},
+        }
+        final_text = "Never deploy without asking me"
+        final_id = "p-final-1"
+        final_row = {
+            "type": "user",
+            "uuid": "u-final-1",
+            "promptId": final_id,
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T13:00:10Z",
+            "message": {"role": "user", "content": final_text},
+        }
+        slow_prompt, _ = _chat_order_event(
+            monkeypatch, lock_dir, slow_text, prompt_id=slow_id, transcript=fixture_session([slow_row])
+        )
+        stage_chat_orders(slow_prompt)
+
+        worker_in_lock = threading.Event()
+        release_worker = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def blocking_worker_llm(template, *args, response_model=None, **kwargs):
+            worker_in_lock.set()
+            release_worker.wait(timeout=5)
+            return RetrievalText(retrieval_text="Keep compact.py untouched.")
+
+        slow_evt, slow_calls = _chat_order_event(
+            monkeypatch,
+            lock_dir,
+            "",
+            transcript=fixture_session([slow_row]),
+            llm_fn=blocking_worker_llm,
+            added_ids=("slw0001aaaa",),
+        )
+
+        def run_slow_worker() -> None:
+            try:
+                with reqenv.use_request(overrides):
+                    record_chat_orders(slow_evt)
+            except BaseException as exc:
+                worker_errors.append(exc)
+
+        worker_thread = threading.Thread(target=run_slow_worker)
+        worker_thread.start()
+        try:
+            check("slow worker: entered ChatOrderLock", worker_in_lock.wait(timeout=5))
+            final_prompt, _ = _chat_order_event(
+                monkeypatch,
+                lock_dir,
+                final_text,
+                prompt_id=final_id,
+                transcript=fixture_session([slow_row]),
+                decide_fn=_llm_boom,
+            )
+            stage_chat_orders(final_prompt)
+            stop_evt, stop_calls = _chat_order_event(
+                monkeypatch,
+                lock_dir,
+                "",
+                event="Stop",
+                transcript=fixture_session([slow_row, final_row]),
+                added_ids=("slw0002bbbb",),
+            )
+            started = time.monotonic()
+            stop_res = record_chat_orders_on_stop(stop_evt)
+            elapsed = time.monotonic() - started
+            check(
+                "slow worker: Stop returns at once without waiting on ChatOrderLock",
+                stop_res is None
+                and elapsed < 0.5
+                and worker_thread.is_alive()
+                and not release_worker.is_set()
+                and not stop_calls,
+                f"res={stop_res!r} elapsed={elapsed:.3f}s alive={worker_thread.is_alive()} stop_calls={stop_calls!r}",
+            )
+        finally:
+            release_worker.set()
+            worker_thread.join(timeout=5)
+            wait_stop_chat_order_drains(timeout=5)
+
+        slow_adds = [c for c in slow_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        stop_adds = [c for c in stop_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "slow worker: both worker and queued Stop drain finish cleanly and record once each",
+            not worker_errors
+            and not worker_thread.is_alive()
+            and stop_evt.ctx.s.load(ChatOrderState).pending == []
+            and len(slow_adds) == 1
+            and f"--body={slow_text}\nTime: " in "\n".join(slow_adds[0])
+            and len(stop_adds) == 1
+            and f"--body={final_text}\nTime: " in "\n".join(stop_adds[0]),
+            repr((worker_errors, slow_adds, stop_adds, stop_evt.ctx.s.load(ChatOrderState))),
+        )
+
+        own_dir = tmp_path / "slow-stop-retrieval"
+        own_text = "always wait for green CI"
+        own_id = "p-own-1"
+        own_row = {
+            "type": "user",
+            "uuid": "u-own-1",
+            "promptId": own_id,
+            "promptSource": "typed",
+            "timestamp": "2026-12-09T13:05:00Z",
+            "message": {"role": "user", "content": own_text},
+        }
+        own_prompt, _ = _chat_order_event(
+            monkeypatch, own_dir, own_text, prompt_id=own_id, transcript=fixture_session([own_row])
+        )
+        stage_chat_orders(own_prompt)
+
+        own_llm_entered = threading.Event()
+        release_own_llm = threading.Event()
+
+        def blocking_own_llm(template, *args, response_model=None, **kwargs):
+            own_llm_entered.set()
+            release_own_llm.wait(timeout=5)
+            return RetrievalText(retrieval_text="CI rule: always wait for green CI.")
+
+        own_stop, own_calls = _chat_order_event(
+            monkeypatch,
+            own_dir,
+            "",
+            event="Stop",
+            transcript=fixture_session([own_row]),
+            llm_fn=blocking_own_llm,
+            added_ids=("slw0003cccc",),
+        )
+        try:
+            started = time.monotonic()
+            own_res = record_chat_orders_on_stop(own_stop)
+            own_elapsed = time.monotonic() - started
+            check(
+                "slow stop retrieval: Stop returns at once before retrieval finishes",
+                own_res is None and own_elapsed < 0.5 and not release_own_llm.is_set(),
+                f"res={own_res!r} elapsed={own_elapsed:.3f}s",
+            )
+            check("slow stop retrieval: background drain runs retrieval after Stop returned", own_llm_entered.wait(timeout=5))
+        finally:
+            release_own_llm.set()
+            wait_stop_chat_order_drains(timeout=5)
+
+        own_adds = [c for c in own_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        own_edits = [c for c in own_calls if c[:4] == ["cc-notes", "answer", "edit", "slw0003cccc"]]
+        check(
+            "slow stop retrieval: async drain records order, attaches retrieval text, and clears stage",
+            own_stop.ctx.s.load(ChatOrderState).pending == []
+            and len(own_adds) == 1
+            and f"--body={own_text}\nTime: " in "\n".join(own_adds[0])
+            and len(own_edits) == 1
+            and "CI rule: always wait for green CI." in own_edits[0],
+            repr((own_adds, own_edits, own_stop.ctx.s.load(ChatOrderState))),
         )
 
 
