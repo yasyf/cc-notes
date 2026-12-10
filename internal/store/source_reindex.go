@@ -487,14 +487,64 @@ func (s *Store) finishReindex(ctx context.Context, lock *os.File) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	newAnswers, err := readAnswerTips(db)
+	if err != nil {
+		return err
+	}
 	if err := db.Close(); err != nil {
 		return err
 	}
 	closed = true
+	oldAnswers, knownOld, err := existingAnswerTips(path)
+	if err != nil {
+		return err
+	}
 	if err := os.Rename(staging, path); err != nil {
 		return err
 	}
-	return syncManagedDirectory(path)
+	if err := syncManagedDirectory(path); err != nil {
+		return err
+	}
+	if !knownOld || !maps.Equal(oldAnswers, newAnswers) {
+		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	}
+	return nil
+}
+
+func readAnswerTips(db *bolt.DB) (map[string]model.SHA, error) {
+	tips := make(map[string]model.SHA)
+	err := db.View(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		cursor := root.Bucket([]byte("refs")).Cursor()
+		prefix := []byte(refs.Root(model.KindAnswer))
+		for key, value := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, value = cursor.Next() {
+			tips[string(key)] = model.SHA(value)
+		}
+		return nil
+	})
+	return tips, err
+}
+
+func existingAnswerTips(path string) (map[string]model.SHA, bool, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]model.SHA{}, true, nil
+		}
+		return nil, false, err
+	}
+	db, err := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true})
+	if err != nil {
+		return nil, false, nil
+	}
+	tips, readErr := readAnswerTips(db)
+	closeErr := db.Close()
+	if readErr != nil || closeErr != nil {
+		return nil, false, nil
+	}
+	return tips, true, nil
 }
 
 func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {

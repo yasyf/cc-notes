@@ -756,7 +756,7 @@ func (s *Store) recoverManaged(ctx context.Context, db *bolt.DB) error {
 	if !applied && !unchanged {
 		return fmt.Errorf("pending refs differ from managed transaction: %w", managed.ErrReindex)
 	}
-	return db.Update(func(tx *bolt.Tx) error {
+	if err := db.Update(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
@@ -767,7 +767,22 @@ func (s *Store) recoverManaged(ctx context.Context, db *bolt.DB) error {
 			}
 		}
 		return root.Delete(managedPendingKey)
-	})
+	}); err != nil {
+		return err
+	}
+	if applied && updatesContainAnswer(intent.Updates) {
+		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	}
+	return nil
+}
+
+func updatesContainAnswer(updates []gitcmd.RefUpdate) bool {
+	for _, update := range updates {
+		if parsed, err := refs.Parse(update.Ref); err == nil && parsed.Kind == model.KindAnswer {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedIntent) error {

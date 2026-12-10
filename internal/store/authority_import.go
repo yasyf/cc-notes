@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	bolt "go.etcd.io/bbolt"
 
 	"github.com/yasyf/cc-notes/internal/managed"
+	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/sourcegraph"
+	"github.com/yasyf/cc-notes/model"
 )
 
 // importLegacyAuthority copies the authority managed.LegacyPath holds into
@@ -37,6 +40,7 @@ func (s *Store) importLegacyAuthority(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	var hasAnswers bool
 	err = legacy.View(func(source *bolt.Tx) error {
 		return db.Update(func(tx *bolt.Tx) error {
 			if err := source.ForEach(func(name []byte, bucket *bolt.Bucket) error {
@@ -51,6 +55,13 @@ func (s *Store) importLegacyAuthority(ctx context.Context) (err error) {
 			}); err != nil {
 				return err
 			}
+			if root := tx.Bucket([]byte(managed.Format)); root != nil {
+				if tips := root.Bucket([]byte("refs")); tips != nil {
+					prefix := []byte(refs.Root(model.KindAnswer))
+					key, _ := tips.Cursor().Seek(prefix)
+					hasAnswers = bytes.HasPrefix(key, prefix)
+				}
+			}
 			return importLegacyQueryGenerations(ctx, source, tx)
 		})
 	})
@@ -63,7 +74,13 @@ func (s *Store) importLegacyAuthority(ctx context.Context) (err error) {
 	if err := os.Rename(building, managed.Path(s.recordsCommonDir)); err != nil {
 		return err
 	}
-	return syncManagedDirectory(managed.Path(s.recordsCommonDir))
+	if err := syncManagedDirectory(managed.Path(s.recordsCommonDir)); err != nil {
+		return err
+	}
+	if hasAnswers {
+		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	}
+	return nil
 }
 
 // fenceLegacyAuthority drops the bucket every older binary requires, so one

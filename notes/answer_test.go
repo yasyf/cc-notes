@@ -2,11 +2,15 @@ package notes_test
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/yasyf/cc-notes/internal/gittest"
+	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/model"
 	"github.com/yasyf/cc-notes/notes"
 )
@@ -300,4 +304,114 @@ func TestCreateWithoutTagsStoresAnArrayAndTagsLater(t *testing.T) {
 			t.Errorf("stored create_%s tags = %s, want []", kind, got)
 		}
 	}
+}
+
+func TestAnswersStampTracksOnlyAnswerMutations(t *testing.T) {
+	c, dir := newClient(t)
+	ctx := t.Context()
+	stamp := managed.AnswersStampPath(filepath.Join(dir, ".git"))
+
+	requireMissing := func(step string) {
+		t.Helper()
+		if _, err := os.Stat(stamp); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: stat(%s) = %v, want os.ErrNotExist", step, stamp, err)
+		}
+	}
+	stampMtime := func(step string) int64 {
+		t.Helper()
+		info, err := os.Stat(stamp)
+		if err != nil {
+			t.Fatalf("%s: stat(%s): %v", step, stamp, err)
+		}
+		return info.ModTime().UnixNano()
+	}
+
+	requireMissing("initial")
+
+	note, _, err := c.CreateNote(ctx, notes.NoteSpec{Title: "A note", Body: "body"})
+	if err != nil {
+		t.Fatalf("CreateNote: %v", err)
+	}
+	if _, _, err := c.CreateDoc(ctx, notes.DocSpec{Title: "A doc", Body: "body", When: "always"}); err != nil {
+		t.Fatalf("CreateDoc: %v", err)
+	}
+	if _, err := c.CreateTask(ctx, notes.TaskSpec{Title: "A task", Type: model.TypeTask, Backlog: true}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, _, err := c.CreateLog(ctx, notes.LogSpec{Title: "A log", Entry: "entry"}); err != nil {
+		t.Fatalf("CreateLog: %v", err)
+	}
+	requireMissing("after non-answer creates")
+
+	answer, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "Which cache?", Body: "Redis"})
+	if err != nil {
+		t.Fatalf("CreateAnswer: %v", err)
+	}
+	prev := stampMtime("after CreateAnswer")
+
+	if _, err := c.Answers(ctx, notes.DocumentFilter{}); err != nil {
+		t.Fatalf("Answers: %v", err)
+	}
+	if _, err := c.SearchAnswers(ctx, "Redis", notes.SearchFilter{Limit: -1}); err != nil {
+		t.Fatalf("SearchAnswers: %v", err)
+	}
+	if got := stampMtime("after answer reads"); got != prev {
+		t.Fatalf("answer reads moved stamp from %d to %d", prev, got)
+	}
+
+	editedBody := "updated note"
+	if _, err := c.EditNote(ctx, note.ID, notes.NoteEdit{Body: &editedBody}); err != nil {
+		t.Fatalf("EditNote: %v", err)
+	}
+	if _, err := c.RemoveNote(ctx, note.ID); err != nil {
+		t.Fatalf("RemoveNote: %v", err)
+	}
+	if got := stampMtime("after non-answer edit and remove"); got != prev {
+		t.Fatalf("non-answer mutations moved stamp from %d to %d", prev, got)
+	}
+
+	advance := func(step string) {
+		t.Helper()
+		got := stampMtime(step)
+		if got <= prev {
+			t.Fatalf("%s: stamp mtime = %d, want > %d", step, got, prev)
+		}
+		prev = got
+	}
+
+	if _, err := c.EditAnswer(ctx, answer.ID, notes.AnswerEdit{AddTags: []string{"owner-ruling"}}); err != nil {
+		t.Fatalf("EditAnswer: %v", err)
+	}
+	advance("EditAnswer")
+
+	if _, err := c.VerifyAnswer(ctx, answer.ID); err != nil {
+		t.Fatalf("VerifyAnswer: %v", err)
+	}
+	advance("VerifyAnswer")
+
+	if _, err := c.ExpireAnswer(ctx, answer.ID, "supplanted"); err != nil {
+		t.Fatalf("ExpireAnswer: %v", err)
+	}
+	advance("ExpireAnswer")
+
+	if _, err := c.UnexpireAnswer(ctx, answer.ID); err != nil {
+		t.Fatalf("UnexpireAnswer: %v", err)
+	}
+	advance("UnexpireAnswer")
+
+	replacement, _, err := c.CreateAnswer(ctx, notes.AnswerSpec{Title: "Which cache?", Body: "Memcached"})
+	if err != nil {
+		t.Fatalf("CreateAnswer replacement: %v", err)
+	}
+	advance("CreateAnswer replacement")
+
+	if _, err := c.SupersedeAnswer(ctx, answer.ID, replacement.ID); err != nil {
+		t.Fatalf("SupersedeAnswer: %v", err)
+	}
+	advance("SupersedeAnswer")
+
+	if _, err := c.RemoveAnswer(ctx, replacement.ID); err != nil {
+		t.Fatalf("RemoveAnswer: %v", err)
+	}
+	advance("RemoveAnswer")
 }

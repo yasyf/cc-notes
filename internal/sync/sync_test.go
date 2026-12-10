@@ -1679,3 +1679,79 @@ func TestSyncCarriesCheckpointRefsBesideTheirEntities(t *testing.T) {
 		t.Fatalf("Bob's %s = %s after his sync, want %s", checkpoint, got, ledger.Head)
 	}
 }
+
+func TestSyncTouchesAnswersStampOnlyForAnswers(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+	stampB := managed.AnswersStampPath(filepath.Join(b.Git.Dir, ".git"))
+
+	if _, err := a.Create(t.Context(), []model.Op{model.CreateNote{Nonce: model.NewNonce(), Title: "remote note"}}); err != nil {
+		t.Fatalf("create note: %v", err)
+	}
+	sync(t, a)
+	sync(t, b)
+	if _, err := os.Stat(stampB); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("sync of note created %s: %v", stampB, err)
+	}
+
+	created, err := a.Create(t.Context(), []model.Op{model.CreateAnswer{Nonce: model.NewNonce(), Title: "Cache?", Body: "Redis"}})
+	if err != nil {
+		t.Fatalf("create answer: %v", err)
+	}
+	answerRef := refs.For(model.KindAnswer, created.EntityID())
+	sync(t, a)
+	sync(t, b)
+	info, err := os.Stat(stampB)
+	if err != nil {
+		t.Fatalf("sync of new answer did not create %s: %v", stampB, err)
+	}
+	t1 := info.ModTime().UnixNano()
+
+	sync(t, b)
+	info, err = os.Stat(stampB)
+	if err != nil {
+		t.Fatalf("stat after no-op sync: %v", err)
+	}
+	if got := info.ModTime().UnixNano(); got != t1 {
+		t.Fatalf("no-op sync moved stamp from %d to %d", t1, got)
+	}
+
+	if _, err := a.Append(t.Context(), answerRef, []model.Op{model.SetBody{Body: "Memcached"}}); err != nil {
+		t.Fatalf("append answer: %v", err)
+	}
+	sync(t, a)
+	sync(t, b)
+	info, err = os.Stat(stampB)
+	if err != nil {
+		t.Fatalf("stat after fast-forward sync: %v", err)
+	}
+	t2 := info.ModTime().UnixNano()
+	if t2 <= t1 {
+		t.Fatalf("fast-forward sync stamp = %d, want > %d", t2, t1)
+	}
+
+	if _, err := a.Append(t.Context(), answerRef, []model.Op{model.AddTag{Tag: "from-alice"}}); err != nil {
+		t.Fatalf("alice append: %v", err)
+	}
+	if _, err := b.Append(t.Context(), answerRef, []model.Op{model.AddTag{Tag: "from-bob"}}); err != nil {
+		t.Fatalf("bob append: %v", err)
+	}
+	info, err = os.Stat(stampB)
+	if err != nil {
+		t.Fatalf("stat after bob local append: %v", err)
+	}
+	t3 := info.ModTime().UnixNano()
+	if t3 <= t2 {
+		t.Fatalf("bob local append stamp = %d, want > %d", t3, t2)
+	}
+	sync(t, a)
+	sync(t, b)
+	info, err = os.Stat(stampB)
+	if err != nil {
+		t.Fatalf("stat after merge sync: %v", err)
+	}
+	if got := info.ModTime().UnixNano(); got <= t3 {
+		t.Fatalf("merge sync stamp = %d, want > %d", got, t3)
+	}
+}

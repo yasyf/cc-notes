@@ -63,6 +63,7 @@ from .common import (
     normalize_owner_text,
     normalize_question_answer,
     parse_answers,
+    pick_message,
     queued_owner_raw,
     remember_answer_lines,
     repeats_recent_prompts,
@@ -606,8 +607,10 @@ def rank_prompt_answers(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any
 
 
 def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not (query := pick_message(text)):
+        return None
     asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(rank_prompt_answers(evt, text, fresh), NO_ANSWER_OPTION))}
-    match (decision := evt.decide(text[:LLM_INPUT_CAP], asked)) and decision.answers["answer"]:
+    match (decision := evt.decide(query, asked)) and decision.answers["answer"]:
         case LabelAnswer(choice=choice) if choice != NO_ANSWER:
             return next((a for a in fresh if a["id"] == choice), None)
     return None
