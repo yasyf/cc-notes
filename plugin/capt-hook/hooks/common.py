@@ -41,6 +41,8 @@ NUDGE_MAX_FIRES = 3
 LLM_INPUT_CAP = 6000
 NO_ANSWER = "none"
 OPTION_DESCRIPTION_CAP = 1000
+ANSWER_EXCERPT_CAP = 400
+PICK_MESSAGE_CAP = 1000
 COMPACT_DIGEST_BUDGET = 1200
 PROMPT_ANSWER_BUDGET = 600
 RULING_QUESTION_CAP = 160
@@ -66,6 +68,10 @@ HARNESS_INJECTED_TAG_RE = re.compile(
 )
 STRIPPED_PROMPT_BLOCK_RE = re.compile(
     r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
+    re.DOTALL | re.IGNORECASE,
+)
+SYSTEM_REMINDER_BLOCK_RE = re.compile(
+    r"<system-reminder\b[^>]*>.*?</system-reminder\b[^>]*>",
     re.DOTALL | re.IGNORECASE,
 )
 EXCLUDED_BLOCK_PREFIX_RE = re.compile(
@@ -615,9 +621,31 @@ def queued_owner_raw(event: Any) -> str | None:
     return None
 
 
+def pick_message(text: str) -> str:
+    return flat_clip(SYSTEM_REMINDER_BLOCK_RE.sub("", text), PICK_MESSAGE_CAP)
+
+
+def _duplicates_recorded(question: str, recorded: str) -> bool:
+    q = " ".join(question.split())
+    r = " ".join(recorded.split())
+    if not q or not r:
+        return False
+    if q.casefold() == r.casefold():
+        return True
+    _, sep, chat = q.partition(", chat: ")
+    chat = chat.removesuffix("…")
+    return bool(sep) and bool(chat) and (r.casefold().startswith(chat.casefold()) or chat.casefold().startswith(r.casefold()))
+
+
 def answer_option_text(answer: dict[str, Any]) -> str:
-    recorded = (answer.get("retrieval_text") or "").strip() or answer_text(answer)
-    return flat_clip(f"Question it settled: {answer_question(answer)} | Recorded answer: {recorded}", OPTION_DESCRIPTION_CAP)
+    question = answer_question(answer)
+    if retrieval := (answer.get("retrieval_text") or "").strip():
+        recorded = " ".join(retrieval.split())
+    else:
+        recorded = flat_clip(answer_text(answer), ANSWER_EXCERPT_CAP)
+    if _duplicates_recorded(question, recorded):
+        return flat_clip(f"Recorded answer: {recorded}", OPTION_DESCRIPTION_CAP)
+    return flat_clip(f"Question it settled: {question} | Recorded answer: {recorded}", OPTION_DESCRIPTION_CAP)
 
 
 def answer_options(answers: list[dict[str, Any]], none: str) -> dict[str, str | None]:

@@ -8155,6 +8155,56 @@ def test_prompt_rank_sends_jev_only_the_clipped_prompt_and_short_summaries(monke
     check("rank context: an answer with no summary falls back to its body", options["bare000aaaa"].startswith("the bare answer") and len(options["bare000aaaa"]) == RANK_EXCERPT_CAP, repr(options["bare000aaaa"][:40]))
 
 
+def test_pick_prompt_answer_trims_message_and_drops_full_bodies_and_duplicates(monkeypatch, tmp_path) -> None:
+    bare = durable_answer("bare001aaaa", title="Which bare rule?", body="the bare answer " + "z" * 900)
+    chat = {
+        "id": "chat002bbbb",
+        "title": "2026-12-08 21:55 PST, chat: if ite slower we still want it as an option",
+        "body": "if ite slower we still want it as an option kist witj its cost\nTime: 2026-12-08 21:55 PST",
+        "tags": ["from:owner", "scope:durable", "source:chat"],
+    }
+    prompt = '<system-reminder>hook context</system-reminder>\n<pasted_content id="p1">pasted thread</pasted_content>\nwhich rule applies? ' + "p" * 3000
+    asked: list[tuple[object, dict]] = []
+    evt = prompt_event(monkeypatch, tmp_path, [bare, chat], prompt=prompt)
+    monkeypatch.setattr(evt.ctx, "decide", stub_decide(PICK_NONE, asked))
+    pick_prompt_answer(evt, prompt, [bare, chat])
+    state, questions = asked[0]
+    options = dict(questions["answer"].options)
+    check(
+        "pick context: state strips system reminders, keeps the owner's paste, and clips to PICK_MESSAGE_CAP",
+        len(state) == common.PICK_MESSAGE_CAP
+        and state.startswith('<pasted_content id="p1">pasted thread</pasted_content> which rule applies?')
+        and "hook context" not in state,
+        repr(state[:80]),
+    )
+    check(
+        "pick context: bare body fallback is clipped to ANSWER_EXCERPT_CAP",
+        options["bare001aaaa"] == f"Question it settled: Which bare rule? | Recorded answer: {common.flat_clip(bare['body'], common.ANSWER_EXCERPT_CAP)}",
+        repr(options["bare001aaaa"]),
+    )
+    check(
+        "pick context: chat order without retrieval_text is not sent twice",
+        options["chat002bbbb"] == "Recorded answer: if ite slower we still want it as an option kist witj its cost",
+        repr(options["chat002bbbb"]),
+    )
+
+    reminder_only: list[tuple[object, dict]] = []
+    evt_empty = prompt_event(monkeypatch, tmp_path / "empty", [bare], prompt="<system-reminder>hook context</system-reminder>")
+    monkeypatch.setattr(evt_empty.ctx, "decide", stub_decide(PICK_NONE, reminder_only))
+    check(
+        "pick context: harness-only prompt skips decide",
+        pick_prompt_answer(evt_empty, "<system-reminder>hook context</system-reminder>", [bare]) is None and not reminder_only,
+        repr(reminder_only),
+    )
+
+    paste_only: list[tuple[object, dict]] = []
+    pasted = '<pasted_content id="p2">the pasted thread</pasted_content>'
+    evt_paste = prompt_event(monkeypatch, tmp_path / "paste", [bare], prompt=pasted)
+    monkeypatch.setattr(evt_paste.ctx, "decide", stub_decide(PICK_NONE, paste_only))
+    pick_prompt_answer(evt_paste, pasted, [bare])
+    check("pick context: a paste-only prompt still reaches decide", [state for state, _ in paste_only] == [pasted], repr(paste_only))
+
+
 def test_prompt_pick_sees_only_the_reranked_top(monkeypatch, tmp_path) -> None:
     answers = [durable_answer(f"rank{i:03d}aaaa", title=f"Which rule {i}?", body=f"rule body {i}") for i in range(PROMPT_PICK_POOL + 3)]
     ranked = [a["id"] for a in reversed(answers)]
