@@ -50,7 +50,6 @@ from hooks.answers import (
     StagedChatOrder,
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
-    CapturedAnswers,
     NO_ANSWER_OPTION,
     PROMPT_ANSWER_INSTRUCTIONS,
     PROMPT_PICK_POOL,
@@ -68,7 +67,6 @@ from hooks.answers import (
     populate_answer_retrieval_text,
     record_chat_orders,
     record_user_answers,
-    refine_user_answers,
     stage_chat_orders,
     stage_prompt_answers,
 )
@@ -4979,27 +4977,12 @@ def answer_edits(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
     return [c for c in calls if c[:2] == ("answer", "edit")]
 
 
-def captured_then_refined(evt, calls: list[tuple[str, ...]]) -> None:
-    record_user_answers(evt)
-    calls.clear()
-    refine_user_answers(evt)
-
-
 def test_record_user_answers_single(monkeypatch, tmp_path) -> None:
-    """One answer records synchronously with the capture labels and branch, never calling the model or the transcript."""
+    """One answer records with the capture labels and branch; an unjudged scope keeps the heuristic one."""
     evt, calls = answer_event(
         monkeypatch, tmp_path, [question("Which language?", header="Lang", labels=("Go", "Rust"))],
         {"questions": [], "answers": {"Which language?": "Go"}, "annotations": {}},
     )
-
-    def offline(*_a, **_k):
-        raise AssertionError("the foreground capture reached a slow dependency")
-
-    class OfflineTranscript:
-        __getattr__ = offline
-
-    monkeypatch.setattr(evt.ctx, "decide", offline)
-    monkeypatch.setattr(evt.ctx, "transcript", OfflineTranscript())
     check("answer single: records silently", record_user_answers(evt) is None)
     expected = (
         "answer", "add", "--json", *CAPTURE_FLAGS, "--label", "scope:ephemeral", "--label", "header:Lang",
@@ -5080,23 +5063,24 @@ def test_record_user_answers_free_text_notes_and_preview(monkeypatch, tmp_path) 
     check("answer free: preview stays out of the rendered answer", lines.get("ans0001aaaa") == "ans0001 Indent style? → tabs, width 4", repr(lines))
 
 
-def test_refine_user_answers_anchors_paths_and_relabels(monkeypatch, tmp_path) -> None:
-    """The background pass adds in-repo session paths and swaps the scope the model disagrees with."""
+def test_record_user_answers_writes_everything_in_one_add(monkeypatch, tmp_path) -> None:
+    """The model's scope, in-repo session paths and retrieval text ride the one add, and no edit follows it."""
     evt, calls = answer_event(
         monkeypatch, tmp_path, [question("Which language?", labels=("Go", "Rust"))], {"answers": {"Which language?": "Go"}},
-        triage={"durable": binary(0.9)},
+        triage={"durable": binary(0.9)}, retrieval_text="Language choice: use Go.",
         paths=(f"{ANSWER_ROOT}/src/a.go", "/elsewhere/x.go", f"{ANSWER_ROOT}/src/b.go", f"{ANSWER_ROOT}/src/a.go"),
     )
-    captured_then_refined(evt, calls)
+    record_user_answers(evt)
     expected = (
-        "answer", "edit", "ans0001aaaa", "--json", "--rm-label", "scope:ephemeral", "--add-label", "scope:durable",
-        "--add-path", "src/a.go", "--add-path", "src/b.go",
+        "answer", "add", "--json", *CAPTURE_FLAGS, "--label", "scope:durable", "--branch", "feat/x",
+        "--path", "src/a.go", "--path", "src/b.go", "--retrieval-text", "Language choice: use Go.",
+        "--body=Go\nOptions: Go | Rust", "--", "Which language?",
     )
-    check("refine: one edit with relabel and paths", answer_edits(calls) == [expected], repr(calls))
-    check("refine: consumes the captured id", evt.ctx.s.load(CapturedAnswers).ids == {}, repr(evt.ctx.s.load(CapturedAnswers).ids))
+    check("one add: scope, paths and retrieval text on the add", answer_adds(calls) == [expected], repr(calls))
+    check("one add: no edit follows the add", answer_edits(calls) == [], repr(calls))
 
 
-def test_refine_user_answers_prepares_paths_before_model_release(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_prepares_paths_before_model_release(monkeypatch, tmp_path) -> None:
     import spawnllm
     from captain_hook import context
     from captain_hook.context import HookContext
@@ -5127,19 +5111,19 @@ def test_refine_user_answers_prepares_paths_before_model_release(monkeypatch, tm
         return supersede_triage("old0001")
 
     monkeypatch.setattr(spawnllm, "extract_sync", model)
-    captured_then_refined(evt, calls)
+    record_user_answers(evt)
     expected = (
-        "answer", "edit", "ans0001aaaa", "--json", "--rm-label", "scope:ephemeral", "--add-label", "scope:durable",
-        *(arg for i in range(11, 1, -1) for arg in ("--add-path", f"src/p{i}.go")),
+        "answer", "add", "--json", *CAPTURE_FLAGS, "--label", "scope:durable", "--branch", "feat/x",
+        *(arg for i in range(11, 1, -1) for arg in ("--path", f"src/p{i}.go")),
+        "--retrieval-text", "Language choice: use Go.", "--body=Go\nOptions: Go | Rust", "--", "Which language?",
     )
-    retrieval = ("answer", "edit", "ans0001aaaa", "--json", "--retrieval-text", "Language choice: use Go.")
-    check("refine lifetime: bounded relative paths survive release", answer_edits(calls) == [expected, retrieval], repr(calls))
-    check("refine lifetime: supersede choice survives release", ("answer", "supersede", "old0001cccc", "--by", "ans0001aaaa", "--json") in calls, repr(calls))
-    check("refine lifetime: two model calls after release", len(prompts) == 2, repr(prompts))
-    check("refine lifetime: captured ids consumed", evt.ctx.s.load(CapturedAnswers).ids == {}, repr(evt.ctx.s.load(CapturedAnswers).ids))
+    check("record lifetime: bounded relative paths survive release", answer_adds(calls) == [expected], repr(calls))
+    check("record lifetime: no edit follows the add", answer_edits(calls) == [], repr(calls))
+    check("record lifetime: supersede choice survives release", ("answer", "supersede", "old0001cccc", "--by", "ans0001aaaa", "--json") in calls, repr(calls))
+    check("record lifetime: two model calls after release", len(prompts) == 2, repr(prompts))
 
 
-def test_refine_user_answers_retrieval_text_and_failure(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_retrieval_text_and_failure(monkeypatch, tmp_path) -> None:
     evt, calls = answer_event(
         monkeypatch, tmp_path / "ok",
         [question("Which cache backend?", labels=("Redis", "Memcached"))],
@@ -5147,9 +5131,10 @@ def test_refine_user_answers_retrieval_text_and_failure(monkeypatch, tmp_path) -
         triage={"durable": binary(0.1)},
         retrieval_text="Cache backend choice: use Redis.",
     )
-    captured_then_refined(evt, calls)
-    expected = ("answer", "edit", "ans0001aaaa", "--json", "--retrieval-text", "Cache backend choice: use Redis.")
-    check("refine retrieval: writes retrieval text on edit", answer_edits(calls) == [expected], repr(calls))
+    record_user_answers(evt)
+    adds = answer_adds(calls)
+    check("record retrieval: writes retrieval text on the add", len(adds) == 1 and "--retrieval-text" in adds[0] and "Cache backend choice: use Redis." in adds[0], repr(calls))
+    check("record retrieval: no edit", answer_edits(calls) == [], repr(calls))
 
     fail_evt, fail_calls = answer_event(
         monkeypatch, tmp_path / "fail",
@@ -5158,34 +5143,37 @@ def test_refine_user_answers_retrieval_text_and_failure(monkeypatch, tmp_path) -
         triage={"durable": binary(0.95)},
         retrieval_text=TimeoutError("timed out"),
     )
-    captured_then_refined(fail_evt, fail_calls)
-    expected_fail = ("answer", "edit", "ans0001aaaa", "--json", "--rm-label", "scope:ephemeral", "--add-label", "scope:durable")
-    check("refine retrieval: failure still applies scope edit", answer_edits(fail_calls) == [expected_fail], repr(fail_calls))
+    record_user_answers(fail_evt)
+    fail_adds = answer_adds(fail_calls)
+    check("record retrieval: failure still records with the model's scope", len(fail_adds) == 1 and "scope:durable" in fail_adds[0] and "--retrieval-text" not in fail_adds[0], repr(fail_calls))
+    check("record retrieval: failure edits nothing", answer_edits(fail_calls) == [], repr(fail_calls))
 
 
-def test_refine_user_answers_agreeing_triage_without_paths_edits_nothing(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_agreeing_triage_records_ephemeral(monkeypatch, tmp_path) -> None:
     evt, calls = answer_event(
         monkeypatch, tmp_path, [question("Q?")], {"answers": {"Q?": "A"}},
         triage={"durable": binary(0.1)},
     )
-    captured_then_refined(evt, calls)
-    check("refine agree: no edit", answer_edits(calls) == [], repr(calls))
+    record_user_answers(evt)
+    adds = answer_adds(calls)
+    check("record agree: ephemeral add, no edit", len(adds) == 1 and "scope:ephemeral" in adds[0] and answer_edits(calls) == [], repr(calls))
 
 
-def test_refine_user_answers_durable_floor_and_unjudged_scope(monkeypatch, tmp_path) -> None:
-    """p_yes at 0.4 relabels durable, below it stays ephemeral, and a timed-out scope decision edits nothing."""
-    relabel = ("--rm-label", "scope:ephemeral", "--add-label", "scope:durable")
-    for p_yes, want in ((0.4, True), (0.39, False)):
+def test_record_user_answers_durable_floor_and_unjudged_scope(monkeypatch, tmp_path) -> None:
+    """p_yes at 0.4 records durable, below it ephemeral, and a timed-out scope decision keeps the heuristic scope."""
+    for p_yes, want in ((0.4, "scope:durable"), (0.39, "scope:ephemeral")):
         evt, calls = answer_event(monkeypatch, tmp_path / str(p_yes), [question("Q?")], {"answers": {"Q?": "A"}}, triage={"durable": binary(p_yes)})
-        captured_then_refined(evt, calls)
-        check(f"refine floor: p_yes {p_yes} relabels durable is {want}", bool(answer_edits(calls)) is want and (not want or answer_edits(calls)[0][4:] == relabel), repr(calls))
+        record_user_answers(evt)
+        adds = answer_adds(calls)
+        check(f"record floor: p_yes {p_yes} records {want}", len(adds) == 1 and want in adds[0], repr(calls))
     evt, calls = answer_event(monkeypatch, tmp_path / "timeout", [question("Q?")], {"answers": {"Q?": "A"}})
-    captured_then_refined(evt, calls)
-    check("refine timeout: an unjudged scope edits nothing", answer_edits(calls) == [], repr(calls))
+    record_user_answers(evt)
+    adds = answer_adds(calls)
+    check("record timeout: an unjudged scope records the heuristic one", len(adds) == 1 and "scope:ephemeral" in adds[0], repr(calls))
 
 
-def test_refine_user_answers_skips_uncaptured(monkeypatch, tmp_path) -> None:
-    """A deduped answer was never captured, so the background pass makes no calls."""
+def test_record_user_answers_deduped_reads_nothing_more(monkeypatch, tmp_path) -> None:
+    """A deduped answer stops after the recent-titles read, with no transcript, model or write."""
     from captain_hook.transcripts import LazyTranscript, TranscriptPins
 
     evt, calls = answer_event(
@@ -5197,11 +5185,11 @@ def test_refine_user_answers_skips_uncaptured(monkeypatch, tmp_path) -> None:
         raise AssertionError("an uncaptured answer must not load the transcript")
 
     evt.ctx.transcript = LazyTranscript(TranscriptPins(unavailable), seed=True)
-    captured_then_refined(evt, calls)
-    check("refine uncaptured: no calls", calls == [], repr(calls))
+    record_user_answers(evt)
+    check("record deduped: only the recent-titles read", calls == [RECENT_LIST], repr(calls))
 
 
-def test_refine_user_answers_supersedes(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_supersedes(monkeypatch, tmp_path) -> None:
     """A triage naming a candidate supersedes it by full id; the ledger keeps the old id, whose restore resolves to the replacement."""
     old = durable_answer("old0001cccc", title="Which language?", body="Rust")
     evt, calls = answer_event(
@@ -5212,9 +5200,9 @@ def test_refine_user_answers_supersedes(monkeypatch, tmp_path) -> None:
     evt.ctx.s[SessionAnswers].set(SessionAnswers(lines={"old0001cccc": "old0001 Which language? → Rust"}))
     prompts: list[str] = []
     monkeypatch.setattr(evt.ctx, "call_llm", lambda prompt, **kw: prompts.append(str(prompt)) or supersede_triage("old0001"))
-    captured_then_refined(evt, calls)
-    check("refine supersede: supersede argv", ("answer", "supersede", "old0001cccc", "--by", "ans0001aaaa", "--json") in calls, repr(calls))
-    check("refine supersede: the fresh record is never its own candidate", prompts and "ans0001aaaa\t" not in prompts[0], repr(prompts))
+    record_user_answers(evt)
+    check("record supersede: supersede argv", ("answer", "supersede", "old0001cccc", "--by", "ans0001aaaa", "--json") in calls, repr(calls))
+    check("record supersede: the fresh record is never its own candidate", prompts and all("ans0001aaaa\t" not in prompt for prompt in prompts), repr(prompts))
     lines = evt.ctx.s.load(SessionAnswers).lines
     check("refine supersede: ledger keeps both ids", list(lines) == ["old0001cccc", "ans0001aaaa"], repr(lines))
 
@@ -5238,11 +5226,11 @@ def test_record_user_answers_long_question(monkeypatch, tmp_path) -> None:
         monkeypatch, tmp_path / "later", [question(long_q)], {"answers": {long_q: "Fail"}}, candidates=[record], added=("ans0002bbbb",),
     )
     monkeypatch.setattr(later.ctx, "call_llm", lambda prompt, **kw: triage_prompts.append(str(prompt)) or supersede_triage())
-    captured_then_refined(later, later_calls)
-    check("answer long: triage candidates carry the full question", triage_prompts and f"ans0001aaaa\tans0001 {long_q} → Backoff" in triage_prompts[0], repr(triage_prompts))
+    record_user_answers(later)
+    check("answer long: triage candidates carry the full question", any(f"ans0001aaaa\tans0001 {long_q} → Backoff" in prompt for prompt in triage_prompts), repr(triage_prompts))
 
 
-def test_refine_user_answers_reused_id_never_self_supersedes(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_reused_id_never_self_supersedes(monkeypatch, tmp_path) -> None:
     """An identical answer add reuses the candidate's id, so a triage naming it must not supersede it with itself."""
     same = durable_answer("old0001cccc", title="Which language?", body="Go")
     evt, calls = answer_event(
@@ -5251,11 +5239,11 @@ def test_refine_user_answers_reused_id_never_self_supersedes(monkeypatch, tmp_pa
         candidates=[same], added=("old0001cccc",),
         triage={"durable": binary(0.1)}, supersedes="old0001",
     )
-    captured_then_refined(evt, calls)
+    record_user_answers(evt)
     check("refine reuse: no supersede call", not any(c[:2] == ("answer", "supersede") for c in calls), repr(calls))
 
 
-def test_refine_user_answers_supersede_needs_unique_prefix(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_supersede_needs_unique_prefix(monkeypatch, tmp_path) -> None:
     """A triage id supersedes only a candidate it names exactly or as a unique prefix, never one it merely extends."""
     candidates = [durable_answer("old0001cccc"), durable_answer("old0001dddd"), durable_answer("old0002eeee")]
     for named, want in (("old0001", None), ("old0002eeeeffff", None), ("old0001dddd", "old0001dddd"), ("old0002", "old0002eeee")):
@@ -5263,24 +5251,23 @@ def test_refine_user_answers_supersede_needs_unique_prefix(monkeypatch, tmp_path
             monkeypatch, tmp_path / named, [question("Q?")], {"answers": {"Q?": "A"}},
             candidates=candidates, triage={"durable": binary(0.1)}, supersedes=named,
         )
-        captured_then_refined(evt, calls)
+        record_user_answers(evt)
         supersedes = [c[2] for c in calls if c[:2] == ("answer", "supersede")]
         check(f"refine prefix: {named} supersedes {want}", supersedes == ([want] if want else []), repr(supersedes))
 
 
-def test_refine_user_answers_unknown_supersede_ignored(monkeypatch, tmp_path) -> None:
+def test_record_user_answers_unknown_supersede_ignored(monkeypatch, tmp_path) -> None:
     evt, calls = answer_event(
         monkeypatch, tmp_path, [question("Q?")], {"answers": {"Q?": "A"}},
         triage={"durable": binary(0.1)}, supersedes="nope123",
     )
-    captured_then_refined(evt, calls)
+    record_user_answers(evt)
     check("refine supersede: a non-candidate id never supersedes", not any(c[:2] == ("answer", "supersede") for c in calls), repr(calls))
 
 
 def test_record_user_answers_silent_without_answers(monkeypatch, tmp_path) -> None:
     evt, calls = answer_event(monkeypatch, tmp_path, [question("Q?")], None)
     check("answer none: silent", record_user_answers(evt) is None)
-    refine_user_answers(evt)
     check("answer none: no CLI calls", calls == [], repr(calls))
 
 
@@ -5809,7 +5796,7 @@ def test_render_answer_line_multiline_answer(monkeypatch, tmp_path) -> None:
     triage_prompts: list[str] = []
     evt, calls = answer_event(monkeypatch, tmp_path, [question("Rollout plan?")], {"answers": {"Rollout plan?": "B"}}, candidates=[record], added=("ans0002bbbb",))
     monkeypatch.setattr(evt.ctx, "call_llm", lambda prompt, **kw: triage_prompts.append(str(prompt)) or supersede_triage())
-    captured_then_refined(evt, calls)
+    record_user_answers(evt)
     check("multiline: triage candidate carries the whole answer", triage_prompts and "ans0001aaaa\tans0001 Rollout plan? → Canary first / then 10%" in triage_prompts[0], repr(triage_prompts))
 
 
@@ -9292,21 +9279,19 @@ def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
         check(f"ANSWER_MUTATED condition: {label}", bool(check_condition(ANSWER_MUTATED, evt)) is want)
 
     spawned.clear()
-    refine_evt = mock_tool_event(
+    record_evt = mock_tool_event(
         tool="AskUserQuestion",
         event=Event.PostToolUse,
         tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}]}]},
         output='{"answers": {"Which cache backend?": "Redis"}}',
-        session_dir=tmp_path / "refine-build",
+        session_dir=tmp_path / "record-build",
     )
-    with refine_evt.ctx.s[CapturedAnswers].mutate() as st:
-        st.ids["Which cache backend?"] = "ansref0001"
-    monkeypatch.setattr(refine_evt.ctx, "call_cli", lambda *_a, **_kw: "[]" if "list" in _a[0] else '{"id":"ansref0001"}')
-    monkeypatch.setattr(refine_evt.ctx, "git", lambda *_a, **_kw: "")
-    monkeypatch.setattr(refine_evt.ctx, "decide", stub_decide({"durable": binary(0.9)}))
-    monkeypatch.setattr(refine_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Cache backend: Redis."))
-    refine_user_answers(refine_evt)
-    check_detached_build("AskUserQuestion refine_user_answers", spawned, repo, hot_corpus)
+    monkeypatch.setattr(record_evt.ctx, "call_cli", lambda *_a, **_kw: "[]" if "list" in _a[0] else '{"id":"ansref0001"}')
+    monkeypatch.setattr(record_evt.ctx, "git", lambda *_a, **_kw: "")
+    monkeypatch.setattr(record_evt.ctx, "decide", stub_decide({"durable": binary(0.9)}))
+    monkeypatch.setattr(record_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Cache backend: Redis."))
+    record_user_answers(record_evt)
+    check_detached_build("AskUserQuestion record_user_answers", spawned, repo, hot_corpus)
 
     spawned.clear()
     chat_evt = mock_event(

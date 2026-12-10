@@ -201,13 +201,6 @@ class AnsweredQuestion(NamedTuple):
     preview: str
 
 
-class AnswerVerdict(NamedTuple):
-    """The triage verdict for one answer: its scope, None when unjudged, and the candidate id it replaces."""
-
-    scope: Literal["durable", "ephemeral"] | None
-    supersedes: str
-
-
 class SupersedeVerdict(BaseModel):
     """The supersede verdict for the answer at ``index``: the candidate id it replaces, or empty."""
 
@@ -222,18 +215,12 @@ class SupersedeTriage(BaseModel):
 
 
 class AnswerCaptureLock(BaseModel):
-    """Empty state whose file lock serializes one session's background answer refinements.
+    """Empty state whose file lock serializes one session's background answer captures.
 
-    A refinement lists the durable candidates, triages against them, and retires the candidate
-    its verdict supersedes. Two refinements overlapping would both list candidates before either
-    superseded, so both answers would stay live.
+    A capture dedupes against recent titles, records, then lists the durable candidates and
+    retires the one its verdict supersedes. Two captures overlapping would both pass the dedupe
+    and both list candidates before either superseded, so both answers would stay live.
     """
-
-
-class CapturedAnswers(BaseModel):
-    """Answer ids the foreground capture recorded, keyed by question, awaiting background refinement."""
-
-    ids: dict[str, str] = {}
 
 
 class PromptAnswerPicks(BaseModel):
@@ -466,12 +453,6 @@ def supersede_triage(evt: PostToolUseEvent, pairs: list[AnsweredQuestion], candi
     return {v.index: v.supersedes for v in triage.verdicts if v.supersedes}
 
 
-def triage_answers(evt: PostToolUseEvent, pairs: list[AnsweredQuestion], candidates: list[dict[str, Any]]) -> dict[int, AnswerVerdict]:
-    supersedes = supersede_triage(evt, pairs, candidates)
-    scopes = {i: answer_scope(evt, pair) for i, pair in enumerate(pairs)}
-    return {i: AnswerVerdict(scope, supersedes.get(i, "")) for i, scope in scopes.items() if scope or i in supersedes}
-
-
 def candidate_id(named: str, candidates: list[dict[str, Any]]) -> str:
     if not named:
         return ""
@@ -479,10 +460,6 @@ def candidate_id(named: str, candidates: list[dict[str, Any]]) -> str:
     if named in matches:
         return named
     return matches[0] if len(matches) == 1 else ""
-
-
-def superseded_id(verdict: AnswerVerdict | None, candidates: list[dict[str, Any]]) -> str:
-    return candidate_id(verdict.supersedes, candidates) if verdict else ""
 
 
 def session_paths(evt: PostToolUseEvent) -> list[str]:
@@ -518,78 +495,39 @@ def recent_titles(evt: PostToolUseEvent) -> set[str]:
 
 
 def add_answer(evt: PostToolUseEvent, pair: AnsweredQuestion, anchors: list[str]) -> str:
-    labels = [*CAPTURE_LABELS, f"scope:{heuristic_scope(pair)}"]
+    labels = [*CAPTURE_LABELS, f"scope:{answer_scope(evt, pair) or heuristic_scope(pair)}"]
     if pair.header:
         labels.append(f"header:{pair.header}")
     flags = [arg for label in labels for arg in ("--label", label)]
-    out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, f"--body={answer_body(pair)}", "--", clamp_title(pair.question))
+    retrieval = extract_retrieval_text(question=pair.question, answer=pair.answer, options=pair.options, notes=pair.notes, evt=evt)
+    retrieval_flags = ["--retrieval-text", retrieval] if retrieval else []
+    out = run_cc_notes(
+        evt, "answer", "add", "--json", *flags, *anchors, *retrieval_flags, f"--body={answer_body(pair)}", "--", clamp_title(pair.question)
+    )
     return json_field(out, "id")
 
 
-@on(
-    Event.PostToolUse,
-    only_if=[Tool("AskUserQuestion", "AskQuestion"), CcNotesAvailable()],
-    max_fires=None,
-    tests={
-        Input(tool="AskUserQuestion", tool_input={"questions": [{"question": "Q?", "header": "h", "multiSelect": False, "options": [{"label": "A"}]}]}): Allow(),
-        Input(tool="AskQuestion", tool_input={"questions": [{"id": "q1", "prompt": "Q?", "options": [{"id": "a", "label": "A"}]}]}): Allow(),
-        Input(tool="Edit", file="m.py"): Allow(),
-    },
-)
-def record_user_answers(evt: PostToolUseEvent) -> None:
+def record_captured_answers(evt: PostToolUseEvent) -> None:
     if not (pairs := answered_questions(evt)):
         return
     seen = recent_titles(evt)
-    anchors = branch_args(evt)
-    recorded: list[dict[str, Any]] = []
-    captured: dict[str, str] = {}
+    fresh: list[AnsweredQuestion] = []
     for pair in pairs:
-        title = clamp_title(pair.question)
-        if title in seen:
-            continue
-        seen.add(title)
-        if answer_id := add_answer(evt, pair, anchors):
-            captured[pair.question] = answer_id
-            recorded.append({"id": answer_id, "title": title, "body": answer_body(pair)})
+        if (title := clamp_title(pair.question)) not in seen:
+            seen.add(title)
+            fresh.append(pair)
+    if not fresh:
+        return
+    anchors = [*branch_args(evt), *(arg for path in session_paths(evt) for arg in ("--path", path))]
+    recorded = [(pair, answer_id) for pair in fresh if (answer_id := add_answer(evt, pair, anchors))]
     if not recorded:
         return
-    with evt.ctx.s[CapturedAnswers].mutate() as state:
-        state.ids.update(captured)
-    keep_session_answers(evt, recorded)
-
-
-def scope_edit(scope: str, verdict: AnswerVerdict | None) -> list[str]:
-    if verdict is None or verdict.scope in (None, scope):
-        return []
-    return ["--rm-label", f"scope:{scope}", "--add-label", f"scope:{verdict.scope}"]
-
-
-def refine_captured_answers(evt: PostToolUseEvent) -> None:
-    pairs = answered_questions(evt)
-    with evt.ctx.s[CapturedAnswers].mutate() as state:
-        captured = {p.question: state.ids.pop(p.question) for p in pairs if p.question in state.ids}
-    if not (pairs := [p for p in pairs if p.question in captured]):
-        return
-    fresh = set(captured.values())
-    candidates = [a for a in durable_answers(evt) if a["id"] not in fresh]
-    paths = [arg for path in session_paths(evt) for arg in ("--add-path", path)]
-    verdicts = triage_answers(evt, pairs, candidates)
-    for i, pair in enumerate(pairs):
-        answer_id = captured[pair.question]
-        verdict = verdicts.get(i)
-        retrieval = extract_retrieval_text(
-            question=pair.question,
-            answer=pair.answer,
-            options=pair.options,
-            notes=pair.notes,
-            evt=evt,
-        )
-        if edits := [*scope_edit(heuristic_scope(pair), verdict), *paths]:
-            run_cc_notes(evt, "answer", "edit", answer_id, "--json", *edits)
-        if retrieval:
-            run_cc_notes(evt, "answer", "edit", answer_id, "--json", "--retrieval-text", retrieval)
-        old = superseded_id(verdict, candidates)
-        if old and old != answer_id:
+    keep_session_answers(evt, [{"id": answer_id, "title": clamp_title(pair.question), "body": answer_body(pair)} for pair, answer_id in recorded])
+    ids = {answer_id for _, answer_id in recorded}
+    candidates = [a for a in durable_answers(evt) if a["id"] not in ids]
+    supersedes = supersede_triage(evt, [pair for pair, _ in recorded], candidates)
+    for index, (_, answer_id) in enumerate(recorded):
+        if old := candidate_id(supersedes.get(index, ""), candidates):
             run_cc_notes(evt, "answer", "supersede", old, "--by", answer_id, "--json")
     build_answer_index()
 
@@ -607,35 +545,20 @@ def refine_captured_answers(evt: PostToolUseEvent) -> None:
             tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
             output='{"answers": {"Which cache backend?": "Redis"}}',
             env=INLINE_REPO_ENV,
-            state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
-            decide={"durable": BinaryAnswer(p_yes=0.1, confidence=0.9)},
+            decide={"durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"retrieval_text": "Cache backend choice: use Redis."},
             commands={
                 "cc-notes answer list": "[]",
-                "cc-notes answer edit ans0001aaaa --json --retrieval-text": '{"id":"ans0001aaaa"}',
-                "git rev-parse": "",
-            },
-        ): Allow(),
-        Input(
-            tool="AskUserQuestion",
-            tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
-            output='{"answers": {"Which cache backend?": "Redis"}}',
-            env=INLINE_REPO_ENV,
-            state=[CapturedAnswers(ids={"Which cache backend?": "ans0001aaaa"})],
-            decide={"durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
-            llm={"error": TimeoutError("timed out")},
-            commands={
-                "cc-notes answer list": "[]",
-                "cc-notes answer edit ans0001aaaa --json --rm-label scope:ephemeral --add-label scope:durable": '{"id":"ans0001aaaa"}',
+                "cc-notes answer add --json --label from:owner --label source:askuserquestion --label scope:durable --label header:Cache --retrieval-text": '{"id":"ans0001aaaa"}',
                 "git rev-parse": "",
             },
         ): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
-def refine_user_answers(evt: PostToolUseEvent) -> None:
+def record_user_answers(evt: PostToolUseEvent) -> None:
     with evt.ctx.s[AnswerCaptureLock].mutate():
-        refine_captured_answers(evt)
+        record_captured_answers(evt)
 
 
 def rank_option_text(answer: dict[str, Any]) -> str:
@@ -898,11 +821,6 @@ def _chat_order_notice(added: list[str], updated: list[str]) -> str:
     return f"Updated cc-notes {noun} {fmt(updated)}."
 
 
-def attach_retrieval_text(evt: BaseHookEvent, answer_id: str, text: str, replied_to: str) -> None:
-    if retrieval := extract_retrieval_text(answer=text, replied_to=replied_to, evt=evt):
-        run_cc_notes(evt, "answer", "edit", answer_id, "--json", "--retrieval-text", retrieval)
-
-
 def _record_chat_order(
     evt: BaseHookEvent,
     text: str,
@@ -928,7 +846,8 @@ def _record_chat_order(
     if match is not None:
         if run_cc_notes(evt, "answer", "edit", match.answer_id, "--json", f"--body={body}") is None:
             return None
-        attach_retrieval_text(evt, match.answer_id, text, replied_to)
+        if retrieval := extract_retrieval_text(answer=text, replied_to=replied_to, evt=evt):
+            run_cc_notes(evt, "answer", "edit", match.answer_id, "--json", "--retrieval-text", retrieval)
         with evt.ctx.s[ChatOrderState].mutate() as state:
             for item in state.recent:
                 if item.answer_id == match.answer_id:
@@ -940,10 +859,11 @@ def _record_chat_order(
     if anchors is None:
         anchors = branch_args(evt)
     flags = [arg for label in CHAT_CAPTURE_LABELS for arg in ("--label", label)]
-    out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, f"--body={body}", "--", title)
+    retrieval = extract_retrieval_text(answer=text, replied_to=replied_to, evt=evt)
+    retrieval_flags = ["--retrieval-text", retrieval] if retrieval else []
+    out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, *retrieval_flags, f"--body={body}", "--", title)
     if not (answer_id := json_field(out, "id")):
         return None
-    attach_retrieval_text(evt, answer_id, text, replied_to)
     with evt.ctx.s[ChatOrderState].mutate() as state:
         state.recent.append(
             RecordedChatOrder(answer_id=answer_id, normalized=normalized, recorded_at=at.astimezone(UTC).isoformat())
@@ -1609,8 +1529,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"retrieval_text": "Spend cap: no, raise the spend cap by 2500."},
             commands={
-                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --body": '{"id":"qud0004aaaa"}',
-                "cc-notes answer edit qud0004aaaa --json --retrieval-text": '{"id":"qud0004aaaa"}',
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"qud0004aaaa"}',
                 "git rev-parse": "feat/x\n",
             },
         ): Allow(),
@@ -1670,8 +1589,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"retrieval_text": "CI runners: cut GHA usage by 90% and switch to cheaper runners."},
             commands={
-                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0001aaaa"}',
-                "cc-notes answer edit slk0001aaaa --json --retrieval-text": '{"id":"slk0001aaaa"}',
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"slk0001aaaa"}',
                 "git rev-parse": "feat/x\n",
             },
         ): Allow(),
