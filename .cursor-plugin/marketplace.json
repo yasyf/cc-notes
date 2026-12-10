@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Git-native notes and tasks layer for AI agents — durable, synced work items, design decisions, handoff docs, journals, runbooks, investigations, approved plans, and a sprint/project grouping layer stored as objects in the git ODB on refs/cc-notes/*.",
-    "version": "0.82.14"
+    "version": "0.82.15"
   },
   "plugins": [
     {
