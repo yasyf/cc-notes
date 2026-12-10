@@ -14,7 +14,7 @@ jobs:
   reconcile:
     # Only run on the default branch, whatever it is named.
     if: github.ref_name == github.event.repository.default_branch
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v7
         with:
