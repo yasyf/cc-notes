@@ -48,7 +48,8 @@ RULING_WORDS_CAP = 240
 PACIFIC = ZoneInfo("America/Los_Angeles")
 ANSWER_READ_CACHE_SIZE = 128
 ANSWER_READ_TTL = 600
-DEFAULT_MATCH_POOL = 5
+DEFAULT_MATCH_POOL = 25
+ANSWER_MATCH_LIMIT = 10
 CCX_MATCH_TIMEOUT = 3
 CC_NOTES_KEY_DOMAIN = "cc-notes.index.v1\x00"
 CC_NOTES_KEY_LEN = 32
@@ -893,7 +894,7 @@ def match_answer_pool(
     if not query.strip():
         return []
     if repo is None and limit is None and timeout is None and env is None:
-        raw = read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--", query)
+        raw = read_answers(evt, "answer", "match", "--json", "--label", "scope:durable", "--limit", str(ANSWER_MATCH_LIMIT), "--", query)
     else:
         argv = [
             "cc-notes",

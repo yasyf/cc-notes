@@ -44,6 +44,7 @@ from .common import (
     answer_notes,
     answer_options,
     answer_question,
+    answer_text,
     branch_answers,
     build_answer_index,
     cc_notes_mcp_tool,
@@ -52,6 +53,7 @@ from .common import (
     durable_answers,
     extract_owner_text,
     fit_lines,
+    flat_clip,
     is_agent_launched,
     json_field,
     keep_session_answers,
@@ -112,6 +114,14 @@ PROMPT_ANSWER_INSTRUCTIONS = (
     "system, a tool, a PR or a topic with the message but settled a different question is not that question."
 )
 NO_ANSWER_OPTION = "None of these: no option's question is the question this message asks or the decision it is about to make."
+PROMPT_PICK_POOL = 5
+RANK_QUERY_CAP = 1000
+RANK_EXCERPT_CAP = 400
+RANK_ANSWER_INSTRUCTIONS = (
+    "The state is a message just sent to a coding agent. Each option is an answer the user recorded earlier, shown as "
+    "a short summary of the question it settled and the answer. Choose the option whose question is closest to the question "
+    "this message asks, or to the decision the agent acting on this message is about to make."
+)
 RETRIEVAL_TEXT_SYSTEM = (
     "Rewrite the user's answer into one short, plain, typo-fixed retrieval summary used only for search matching. "
     "Include what was asked or what the user was replying to, then restate the user's answer clearly with typos fixed "
@@ -580,8 +590,22 @@ def refine_user_answers(evt: PostToolUseEvent) -> None:
         refine_captured_answers(evt)
 
 
+def rank_option_text(answer: dict[str, Any]) -> str:
+    return flat_clip((answer.get("retrieval_text") or "").strip() or answer_text(answer), RANK_EXCERPT_CAP)
+
+
+def rank_prompt_answers(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(fresh) <= PROMPT_PICK_POOL:
+        return fresh
+    asked = {"answer": Label(RANK_ANSWER_INSTRUCTIONS, {a["id"]: rank_option_text(a) for a in fresh})}
+    match (decision := evt.decide(flat_clip(text, RANK_QUERY_CAP), asked)) and decision.answers["answer"]:
+        case LabelAnswer(probabilities=probabilities):
+            return sorted(fresh, key=lambda a: -probabilities[a["id"]])[:PROMPT_PICK_POOL]
+    return fresh[:PROMPT_PICK_POOL]
+
+
 def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]]) -> dict[str, Any] | None:
-    asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(fresh, NO_ANSWER_OPTION))}
+    asked = {"answer": Label(PROMPT_ANSWER_INSTRUCTIONS, answer_options(rank_prompt_answers(evt, text, fresh), NO_ANSWER_OPTION))}
     match (decision := evt.decide(text[:LLM_INPUT_CAP], asked)) and decision.answers["answer"]:
         case LabelAnswer(choice=choice) if choice != NO_ANSWER:
             return next((a for a in fresh if a["id"] == choice), None)
