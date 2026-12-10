@@ -46,5 +46,7 @@ func registerDoc(ts *toolset, b *bridge) {
 			return b.run(ctx, argvFor([]string{"doc", "edit"}, flags, in.ID)...)
 		})
 
-	registerNoteDocShared(ts, b, "doc", "Returns summaries without the body; doc_show reads one back in full.")
+	docSummaries := "Returns summaries without the body; doc_show reads one back in full."
+	registerNoteDocShared(ts, b, "doc", docSummaries)
+	registerEntitySearch(ts, b, "doc", docSummaries)
 }

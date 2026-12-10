@@ -189,6 +189,47 @@ func TestAnswerSearchRanksByWords(t *testing.T) {
 	}
 }
 
+func TestAnswerSearchPhrase(t *testing.T) {
+	dir := initRepo(t)
+	titleHit := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--body", "keep it running",
+		"--", "Stop the and for daemon?"))
+	bodyHit := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--body", "restart com.yasyf.cc-unichat at /Users/yasyf/repos/cc-notes with the and for check",
+		"--", "Daemon restart policy"))
+	splitOnly := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--body", "keep spend separate from cap",
+		"--", "Limit policy"))
+	contiguous := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
+		"--body", "raise the spend cap",
+		"--", "Budget policy"))
+
+	got := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "  Spend Cap  ", "--json")))
+	if want := []string{contiguous.ID}; !slices.Equal(got, want) {
+		t.Fatalf("answer search --phrase spend cap = %v, want %v", got, want)
+	}
+
+	gotDefault := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "spend cap", "--json")))
+	if len(gotDefault) != 2 || !slices.Contains(gotDefault, contiguous.ID) || !slices.Contains(gotDefault, splitOnly.ID) {
+		t.Fatalf("answer search spend cap = %v, want both %s and %s", gotDefault, contiguous.ID, splitOnly.ID)
+	}
+
+	gotStop := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "the and for", "--json")))
+	if want := []string{titleHit.ID, bodyHit.ID}; !slices.Equal(gotStop, want) {
+		t.Fatalf("answer search --phrase stop words = %v, want %v", gotStop, want)
+	}
+
+	gotDotted := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "com.yasyf.cc-unichat", "--json")))
+	if want := []string{bodyHit.ID}; !slices.Equal(gotDotted, want) {
+		t.Fatalf("answer search --phrase dotted id = %v, want %v", gotDotted, want)
+	}
+
+	gotPath := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "/Users/yasyf/repos/cc-notes", "--json")))
+	if want := []string{bodyHit.ID}; !slices.Equal(gotPath, want) {
+		t.Fatalf("answer search --phrase path = %v, want %v", gotPath, want)
+	}
+}
+
 func TestAnswerMatchJoinsItsWords(t *testing.T) {
 	dir := initRepo(t)
 	mustRun(t, dir, "answer", "add", "--json", "--body", "Yes", "--", "Does a spend-cap pause stop the run?")

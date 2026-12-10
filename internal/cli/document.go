@@ -26,6 +26,7 @@ type documentSpec[T model.Snapshot] struct {
 	noun             string
 	hasWhen          bool
 	hasRetrievalText bool
+	hasPhrase        bool
 	appendable       bool
 	bodyRequired     bool
 	searchShort      string
@@ -487,6 +488,7 @@ func (spec documentSpec[T]) searchVerb() *cobra.Command {
 	var author string
 	var filters anchorFilters
 	var limit int
+	var phrase bool
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "search QUERY",
@@ -497,7 +499,6 @@ func (spec documentSpec[T]) searchVerb() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// bindLimit's "0 = all" maps to SearchFilter's negative "no cap".
 			kindLimit := limit
 			if kindLimit == 0 {
 				kindLimit = -1
@@ -507,6 +508,7 @@ func (spec documentSpec[T]) searchVerb() *cobra.Command {
 				Author:  author,
 				Anchors: anchorFiltersToNotes(filters),
 				Limit:   kindLimit,
+				Phrase:  phrase,
 			})
 			if err != nil {
 				return err
@@ -519,6 +521,9 @@ func (spec documentSpec[T]) searchVerb() *cobra.Command {
 	bindLimit(flags, &limit, 20)
 	flags.StringVar(&author, "author", "", "require author")
 	filters.bind(flags)
+	if spec.hasPhrase {
+		flags.BoolVar(&phrase, "phrase", false, "match query as a single literal substring")
+	}
 	bindJSON(flags, &jsonOut)
 	return cmd
 }

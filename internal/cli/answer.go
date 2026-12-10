@@ -114,6 +114,7 @@ var answerDocument = documentSpec[model.Answer]{
 	kind:             answerSpec,
 	noun:             "answer",
 	hasRetrievalText: true,
+	hasPhrase:        true,
 	searchShort:      "Ranked search across answer questions, labels, and answers",
 	adapter:          answerAdapter,
 	addLong: "Record an answer from flags — TITLE is the question verbatim and --body the\n" +

@@ -339,6 +339,28 @@ func TestAnswerLifecycle(t *testing.T) {
 	}
 }
 
+func TestAnswerSearchPhrase(t *testing.T) {
+	initRepo(t)
+	cs := connect(t)
+
+	phraseHit := decode[answerSummaryOut](t, call(t, cs, "answer_add", map[string]any{
+		"title": "Restart policy",
+		"body":  "restart com.yasyf.cc-unichat for the and check",
+	}))
+	decode[answerSummaryOut](t, call(t, cs, "answer_add", map[string]any{
+		"title": "Other policy",
+		"body":  "the service check and restart",
+	}))
+
+	got := decode[[]answerSummaryOut](t, call(t, cs, "answer_search", map[string]any{
+		"query":  "  the and check  ",
+		"phrase": true,
+	}))
+	if len(got) != 1 || got[0].ID != phraseHit.ID {
+		t.Fatalf("answer_search phrase = %+v, want [%s]", got, phraseHit.ID)
+	}
+}
+
 func TestNoteAddVerify(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)

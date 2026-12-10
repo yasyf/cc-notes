@@ -145,12 +145,15 @@ type DocumentFilter struct {
 
 // SearchFilter narrows a ranked note or doc search. Labels are ANDed; Author,
 // when set, requires an exact match; Anchors constrains by anchor. Limit caps
-// the result count; a negative Limit imposes no cap.
+// the result count; a negative Limit imposes no cap. Phrase matches the whole
+// query, lowercased and trimmed, as a single literal substring instead of
+// splitting on spaces and dropping stop words.
 type SearchFilter struct {
 	Labels  []string
 	Author  string
 	Anchors AnchorFilter
 	Limit   int
+	Phrase  bool
 }
 
 // CreateNote roots a note from spec, born verified against current HEAD. The
@@ -676,7 +679,7 @@ var docRanker = documentRanker[model.Doc]{
 // plans, and answers against query as one list, under the order each kind's own
 // search uses, truncated to the filter's limit.
 func (c *Client) Search(ctx context.Context, query string, f SearchFilter) ([]model.Snapshot, error) {
-	words := searchWords(query)
+	words := searchTerms(query, f.Phrase)
 	notes, err := c.s.ListNotes(ctx, false, false)
 	if err != nil {
 		return nil, err
@@ -728,10 +731,8 @@ type searchHit struct {
 	tier  int
 }
 
-// rankDocuments filters items by label, author, and anchor, keeps those holding
-// at least one of query's words, and orders them by orderHits.
 func rankDocuments[T model.Snapshot](items []T, query string, f SearchFilter, r documentRanker[T]) []T {
-	hits := orderHits(scoreDocuments(nil, items, searchWords(query), f, r), f.Limit)
+	hits := orderHits(scoreDocuments(nil, items, searchTerms(query, f.Phrase), f, r), f.Limit)
 	out := make([]T, len(hits))
 	for i, h := range hits {
 		out[i] = h.(T)
@@ -788,10 +789,13 @@ func orderHits(hits []searchHit, limit int) []model.Snapshot {
 	return out
 }
 
-// searchWords splits query into the lowercased words a search scores records
-// by, dropping stop words and words under three letters unless that leaves
-// none. A query with no words is matched whole, so an empty one matches every
-// record.
+func searchTerms(query string, phrase bool) []string {
+	if phrase {
+		return []string{strings.TrimSpace(strings.ToLower(query))}
+	}
+	return searchWords(query)
+}
+
 func searchWords(query string) []string {
 	words := strings.Fields(strings.ToLower(query))
 	if len(words) == 0 {
