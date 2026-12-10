@@ -50,6 +50,7 @@ from .common import (
     cc_notes_mcp_tool,
     clamp_title,
     current_branch,
+    drop_prompt_capture,
     durable_answers,
     extract_owner_text,
     fit_lines,
@@ -623,7 +624,7 @@ def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
     if repeats_recent_prompts(evt, prompt):
         return
     named = matched_answers(evt, prompt)
-    if not (fresh := unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values()))):
+    if not (fresh := drop_prompt_capture(prompt, unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values())))):
         return
     if not (picked := pick_prompt_answer(evt, prompt, fresh)):
         return

@@ -14,6 +14,7 @@ from .common import (
     cap_lines,
     current_branch,
     dedup_tasks,
+    drop_prompt_capture,
     parse_status,
     remember_answers,
     remember_first_prompt,
@@ -52,9 +53,9 @@ def float_session_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
     if not evt.ctx.s.once("first", scope="session-answers"):
         return None
     prompt = evt.user_prompt or ""
-    named = [] if remember_first_prompt(evt, prompt) else unseen_answers(evt, matched_answers(evt, prompt))
+    named = [] if remember_first_prompt(evt, prompt) else drop_prompt_capture(prompt, unseen_answers(evt, matched_answers(evt, prompt)))
     picked = [answer] if named and (answer := pick_prompt_answer(evt, prompt, named)) else []
-    fresh = unseen_answers(evt, list({a["id"]: a for a in [*picked, *branch_answers(evt)]}.values()))
+    fresh = drop_prompt_capture(prompt, unseen_answers(evt, list({a["id"]: a for a in [*picked, *branch_answers(evt)]}.values())))
     if not fresh:
         return None
     lines = remember_answers(evt, fresh[:SESSION_ANSWER_CAP])
