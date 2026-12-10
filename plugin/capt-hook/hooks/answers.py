@@ -24,6 +24,7 @@ from captain_hook import (
     on,
 )
 from captain_hook.util import reqenv
+from cc_transcript.filterspec import event_meta
 from cc_transcript.models import AssistantEvent, ToolResultBlock, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer, extract_sync
@@ -787,6 +788,8 @@ def _is_human_prompt_row(event: Any) -> bool:
         isinstance(event, UserEvent)
         and event.prompt_source in HUMAN_PROMPT_SOURCES
         and not event.meta.is_meta
+        and not event.meta.is_sidechain
+        and not event.meta.is_compact_summary
     )
 
 
@@ -804,12 +807,20 @@ def _prompt_row(events: Sequence[Any], item: StagedChatOrder) -> UserEvent | Non
     )
 
 
+def _view_start(events: Sequence[Any]) -> datetime | None:
+    for event in events:
+        if (meta := event_meta(event)) is not None:
+            return _utc(meta.timestamp)
+    return None
+
+
 def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
     typed: list[StagedChatOrder] = []
     with evt.ctx.s[ChatOrderState].mutate() as state:
         rows = [_prompt_row(events, item) if not item.verified else None for item in state.pending]
         last_human_pending = max((i for i, row in enumerate(rows) if _is_human_prompt_row(row)), default=-1)
         matched_uuids = {str(row.meta.uuid) for row in rows if row is not None}
+        view_start = _view_start(events)
         later_human_at = max(
             (
                 _utc(event.meta.timestamp)
@@ -824,8 +835,11 @@ def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[Staged
                 kept.append(item)
                 typed.append(item)
             elif row is None:
-                superseded = idx < last_human_pending or (
-                    later_human_at is not None and later_human_at > _utc(datetime.fromisoformat(item.at))
+                item_at = _utc(datetime.fromisoformat(item.at))
+                superseded = (
+                    view_start is not None
+                    and view_start <= item_at
+                    and (idx < last_human_pending or (later_human_at is not None and later_human_at > item_at))
                 )
                 if not superseded:
                     kept.append(item)
@@ -1277,6 +1291,60 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                 }
             ],
             decide={"error": AssertionError("task notification reached decide")},
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="ship all of those fixes and merge them",
+                            at="2026-12-09T14:55:00+00:00",
+                            prompt_id="p-sidechain",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-sidechain",
+                    "isMeta": False,
+                    "isSidechain": True,
+                    "promptId": "p-sidechain",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "ship all of those fixes and merge them"},
+                }
+            ],
+            decide={"error": AssertionError("sidechain typed prompt reached decide")},
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[
+                ChatOrderState(
+                    seen_prompt=True,
+                    pending=[
+                        StagedChatOrder(
+                            text="ship all of those fixes and merge them",
+                            at="2026-12-09T14:55:00+00:00",
+                            prompt_id="p-compact",
+                        )
+                    ],
+                )
+            ],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-compact",
+                    "isMeta": False,
+                    "isCompactSummary": True,
+                    "promptId": "p-compact",
+                    "promptSource": "typed",
+                    "message": {"role": "user", "content": "ship all of those fixes and merge them"},
+                }
+            ],
+            decide={"error": AssertionError("compact-summary typed prompt reached decide")},
         ): Allow(),
         Input(
             prompt="",

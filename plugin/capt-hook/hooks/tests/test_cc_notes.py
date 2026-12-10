@@ -7297,6 +7297,16 @@ def test_record_chat_orders_exclusions_and_launch_prompt(monkeypatch, tmp_path) 
             'Forwarded from lane:\n<cross-session-message from="lane">ship all fixes</cross-session-message>\nPlease apply.',
             {"promptSource": "system"},
         ),
+        (
+            "sidechain-typed",
+            "ship all fixes",
+            {"isMeta": False, "isSidechain": True, "promptSource": "typed"},
+        ),
+        (
+            "compact-summary-typed",
+            "ship all fixes",
+            {"isMeta": False, "isCompactSummary": True, "promptSource": "typed"},
+        ),
     ]
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-excl")
     with reqenv.use_request(overrides):
@@ -7516,15 +7526,113 @@ def test_record_chat_orders_keys_on_prompt_origin(monkeypatch, tmp_path) -> None
             and not other_calls,
             repr(other_calls),
         )
-        blocked, blocked_calls = _chat_order_event(
+        tail_view, tail_calls = _chat_order_event(
             monkeypatch, blocked_dir, "", transcript=fixture_session([assistant_row, owner_row]), decide_fn=_llm_boom
         )
-        with blocked.ctx.s[ChatOrderState].mutate() as state:
+        with tail_view.ctx.s[ChatOrderState].mutate() as state:
             state.seen_uuids.append("owner-35559")
         check(
-            "earlier prompt whose row never landed: a later human row retires it",
+            "tail view starting after A with a later human row leaves A staged",
+            record_chat_orders(tail_view) is None
+            and [i.prompt_id for i in tail_view.ctx.s.load(ChatOrderState).pending] == ["p-blocked"]
+            and not tail_calls,
+            repr((tail_view.ctx.s.load(ChatOrderState).pending, tail_calls)),
+        )
+        earlier_assistant = {
+            "type": "assistant",
+            "uuid": "asst-before-blocked",
+            "timestamp": "2026-12-09T08:00:00.000Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "Waiting for instructions."}]},
+        }
+        non_human_later = [
+            {
+                "type": "user",
+                "uuid": "u-sidechain-later",
+                "isMeta": False,
+                "isSidechain": True,
+                "promptId": "p-sidechain-later",
+                "promptSource": "typed",
+                "timestamp": "2026-12-09T08:47:54.568Z",
+                "message": {"role": "user", "content": "ship it from sidechain"},
+            },
+            {
+                "type": "user",
+                "uuid": "u-compact-later",
+                "isMeta": False,
+                "isCompactSummary": True,
+                "promptId": "p-compact-later",
+                "promptSource": "typed",
+                "timestamp": "2026-12-09T08:47:55.000Z",
+                "message": {"role": "user", "content": "summary of prior turn"},
+            },
+        ]
+        non_human_evt, non_human_calls = _chat_order_event(
+            monkeypatch,
+            blocked_dir,
+            "",
+            transcript=fixture_session([earlier_assistant, *non_human_later]),
+            decide_fn=_llm_boom,
+        )
+        check(
+            "view covering A's staged time with only sidechain or compact-summary rows leaves A staged",
+            record_chat_orders(non_human_evt) is None
+            and [i.prompt_id for i in non_human_evt.ctx.s.load(ChatOrderState).pending] == ["p-blocked"]
+            and not non_human_calls,
+            repr((non_human_evt.ctx.s.load(ChatOrderState).pending, non_human_calls)),
+        )
+        blocked, blocked_calls = _chat_order_event(
+            monkeypatch,
+            blocked_dir,
+            "",
+            transcript=fixture_session([earlier_assistant, assistant_row, owner_row]),
+            decide_fn=_llm_boom,
+        )
+        check(
+            "view covering A's staged time with a later human row and no A-row retires A",
             record_chat_orders(blocked) is None and blocked.ctx.s.load(ChatOrderState).pending == [] and not blocked_calls,
-            repr(blocked_calls),
+            repr((blocked.ctx.s.load(ChatOrderState).pending, blocked_calls)),
+        )
+
+        tail_pair_dir = tmp_path / "tail-pair"
+        tail_pair, tail_pair_calls = _chat_order_event(
+            monkeypatch,
+            tail_pair_dir,
+            "",
+            transcript=fixture_session([assistant_row, owner_row]),
+            added_ids=("tpl0001aaaa",),
+        )
+        with tail_pair.ctx.s[ChatOrderState].mutate() as state:
+            state.pending = [
+                StagedChatOrder(text="ship it", at="2026-12-09T08:00:00+00:00", prompt_id="p-old"),
+                StagedChatOrder(text=owner_text, at="2026-12-09T08:47:54+00:00", prompt_id=owner_id),
+            ]
+        check(
+            "tail view starting after A with staged B keeps A staged while draining B",
+            record_chat_orders(tail_pair) is None
+            and [i.prompt_id for i in tail_pair.ctx.s.load(ChatOrderState).pending] == ["p-old"]
+            and len([c for c in tail_pair_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1,
+            repr((tail_pair.ctx.s.load(ChatOrderState).pending, tail_pair_calls)),
+        )
+
+        cover_pair_dir = tmp_path / "cover-pair"
+        cover_pair, cover_pair_calls = _chat_order_event(
+            monkeypatch,
+            cover_pair_dir,
+            "",
+            transcript=fixture_session([earlier_assistant, assistant_row, owner_row]),
+            added_ids=("cvp0001aaaa",),
+        )
+        with cover_pair.ctx.s[ChatOrderState].mutate() as state:
+            state.pending = [
+                StagedChatOrder(text="ship it", at="2026-12-09T08:00:00+00:00", prompt_id="p-old"),
+                StagedChatOrder(text=owner_text, at="2026-12-09T08:47:54+00:00", prompt_id=owner_id),
+            ]
+        check(
+            "view covering A's staged time with staged B and no A-row retires A while draining B",
+            record_chat_orders(cover_pair) is None
+            and cover_pair.ctx.s.load(ChatOrderState).pending == []
+            and len([c for c in cover_pair_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1,
+            repr((cover_pair.ctx.s.load(ChatOrderState).pending, cover_pair_calls)),
         )
 
         def unavailable():
