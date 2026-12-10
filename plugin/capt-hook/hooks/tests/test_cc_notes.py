@@ -4364,7 +4364,7 @@ def test_bootstrap_noop_when_current(monkeypatch, tmp_path) -> None:
 
     def cli(args, *, input=None, timeout=30, env=None, throw=True):
         calls.append(tuple(args))
-        return "0.81.0 (cur)" if args == ["cc-notes", "version"] else ""
+        return "0.82.0 (cur)" if args == ["cc-notes", "version"] else ""
 
     evt = mock_event("SessionStart", source="startup", session_dir=tmp_path)
     monkeypatch.setattr(evt.ctx, "call_cli", cli)
@@ -6640,11 +6640,10 @@ def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) ->
         )
         record_chat_orders(evt)
         add_call = next((c for c in calls if c[:3] == ["cc-notes", "answer", "add"]), [])
-        retrieval_edit = next((c for c in calls if c[:4] == ["cc-notes", "answer", "edit", "ret0001aaaa"]), [])
         check(
-            "chat order retrieval queued: records first, then attaches retrieval text in its own edit",
-            "--retrieval-text" not in add_call
-            and retrieval_edit[retrieval_edit.index("--retrieval-text") + 1 :][:1] == ["Spend cap: no, raise the spend cap by 2500."],
+            "chat order retrieval queued: the add carries the retrieval text and no edit follows",
+            add_call[add_call.index("--retrieval-text") + 1 :][:1] == ["Spend cap: no, raise the spend cap by 2500."]
+            and not any(c[:3] == ["cc-notes", "answer", "edit"] for c in calls),
             repr(calls),
         )
         check(
@@ -6676,11 +6675,10 @@ def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) ->
         )
         _run_chat_order_passes(fg_evt)
         fg_add = next((c for c in fg_calls if c[:3] == ["cc-notes", "answer", "add"]), [])
-        retrieval_edit = next((c for c in fg_calls if c[:4] == ["cc-notes", "answer", "edit", "ret0002aaaa"]), [])
         check(
-            "chat order retrieval fg: records first, then attaches retrieval text in its own edit",
-            "--retrieval-text" not in fg_add
-            and retrieval_edit[retrieval_edit.index("--retrieval-text") + 1 :][:1] == ["Implementation: implement the proposed plan."],
+            "chat order retrieval fg: the add carries the retrieval text and no edit follows",
+            fg_add[fg_add.index("--retrieval-text") + 1 :][:1] == ["Implementation: implement the proposed plan."]
+            and not any(c[:3] == ["cc-notes", "answer", "edit"] for c in fg_calls),
             repr(fg_calls),
         )
         check(
