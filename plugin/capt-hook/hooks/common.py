@@ -59,9 +59,16 @@ AUTHORITY_FILES = ("authority-v3.db", "authority-v3.db-wal")
 STORAGE_KEY = "storage"
 
 EXCLUDED_PROMPT_PREFIX_RE = re.compile(
-    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:)",
+    r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:|\[Cross-session delivery notice\])",
     re.IGNORECASE,
 )
+CC_SLACK_CHANNEL_SOURCE = "plugin:cc-slack:channel"
+SLACK_CHANNEL_TAG_RE = re.compile(
+    r"\A\s*<channel\s+(?P<attrs>[^>]*)>(?P<body>.*)</channel>\s*\Z",
+    re.DOTALL,
+)
+CHANNEL_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
+CHANNEL_ATTRS_RE = re.compile(r'\s*(?:[A-Za-z_][A-Za-z0-9_-]*="[^"]*"(?:\s+|\Z))+')
 STRIPPED_PROMPT_BLOCK_RE = re.compile(
     r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
     re.DOTALL | re.IGNORECASE,
@@ -553,8 +560,39 @@ def answer_text(answer: dict[str, Any]) -> str:
     return " / ".join(answer_body_text(answer).split("\n"))
 
 
+def slack_owner_text(raw: str) -> str:
+    if not raw or not (match := SLACK_CHANNEL_TAG_RE.match(raw)):
+        return ""
+    attrs_raw = match.group("attrs")
+    if not CHANNEL_ATTRS_RE.fullmatch(attrs_raw):
+        return ""
+    attrs = dict(CHANNEL_ATTR_RE.findall(attrs_raw))
+    if attrs.get("source") != CC_SLACK_CHANNEL_SOURCE or attrs.get("type") not in (None, "slack.message"):
+        return ""
+    try:
+        payload = json.loads(match.group("body"))
+    except json.JSONDecodeError:
+        return ""
+    if (
+        not isinstance(payload, dict)
+        or payload.get("type") != "slack.message"
+        or payload.get("operator") is not True
+        or payload.get("from_claude")
+    ):
+        return ""
+    thread_owner = payload.get("thread_owner")
+    if thread_owner is not None and not (isinstance(thread_owner, dict) and thread_owner.get("ended") is True):
+        return ""
+    text = payload.get("text")
+    return text.strip() if isinstance(text, str) else ""
+
+
 def extract_owner_text(raw: str) -> str:
-    if not raw or EXCLUDED_PROMPT_PREFIX_RE.match(raw):
+    if not raw:
+        return ""
+    if slack := slack_owner_text(raw):
+        return slack
+    if EXCLUDED_PROMPT_PREFIX_RE.match(raw):
         return ""
     cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
     if (
@@ -596,14 +634,16 @@ def queued_owner_raw(event: Any) -> str | None:
         isinstance(event, AttachmentEvent)
         and not event.meta.is_sidechain
         and isinstance(event.detail, QueuedCommand)
-        and event.detail.origin == "human"
         and event.detail.command_mode in (None, "prompt")
     ):
-        return event.detail.prompt or ""
+        prompt = event.detail.prompt or ""
+        if event.detail.origin == "human":
+            return prompt
+        if event.detail.origin == "channel" and slack_owner_text(prompt):
+            return prompt
     if (
         isinstance(event, UserEvent)
         and event.prompt_source == "queued"
-        and not event.meta.is_meta
         and not event.meta.is_sidechain
         and not event.meta.is_compact_summary
         and not event.interrupted
@@ -611,7 +651,8 @@ def queued_owner_raw(event: Any) -> str | None:
         and not event.mcp_meta
         and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
     ):
-        return event.text
+        if not event.meta.is_meta or slack_owner_text(event.text):
+            return event.text
     return None
 
 

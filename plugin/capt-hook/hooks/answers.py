@@ -71,6 +71,7 @@ from .common import (
     run_cc_notes,
     seen_answer_ids,
     short_id,
+    slack_owner_text,
     tool_output,
     unseen_answers,
     utf8_len,
@@ -90,6 +91,59 @@ HUMAN_PROMPT_SOURCES = ("typed", "queued")
 RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
 INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent", "CC_NOTES_HOME": "/dev/null"}
+_SLACK_OWNER_DM = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
+    '"permalink":"https://poetic-technology.slack.com/archives/D0C4HQWPLCC/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0C4HQWPLCC",'
+    '"thread_card":"gh-billing-1","operator":true}\n'
+    "</channel>"
+)
+_SLACK_OTHER_THREAD = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,'
+    '"text":"\\u003c@U05FTPXU8PP\\u003e did the index fix the query plan?",'
+    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0909AD1458"}\n'
+    "</channel>"
+)
+_SLACK_FROM_CLAUDE = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"","user_name":"B0C58CC0BLY","from_claude":true,'
+    '"text":"The Mac app cut.","files":[{"id":"F01"}],'
+    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549"}\n'
+    "</channel>"
+)
+_SLACK_THREAD_OWNER_ACTIVE = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"cancel the billing rollout","thread_card":"gh-billing-1","operator":true,'
+    '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing"}}\n'
+    "</channel>"
+)
+_SLACK_THREAD_OWNER_ENDED = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"hold off until billing drops","thread_card":"gh-billing-1","operator":true,'
+    '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing","ended":true}}\n'
+    "</channel>"
+)
+_CROSS_SESSION_DELIVERY_NOTICE = "[Cross-session delivery notice] Your message to lane-1 was delivered."
+_PROMPT_MATCH_ROW = json.dumps(
+    [
+        {
+            "id": "ans0001aaaa",
+            "title": "CI runner billing?",
+            "body": "Switch to cheaper runners first.",
+            "tags": ["from:owner", "scope:durable"],
+            "updated_at": "2026-12-08T22:57:00Z",
+        }
+    ]
+)
 STANDING_ASK_RE = re.compile(r"\b(?:rules?|standing|always|never)\b", re.IGNORECASE)
 STANDING_REPLY_RE = re.compile(r"\b(?:always|never|going forward)\b", re.IGNORECASE)
 
@@ -375,11 +429,11 @@ def _clip_tail(text: str, cap: int = REPLIED_TO_CAP) -> str:
 def _event_owner_text(event: Any) -> str | None:
     if (raw := queued_owner_raw(event)) is not None:
         return extract_owner_text(raw)
-    if isinstance(event, UserEvent) and not (
-        event.meta.is_meta or event.meta.is_sidechain or event.meta.is_compact_summary
-    ):
+    if isinstance(event, UserEvent) and not (event.meta.is_sidechain or event.meta.is_compact_summary):
         if any(isinstance(b, ToolResultBlock) for b in event.blocks):
             return None
+        if event.meta.is_meta:
+            return slack_owner_text(event.text) or None
         return extract_owner_text(event.text)
     return None
 
@@ -625,15 +679,72 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
     only_if=[CcNotesAvailable()],
     max_fires=None,
     async_=True,
+    tests={
+        Input(
+            prompt=_SLACK_OWNER_DM,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
+        ): Allow(),
+        Input(
+            prompt=_SLACK_THREAD_OWNER_ENDED,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
+        ): Allow(),
+        Input(
+            prompt=_SLACK_OTHER_THREAD,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("non-owner Slack message reached decide")},
+        ): Allow(),
+        Input(
+            prompt=_SLACK_FROM_CLAUDE,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("from_claude Slack message reached decide")},
+        ): Allow(),
+        Input(
+            prompt=_SLACK_THREAD_OWNER_ACTIVE,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("active thread_owner message reached decide")},
+        ): Allow(),
+        Input(
+            prompt="Background task finished:\n<task-notification><status>completed</status><result>CI green</result></task-notification>\nRespond to the user.",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("task-notification prompt reached decide")},
+        ): Allow(),
+        Input(
+            prompt=_CROSS_SESSION_DELIVERY_NOTICE,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks()],
+            commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
+            decide={"error": AssertionError("cross-session delivery notice reached decide")},
+        ): Allow(),
+    },
 )
 def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
     prompt = evt.user_prompt or ""
-    if repeats_recent_prompts(evt, prompt):
+    if slack := slack_owner_text(prompt):
+        query = slack
+    elif extract_owner_text(prompt):
+        query = prompt
+    else:
         return
-    named = matched_answers(evt, prompt)
+    if repeats_recent_prompts(evt, query):
+        return
+    named = matched_answers(evt, query)
     if not (fresh := drop_prompt_capture(prompt, unseen_answers(evt, list({a["id"]: a for a in [*branch_answers(evt), *named]}.values())))):
         return
-    if not (picked := pick_prompt_answer(evt, prompt, fresh)):
+    if not (picked := pick_prompt_answer(evt, query, fresh)):
         return
     with evt.ctx.s[PromptAnswerPicks].mutate() as state:
         state.lines[picked["id"]] = ruling_line(picked)
@@ -967,6 +1078,12 @@ def _record_staged_and_queued(evt: BaseHookEvent) -> None:
         Input(prompt="ship all of those fixes and merge them", agent_id="lane-1", state=[ChatOrderState()]): Allow(),
         Input(prompt='<pasted_content id="p1">ship all of those fixes and merge them</pasted_content id="p1">', state=[ChatOrderState()]): Allow(),
         Input(prompt="use ghp_" + "a" * 36 + " and ship it", state=[ChatOrderState()]): Allow(),
+        Input(prompt=_SLACK_OWNER_DM, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
+        Input(prompt=_SLACK_OTHER_THREAD, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
+        Input(prompt=_SLACK_FROM_CLAUDE, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
+        Input(prompt=_SLACK_THREAD_OWNER_ACTIVE, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
+        Input(prompt=_SLACK_THREAD_OWNER_ENDED, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
+        Input(prompt=_CROSS_SESSION_DELIVERY_NOTICE, state=[ChatOrderState()], decide={"error": AssertionError("foreground must not decide")}): Allow(),
     },
 )
 def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
@@ -1458,6 +1575,93 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"ord0002aaaa"}',
                 "git rev-parse": "feat/x\n",
             },
+        ): Allow(),
+        Input(
+            prompt="",
+            env=INLINE_REPO_ENV,
+            state=[ChatOrderState(seen_prompt=True)],
+            transcript=[
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _SLACK_OWNER_DM,
+                    },
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            llm={"retrieval_text": "CI runners: cut GHA usage by 90% and switch to cheaper runners."},
+            commands={
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0001aaaa"}',
+                "cc-notes answer edit slk0001aaaa --json --retrieval-text": '{"id":"slk0001aaaa"}',
+                "git rev-parse": "feat/x\n",
+            },
+        ): Allow(),
+        Input(
+            prompt="",
+            env=INLINE_REPO_ENV,
+            state=[ChatOrderState(seen_prompt=True)],
+            transcript=[
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _SLACK_THREAD_OWNER_ENDED,
+                    },
+                }
+            ],
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            commands={
+                "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0002aaaa"}',
+                "git rev-parse": "feat/x\n",
+            },
+        ): Allow(),
+        Input(
+            prompt="",
+            state=[ChatOrderState(seen_prompt=True)],
+            transcript=[
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _SLACK_OTHER_THREAD,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _SLACK_FROM_CLAUDE,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _SLACK_THREAD_OWNER_ACTIVE,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": _CROSS_SESSION_DELIVERY_NOTICE,
+                    },
+                },
+            ],
+            decide={"error": AssertionError("non-owner channel attachment or delivery notice reached decide")},
         ): Allow(),
     },
 )

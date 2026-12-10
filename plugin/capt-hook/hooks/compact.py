@@ -55,6 +55,7 @@ from .common import (
     ruling_line,
     run_cc_notes,
     short_id,
+    slack_owner_text,
     tool_output,
     utf8_len,
 )
@@ -362,17 +363,19 @@ def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
 
 
 def _is_owner_prompt_event(event: UserEvent) -> bool:
-    return (
-        not event.meta.is_meta
-        and not event.meta.is_sidechain
-        and not event.meta.is_compact_summary
-        and not event.interrupted
-        and not event.is_agent_injected
-        and event.source_tool_use_id is None
-        and not event.mcp_meta
-        and event.prompt_source in (None, "typed", "queued")
-        and not any(isinstance(b, ToolResultBlock) for b in event.blocks)
-    )
+    if (
+        event.meta.is_sidechain
+        or event.meta.is_compact_summary
+        or event.interrupted
+        or event.is_agent_injected
+        or event.source_tool_use_id is not None
+        or event.mcp_meta
+        or any(isinstance(b, ToolResultBlock) for b in event.blocks)
+    ):
+        return False
+    if event.meta.is_meta or event.prompt_source == "system":
+        return event.prompt_source in (None, "typed", "queued", "system") and bool(slack_owner_text(event.text))
+    return event.prompt_source in (None, "typed", "queued")
 
 
 def _format_ask_pick(
@@ -461,10 +464,8 @@ def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) ->
         if (raw := queued_owner_raw(event)) is not None:
             if (cleaned := extract_owner_text(raw)) and not SECRET_RE.search(cleaned):
                 candidates.append(cleaned)
-        elif isinstance(event, UserEvent) and not (
-            event.meta.is_meta or event.meta.is_sidechain or event.meta.is_compact_summary
-        ):
-            tool_results = [b for b in event.blocks if isinstance(b, ToolResultBlock)]
+        elif isinstance(event, UserEvent) and not (event.meta.is_sidechain or event.meta.is_compact_summary):
+            tool_results = [] if event.meta.is_meta else [b for b in event.blocks if isinstance(b, ToolResultBlock)]
             if tool_results:
                 for block in tool_results:
                     use = tool_uses.get(str(block.tool_use_id))
@@ -472,7 +473,7 @@ def _extract_owner_turns(events: Sequence[Any], *, skip_launch: bool = False) ->
                         continue
                     candidates.extend(_ask_question_picks(block, use))
             elif _is_owner_prompt_event(event):
-                if skip_launch:
+                if skip_launch and not event.meta.is_meta and event.prompt_source != "system":
                     skip_launch = False
                 elif (cleaned := extract_owner_text(event.text)) and not SECRET_RE.search(cleaned):
                     candidates.append(cleaned)
@@ -679,6 +680,66 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
             transcript=[{"type": "user", "message": {"role": "user", "content": "never force push to main"}}],
             agent_id="lane-1",
             decide={"error": AssertionError("subagent reached decide")},
+        ): Allow(),
+        Input(
+            transcript=[
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-08T22:57:14Z",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,"text":"cut GHA usage by 90% and switch to cheaper runners ","thread_card":"gh-billing-1","operator":true}\n'
+                            "</channel>"
+                        ),
+                    },
+                }
+            ],
+            decide={"c0": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+        ): Allow(),
+        Input(
+            transcript=[
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,"text":"did the index fix the query plan?"}\n'
+                            "</channel>"
+                        ),
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","user":"","user_name":"B0C58CC0BLY","from_claude":true,"text":"The Mac app cut."}\n'
+                            "</channel>"
+                        ),
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "message": {"role": "user", "content": "never run meta commands"},
+                },
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": "[Cross-session delivery notice] Your message to lane-1 was delivered."},
+                },
+            ],
+            decide={"error": AssertionError("non-owner Slack, meta, or delivery notice reached decide")},
         ): Allow(),
     },
 )

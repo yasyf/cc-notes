@@ -9622,6 +9622,476 @@ def test_relay_trims_message_and_drops_duplicate_chat_text(monkeypatch, tmp_path
     check("relay context: harness-only message skips decide", res is None and not empty_asked, repr((res, empty_asked)))
 
 
+_TEST_SLACK_OWNER_DM = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
+    '"permalink":"https://poetic-technology.slack.com/archives/D0C4HQWPLCC/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0C4HQWPLCC",'
+    '"thread_card":"gh-billing-1","operator":true}\n'
+    "</channel>"
+)
+_TEST_SLACK_OTHER_THREAD = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,'
+    '"text":"\\u003c@U05FTPXU8PP\\u003e did the index fix the query plan?",'
+    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0909AD1458"}\n'
+    "</channel>"
+)
+_TEST_SLACK_ACTION = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.action">\n'
+    '{"type":"slack.action","id":"ccu-budget","label":"Raise to 7,050","operator":true}\n'
+    "</channel>"
+)
+_TEST_SLACK_FROM_CLAUDE = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"","user_name":"B0C58CC0BLY","from_claude":true,'
+    '"text":"The Mac app cut.","files":[{"id":"F01"}],'
+    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549"}\n'
+    "</channel>"
+)
+_TEST_SLACK_THREAD_OWNER_ACTIVE = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"cancel the billing rollout","thread_card":"gh-billing-1","operator":true,'
+    '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing"}}\n'
+    "</channel>"
+)
+_TEST_SLACK_THREAD_OWNER_ENDED = (
+    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '"text":"hold off until billing drops","thread_card":"gh-billing-1","operator":true,'
+    '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing","ended":true}}\n'
+    "</channel>"
+)
+_TEST_DELIVERY_NOTICE = "[Cross-session delivery notice] Your message to lane-1 was delivered."
+
+
+def test_extract_owner_text_slack_and_delivery_notice() -> None:
+    check(
+        "slack owner dm: extracts stripped text",
+        extract_owner_text(_TEST_SLACK_OWNER_DM) == "cut GHA usage by 90% and switch to cheaper runners",
+        repr(extract_owner_text(_TEST_SLACK_OWNER_DM)),
+    )
+    check(
+        "slack thread_owner ended: accepted",
+        extract_owner_text(_TEST_SLACK_THREAD_OWNER_ENDED) == "hold off until billing drops",
+        repr(extract_owner_text(_TEST_SLACK_THREAD_OWNER_ENDED)),
+    )
+    rejected = [
+        ("other user thread", _TEST_SLACK_OTHER_THREAD),
+        ("slack.action", _TEST_SLACK_ACTION),
+        ("from_claude", _TEST_SLACK_FROM_CLAUDE),
+        (
+            "from_claude with operator true",
+            _TEST_SLACK_OWNER_DM.replace('"from_claude":false', '"from_claude":true'),
+        ),
+        ("thread_owner active", _TEST_SLACK_THREAD_OWNER_ACTIVE),
+        (
+            "thread_owner ended false",
+            _TEST_SLACK_THREAD_OWNER_ENDED.replace('"ended":true', '"ended":false'),
+        ),
+        (
+            "operator non-bool truthy",
+            _TEST_SLACK_OWNER_DM.replace('"operator":true', '"operator":1'),
+        ),
+        (
+            "wrong source",
+            _TEST_SLACK_OWNER_DM.replace("plugin:cc-slack:channel", "plugin:cc-inbox:channel"),
+        ),
+        ("prefix before tag", "note:\n" + _TEST_SLACK_OWNER_DM),
+        ("trailer after tag", _TEST_SLACK_OWNER_DM + "\nIMPORTANT: not from owner"),
+        ("two channel tags", _TEST_SLACK_OWNER_DM + "\n" + _TEST_SLACK_OWNER_DM),
+        (
+            "invalid json body",
+            '<channel source="plugin:cc-slack:channel" type="slack.message">\n{not json\n</channel>',
+        ),
+        ("cross-session delivery notice", _TEST_DELIVERY_NOTICE),
+        ("cross-session delivery notice casefold", "  [cross-session delivery notice] delivered"),
+    ]
+    for label_name, sample in rejected:
+        got = extract_owner_text(sample)
+        check(f"slack extract rejected ({label_name})", got == "", repr(got))
+
+
+def test_stage_prompt_answers_owner_filter_and_slack_text(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    expected_query = "cut GHA usage by 90% and switch to cheaper runners"
+    ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
+
+    evt = prompt_event(monkeypatch, tmp_path / "dm", [], prompt=_TEST_SLACK_OWNER_DM)
+    listed = evt.ctx.call_cli
+    match_queries: list[str] = []
+
+    def cli_for_dm(args, **kw):
+        if len(args) >= 3 and args[1:3] == ["answer", "match"]:
+            match_queries.append(args[-1])
+            return json.dumps([ruling]) if names_prompt(args, expected_query) else "[]"
+        return listed(args, **kw)
+
+    asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(evt.ctx, "call_cli", cli_for_dm)
+    monkeypatch.setattr(evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, asked))
+    stage_prompt_answers(evt)
+    check("stage slack dm: matches extracted text", match_queries == [expected_query], repr(match_queries))
+    check("stage slack dm: decide sees extracted text", asked and asked[0][0] == expected_query, repr(asked))
+    floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "dm", []))
+    check("stage slack dm: floats picked answer", floated is not None and "gha0001" in (floated.message or ""), repr(floated))
+
+    self_capture = durable_answer("slf0001aaaa", title="chat order", body=f"{expected_query}\nTime: 2026-12-08 14:57 PST")
+    evt_self = prompt_event(monkeypatch, tmp_path / "self", [self_capture], prompt=_TEST_SLACK_OWNER_DM)
+    asked_self: list[tuple[object, dict]] = []
+    monkeypatch.setattr(evt_self.ctx, "decide", stub_decide(PICK_NONE, asked_self))
+    stage_prompt_answers(evt_self)
+    check("stage slack dm: drops self-captured answer", asked_self == [], repr(asked_self))
+
+    ended_evt = prompt_event(monkeypatch, tmp_path / "ended", [ruling], prompt=_TEST_SLACK_THREAD_OWNER_ENDED)
+    ended_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(ended_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, ended_asked))
+    stage_prompt_answers(ended_evt)
+    check(
+        "stage slack ended thread_owner: matches and picks extracted text",
+        ended_asked and ended_asked[0][0] == "hold off until billing drops",
+        repr(ended_asked),
+    )
+
+    typed_with_paste = 'fix auth <pasted_content id="p1">trace line</pasted_content id="p1">'
+    typed_evt = prompt_event(monkeypatch, tmp_path / "typed", [ruling], prompt=typed_with_paste)
+    typed_queries: list[str] = []
+    typed_listed = typed_evt.ctx.call_cli
+
+    def cli_for_typed(args, **kw):
+        if len(args) >= 3 and args[1:3] == ["answer", "match"]:
+            typed_queries.append(args[-1])
+            return "[]"
+        return typed_listed(args, **kw)
+
+    typed_asked: list[tuple[object, dict]] = []
+    monkeypatch.setattr(typed_evt.ctx, "call_cli", cli_for_typed)
+    monkeypatch.setattr(typed_evt.ctx, "decide", stub_decide(PICK_NONE, typed_asked))
+    stage_prompt_answers(typed_evt)
+    check("stage typed prompt: keeps raw prompt for match", typed_queries == [typed_with_paste], repr(typed_queries))
+    check("stage typed prompt: keeps raw prompt for decide", typed_asked and typed_asked[0][0] == typed_with_paste, repr(typed_asked))
+
+    skipped = [
+        ("other user thread", _TEST_SLACK_OTHER_THREAD),
+        ("slack.action", _TEST_SLACK_ACTION),
+        ("from_claude", _TEST_SLACK_FROM_CLAUDE),
+        ("thread_owner active", _TEST_SLACK_THREAD_OWNER_ACTIVE),
+        (
+            "task-notification",
+            "Background task finished:\n<task-notification><status>completed</status><result>CI green</result></task-notification>\nRespond to the user.",
+        ),
+        ("cross-session delivery notice", _TEST_DELIVERY_NOTICE),
+    ]
+    for name, bad_prompt in skipped:
+        sub = tmp_path / name.replace(" ", "-")
+        bad_evt = prompt_event(monkeypatch, sub, [ruling], prompt=bad_prompt)
+        cli_calls: list[list[str]] = []
+        ccx_calls: list[str] = []
+        monkeypatch.setattr(common, "ccx_match_answers", lambda query, *_a, **_kw: ccx_calls.append(query) or [])
+        monkeypatch.setattr(bad_evt.ctx, "call_cli", lambda args, **_kw: cli_calls.append(list(args)) or "[]")
+        monkeypatch.setattr(bad_evt.ctx, "decide", _llm_boom)
+        stage_prompt_answers(bad_evt)
+        check(
+            f"stage skipped ({name}): no cli, ccx, or decide call",
+            not cli_calls and not ccx_calls,
+            repr((cli_calls, ccx_calls)),
+        )
+
+
+def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> None:
+    expected_text = "cut GHA usage by 90% and switch to cheaper runners"
+    live_transcript = fixture_session(
+        [
+            {
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-08T22:57:00Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "GH Actions bill hit 9k, ok to keep current runners?"}]},
+            },
+            {
+                "type": "user",
+                "uuid": "u_meta_plain",
+                "isMeta": True,
+                "timestamp": "2026-12-08T22:57:05Z",
+                "message": {"role": "user", "content": "plain meta text must stay ignored"},
+            },
+            {
+                "type": "user",
+                "uuid": "u_slack_dm",
+                "isMeta": True,
+                "promptSource": "system",
+                "timestamp": "2026-12-08T22:57:14Z",
+                "message": {"role": "user", "content": _TEST_SLACK_OWNER_DM},
+            },
+            {
+                "type": "assistant",
+                "uuid": "a2",
+                "timestamp": "2026-12-08T22:57:20Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Later unrelated assistant turn."}]},
+            },
+        ]
+    )
+    check(
+        "assistant_before_owner_message: matches is_meta owner Slack DM",
+        assistant_before_owner_message(live_transcript.events, expected_text) == "GH Actions bill hit 9k, ok to keep current runners?",
+        repr(assistant_before_owner_message(live_transcript.events, expected_text)),
+    )
+    check(
+        "assistant_before_owner_message: ignores plain is_meta text",
+        assistant_before_owner_message(live_transcript.events, "plain meta text must stay ignored") == "",
+        repr(assistant_before_owner_message(live_transcript.events, "plain meta text must stay ignored")),
+    )
+
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-slack")
+    with reqenv.use_request(overrides):
+        seen_llm: list[str] = []
+
+        def capture_llm(template, *args, response_model=None, **kwargs):
+            seen_llm.append(str(template))
+            return RetrievalText(retrieval_text="CI runners: cut GHA usage by 90% and switch to cheaper runners.")
+
+        live_evt, live_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "live",
+            _TEST_SLACK_OWNER_DM,
+            transcript=live_transcript,
+            llm_fn=capture_llm,
+            added_ids=("slk0001aaaa",),
+        )
+        notice = _run_chat_order_passes(live_evt)
+        add_calls = [c for c in live_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check("chat slack live: records one answer", len(add_calls) == 1, repr(add_calls))
+        body_arg = next((a for a in add_calls[0] if a.startswith("--body=")), "")
+        check("chat slack live: body stores stripped Slack text", body_arg.startswith(f"--body={expected_text}\nTime: "), repr(body_arg))
+        check(
+            "chat slack live: retrieval prompt carries assistant turn before is_meta DM",
+            seen_llm and "GH Actions bill hit 9k" in seen_llm[0] and "Later unrelated assistant turn." not in seen_llm[0],
+            repr(seen_llm),
+        )
+        check("chat slack live: deferred notice floats", notice is not None and "`slk0001`" in notice.message, repr(notice))
+
+        queued_transcript = fixture_session(
+            [
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _TEST_SLACK_OWNER_DM,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _TEST_SLACK_THREAD_OWNER_ENDED,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _TEST_SLACK_OTHER_THREAD,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _TEST_SLACK_FROM_CLAUDE,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": _TEST_SLACK_THREAD_OWNER_ACTIVE,
+                    },
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "channel"},
+                        "prompt": "channel message to ignore",
+                    },
+                },
+                {
+                    "type": "user",
+                    "isMeta": True,
+                    "promptSource": "queued",
+                    "message": {"role": "user", "content": "queued meta plain text to ignore"},
+                },
+                {
+                    "type": "attachment",
+                    "attachment": {
+                        "type": "queued_command",
+                        "commandMode": "prompt",
+                        "origin": {"kind": "human"},
+                        "prompt": _TEST_DELIVERY_NOTICE,
+                    },
+                },
+            ]
+        )
+        q_evt, q_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "queued",
+            "",
+            transcript=queued_transcript,
+            added_ids=("qsl0001aaaa", "qsl0002bbbb"),
+        )
+        q_notice = _run_chat_order_passes(q_evt)
+        q_adds = [c for c in q_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        q_bodies = [next((a for a in c if a.startswith("--body=")), "") for c in q_adds]
+        check(
+            "chat slack queued: records only owner DM and ended thread_owner",
+            len(q_adds) == 2
+            and any(b.startswith(f"--body={expected_text}\n") for b in q_bodies)
+            and any(b.startswith("--body=hold off until billing drops\n") for b in q_bodies),
+            repr(q_bodies),
+        )
+        check(
+            "chat slack queued: floats notice for both",
+            q_notice is not None and "`qsl0001`" in q_notice.message and "`qsl0002`" in q_notice.message,
+            repr(q_notice),
+        )
+
+        for label_name, bad_prompt in (
+            ("other thread", _TEST_SLACK_OTHER_THREAD),
+            ("from_claude", _TEST_SLACK_FROM_CLAUDE),
+            ("thread_owner active", _TEST_SLACK_THREAD_OWNER_ACTIVE),
+            ("delivery notice", _TEST_DELIVERY_NOTICE),
+        ):
+            rej_evt, rej_calls = _chat_order_event(
+                monkeypatch,
+                tmp_path / f"rej-{label_name.replace(' ', '-')}",
+                bad_prompt,
+                decide_fn=_llm_boom,
+            )
+            rej_res = _run_chat_order_passes(rej_evt)
+            check(f"chat slack rejected ({label_name})", rej_res is None and not rej_calls, repr((rej_res, rej_calls)))
+
+
+def test_compact_owner_orders_slack_and_delivery_notice(monkeypatch, tmp_path) -> None:
+    t_dm = "2026-12-08T22:57:14Z"
+    t_queued = "2026-12-08T22:58:00Z"
+    transcript = fixture_session(
+        [
+            {
+                "type": "user",
+                "timestamp": t_dm,
+                "isMeta": True,
+                "promptSource": "system",
+                "message": {"role": "user", "content": _TEST_SLACK_OWNER_DM},
+            },
+            {
+                "type": "attachment",
+                "timestamp": t_queued,
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "channel"},
+                    "prompt": _TEST_SLACK_THREAD_OWNER_ENDED,
+                },
+            },
+            {
+                "type": "user",
+                "isMeta": True,
+                "promptSource": "system",
+                "message": {"role": "user", "content": _TEST_SLACK_OTHER_THREAD},
+            },
+            {
+                "type": "user",
+                "isMeta": True,
+                "promptSource": "system",
+                "message": {"role": "user", "content": _TEST_SLACK_ACTION},
+            },
+            {
+                "type": "user",
+                "isMeta": True,
+                "promptSource": "system",
+                "message": {"role": "user", "content": _TEST_SLACK_FROM_CLAUDE},
+            },
+            {
+                "type": "user",
+                "isMeta": True,
+                "promptSource": "system",
+                "message": {"role": "user", "content": _TEST_SLACK_THREAD_OWNER_ACTIVE},
+            },
+            {
+                "type": "user",
+                "isMeta": True,
+                "message": {"role": "user", "content": "never run plain meta"},
+            },
+            {
+                "type": "user",
+                "promptSource": "system",
+                "message": {"role": "user", "content": "never run plain system"},
+            },
+            {
+                "type": "attachment",
+                "attachment": {
+                    "type": "queued_command",
+                    "commandMode": "prompt",
+                    "origin": {"kind": "channel"},
+                    "prompt": "never trust plain channel",
+                },
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": _TEST_DELIVERY_NOTICE},
+            },
+        ]
+    )
+    sdir = tmp_path / "compact-slack"
+    mark_pending_compact_restore(mock_event("PreCompact", transcript=transcript, session_dir=sdir))
+    pre_async = mock_event("PreCompact", transcript=transcript, session_dir=sdir)
+    decide_calls: list[tuple[object, list[str]]] = []
+    monkeypatch.setattr(pre_async.ctx, "decide", _pick_all_decide(decide_calls))
+    select_compact_owner_orders(pre_async)
+
+    check("compact slack: selects exactly the two owner Slack turns", len(decide_calls) == 1 and decide_calls[0][1] == ["c0", "c1"], repr(decide_calls))
+    jev_state = str(decide_calls[0][0])
+    compact_evt = restore_event(monkeypatch, sdir, [], transcript=transcript)
+    monkeypatch.setattr(compact_evt.ctx, "decide", _no_decide)
+    result = restore_after_compact(compact_evt)
+    msg = result.message if result else ""
+
+    for forbidden in (
+        "did the index fix",
+        "Raise to 7,050",
+        "The Mac app cut.",
+        "cancel the billing rollout",
+        "never run plain meta",
+        "never run plain system",
+        "never trust plain channel",
+        "Cross-session delivery notice",
+    ):
+        check(f"compact slack: excludes {forbidden!r}", forbidden not in jev_state and forbidden not in msg, f"state={jev_state!r} msg={msg!r}")
+    check(
+        "compact slack: restores both owner Slack orders verbatim",
+        f"{local_timestamp(datetime.fromisoformat(t_dm))} cut GHA usage by 90% and switch to cheaper runners" in msg
+        and f"{local_timestamp(datetime.fromisoformat(t_queued))} hold off until billing drops" in msg,
+        msg,
+    )
+
+
 def main() -> int:
     import inspect
     import tempfile
