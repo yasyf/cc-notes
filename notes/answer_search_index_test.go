@@ -1,6 +1,7 @@
 package notes
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/url"
@@ -8,7 +9,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/model"
@@ -287,5 +290,66 @@ func TestSearchAnswersIndexDifferential(t *testing.T) {
 	epochAfterReindex, _, _ := readAnswerSearchIndexMeta(t, indexPath)
 	if epochAfterReindex == epochBeforeReindex {
 		t.Fatalf("epoch unchanged after reindex: %q", epochAfterReindex)
+	}
+}
+
+func TestSearchAnswersIndexLongTerm(t *testing.T) {
+	c, _ := newWBClient(t)
+	ctx := t.Context()
+
+	longQuery := strings.Repeat("a", 33000) + "end"
+	longNearMiss := strings.Repeat("a", 33000) + "other"
+	unicodeQuery := strings.Repeat("日", 40) + "本"
+	unicodeNearMiss := strings.Repeat("日", 40) + "語"
+
+	longHit, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "long hit", Body: longQuery})
+	if err != nil {
+		t.Fatalf("CreateAnswer(long hit): %v", err)
+	}
+	if _, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "long near miss", Body: longNearMiss}); err != nil {
+		t.Fatalf("CreateAnswer(long near miss): %v", err)
+	}
+	unicodeHit, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "unicode hit", Body: unicodeQuery})
+	if err != nil {
+		t.Fatalf("CreateAnswer(unicode hit): %v", err)
+	}
+	if _, _, err := c.CreateAnswer(ctx, AnswerSpec{Title: "unicode near miss", Body: unicodeNearMiss}); err != nil {
+		t.Fatalf("CreateAnswer(unicode near miss): %v", err)
+	}
+
+	if _, err := c.SearchAnswers(ctx, "aaa", SearchFilter{Limit: -1}); err != nil {
+		t.Fatalf("warm SearchAnswers: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		query  string
+		wantID model.EntityID
+		phrase bool
+	}{
+		{name: "long word", query: longQuery, wantID: longHit.ID, phrase: false},
+		{name: "long phrase", query: longQuery, wantID: longHit.ID, phrase: true},
+		{name: "unicode word", query: unicodeQuery, wantID: unicodeHit.ID, phrase: false},
+		{name: "unicode phrase", query: unicodeQuery, wantID: unicodeHit.ID, phrase: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := SearchFilter{Limit: -1, Phrase: tc.phrase}
+			want := searchAnswersOracle(t, c, tc.query, f)
+			if len(want) != 1 || want[0].ID != tc.wantID {
+				t.Fatalf("oracle hits = %d, want [%s]", len(want), tc.wantID)
+			}
+
+			searchCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer cancel()
+			got, err := c.SearchAnswers(searchCtx, tc.query, f)
+			if err != nil {
+				t.Fatalf("SearchAnswers(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("SearchAnswers(%s) mismatch: got %d hits, want %d hits", tc.name, len(got), len(want))
+			}
+		})
 	}
 }

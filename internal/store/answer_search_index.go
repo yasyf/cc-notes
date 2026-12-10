@@ -26,6 +26,7 @@ const (
 	answerSearchIndexName     = "answer-search-v1.sqlite"
 	answerSearchSchemaVersion = 1
 	answerSearchBusyTimeout   = 30 * time.Second
+	answerSearchMaxFTSRunes   = 32
 
 	queryAnswerSearchAll        = `SELECT rowid, folded, skipped_ops FROM answers WHERE live = 1`
 	queryAnswerSearchFTS        = `SELECT answers.rowid, answers.folded, answers.skipped_ops FROM answers_fts JOIN answers ON answers.rowid = answers_fts.rowid WHERE answers_fts MATCH ?`
@@ -575,16 +576,21 @@ func queryAnswerSearchCandidates(ctx context.Context, tx *sql.Tx, terms []string
 	var out []model.Answer
 	for _, raw := range terms {
 		term := strings.ToLower(raw)
-		if _, dup := seenTerms[term]; dup {
+		useFTS := useAnswerSearchFTS(term)
+		queryTerm := term
+		if useFTS {
+			queryTerm = answerSearchFTSTerm(term)
+		}
+		if _, dup := seenTerms[queryTerm]; dup {
 			continue
 		}
-		seenTerms[term] = struct{}{}
+		seenTerms[queryTerm] = struct{}{}
 		var rows *sql.Rows
 		var err error
-		if useAnswerSearchFTS(term) {
-			rows, err = tx.QueryContext(ctx, queryAnswerSearchFTS, fts5Phrase(term))
+		if useFTS {
+			rows, err = tx.QueryContext(ctx, queryAnswerSearchFTS, fts5Phrase(queryTerm))
 		} else {
-			rows, err = tx.QueryContext(ctx, queryAnswerSearchScan, term, term, term, term)
+			rows, err = tx.QueryContext(ctx, queryAnswerSearchScan, queryTerm, queryTerm, queryTerm, queryTerm)
 		}
 		if err != nil {
 			return nil, err
@@ -639,6 +645,17 @@ func decodeAnswerSearchCandidate(folded []byte, skippedOps int) (model.Answer, e
 
 func useAnswerSearchFTS(term string) bool {
 	return utf8.RuneCountInString(term) >= 3 && !strings.ContainsRune(term, 0) && utf8.ValidString(term)
+}
+
+func answerSearchFTSTerm(term string) string {
+	runes := 0
+	for i := range term {
+		if runes == answerSearchMaxFTSRunes {
+			return term[:i]
+		}
+		runes++
+	}
+	return term
 }
 
 func fts5Phrase(term string) string {
