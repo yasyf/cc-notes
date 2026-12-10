@@ -793,13 +793,13 @@ def _prompt_row(events: Sequence[Any], item: StagedChatOrder) -> UserEvent | Non
 
 
 def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[StagedChatOrder]:
-    awaited = evt._raw.get("prompt_id") if isinstance(evt, UserPromptSubmitEvent) else None
+    prompt_run = isinstance(evt, UserPromptSubmitEvent)
     typed: list[StagedChatOrder] = []
     with evt.ctx.s[ChatOrderState].mutate() as state:
         kept: list[StagedChatOrder] = []
         for item in state.pending:
             row = _prompt_row(events, item)
-            if row is None and item.prompt_id == awaited:
+            if row is None and (not prompt_run or item.prompt_id == evt._raw.get("prompt_id")):
                 kept.append(item)
             elif row is not None and row.prompt_source in HUMAN_PROMPT_SOURCES and not row.meta.is_meta:
                 kept.append(item)

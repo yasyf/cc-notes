@@ -7381,9 +7381,17 @@ def test_record_chat_orders_keys_on_prompt_origin(monkeypatch, tmp_path) -> None
         )
 
         blocked_dir = tmp_path / "blocked"
-        blocked, blocked_calls = _chat_order_event(monkeypatch, blocked_dir, "", transcript=fixture_session([assistant_row]), decide_fn=_llm_boom)
-        with blocked.ctx.s[ChatOrderState].mutate() as state:
+        waiting, waiting_calls = _chat_order_event(
+            monkeypatch, blocked_dir, "", event="PostToolUse", transcript=fixture_session([assistant_row]), decide_fn=_llm_boom
+        )
+        with waiting.ctx.s[ChatOrderState].mutate() as state:
             state.pending = [StagedChatOrder(text="ship it", at="2026-12-09T08:00:00+00:00", prompt_id="p-blocked")]
+        check(
+            "a tool call that runs before a prompt's row lands keeps it staged",
+            record_chat_orders(waiting) is None and [i.prompt_id for i in waiting.ctx.s.load(ChatOrderState).pending] == ["p-blocked"] and not waiting_calls,
+            repr(waiting_calls),
+        )
+        blocked, blocked_calls = _chat_order_event(monkeypatch, blocked_dir, "", transcript=fixture_session([assistant_row]), decide_fn=_llm_boom)
         check(
             "earlier prompt whose row never landed: the next prompt's run drops it",
             record_chat_orders(blocked) is None and blocked.ctx.s.load(ChatOrderState).pending == [] and not blocked_calls,
