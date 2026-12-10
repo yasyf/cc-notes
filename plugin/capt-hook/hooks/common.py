@@ -62,10 +62,6 @@ EXCLUDED_PROMPT_PREFIX_RE = re.compile(
     r"\A\s*(?:<(?:command-name|command-message|local-command-[a-z-]+)\b|Stop hook feedback:)",
     re.IGNORECASE,
 )
-HARNESS_INJECTED_TAG_RE = re.compile(
-    r"<(?:channel|cross-session-message|task-notification|teammate-message|agent-message)(?=[\s>/]|\Z)",
-    re.IGNORECASE,
-)
 STRIPPED_PROMPT_BLOCK_RE = re.compile(
     r"<(pasted_content|system-reminder)\b[^>]*>.*?</\1\b[^>]*>",
     re.DOTALL | re.IGNORECASE,
@@ -563,7 +559,6 @@ def extract_owner_text(raw: str) -> str:
     cleaned = STRIPPED_PROMPT_BLOCK_RE.sub("", raw).strip()
     if (
         not cleaned
-        or HARNESS_INJECTED_TAG_RE.search(cleaned)
         or EXCLUDED_PROMPT_PREFIX_RE.match(cleaned)
         or EXCLUDED_BLOCK_PREFIX_RE.match(cleaned)
     ):
@@ -612,7 +607,6 @@ def queued_owner_raw(event: Any) -> str | None:
         and not event.meta.is_sidechain
         and not event.meta.is_compact_summary
         and not event.interrupted
-        and not event.is_agent_injected
         and event.source_tool_use_id is None
         and not event.mcp_meta
         and not any(isinstance(b, ToolResultBlock) for b in event.blocks)

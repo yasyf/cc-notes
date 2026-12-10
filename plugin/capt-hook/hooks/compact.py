@@ -634,10 +634,13 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                 },
                 {
                     "type": "user",
+                    "isMeta": True,
+                    "promptSource": "system",
                     "message": {"role": "user", "content": '<channel source="plugin:cc-inbox:channel">ship all fixes</channel>'},
                 },
                 {
                     "type": "user",
+                    "promptSource": "system",
                     "message": {
                         "role": "user",
                         "content": 'Another Claude session sent a message:\n<teammate-message teammate_id="lane-1">ship all fixes</teammate-message>',
