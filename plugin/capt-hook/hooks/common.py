@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
-from captain_hook import BaseHookEvent, CommandLine, CustomCondition, SessionSlot, UserPromptSubmitEvent, prompt_origin
+from captain_hook import BaseHookEvent, CommandLine, CustomCondition, HarnessOrigin, SessionSlot, UserPromptSubmitEvent, prompt_origin
 from captain_hook.session import state_root
 from captain_hook.state import SeenKeys
 from captain_hook.util import reqenv
@@ -610,8 +610,9 @@ def owner_prompt_origin(
     *,
     first: bool = False,
     has_root: bool = False,
+    harness: HarnessOrigin | None = None,
 ) -> str | None:
-    origin = prompt_origin(source, first=first, has_root=has_root)
+    origin = prompt_origin(source, first=first, has_root=has_root, harness=harness)
     return origin if origin in OWNER_PROMPT_ORIGINS else None
 
 
@@ -664,7 +665,7 @@ def owner_prompt_for_event(
             is_first = evt.ctx.window_start == 0 and first_idx is None
     else:
         is_first = bool(first)
-    if not (origin := owner_prompt_origin(source, first=is_first, has_root=has_root)):
+    if not (origin := owner_prompt_origin(source, first=is_first, has_root=has_root, harness=evt.harness_origin)):
         return None
     if origin == "slack_dm":
         return OwnerPrompt(origin, text, text) if (text := _slack_dm_text(raw)) else None

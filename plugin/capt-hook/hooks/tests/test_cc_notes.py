@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["capt-hook==12.122.14", "pydantic>=2"]
+# dependencies = ["capt-hook==12.122.16", "pydantic>=2"]
 # ///
 """Direct unit tests for the cc-notes capt-hook pack's pure helpers and handlers.
 
@@ -30,9 +30,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,12 +221,14 @@ from hooks.relay import (
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
 from hooks.bootstrap import ensure_cc_notes_binary
+from captain_hook import HarnessOrigin
 from captain_hook.cmd import Cmd
 from captain_hook.conditions import check_condition
 from captain_hook.dispatch import format_output
 from captain_hook.testing.helpers import fixture_session, mock_event, mock_session_start_event, mock_tool_event
 from captain_hook.types import Action, Event
 from captain_hook.util import reqenv
+from captain_hook.util.paths import resolve_plugin_data_dir
 from spawnllm import BinaryAnswer, Decision, Label, LabelAnswer, Provider, Refused
 
 FAILURES: list[str] = []
@@ -10832,6 +10836,325 @@ def test_owner_prompt_for_event_prompt_id_matching(monkeypatch, tmp_path) -> Non
             "no prompt_id: text fallback scans newest-first and matches newer typed row",
             owner_prompt_for_event(no_id_newest_evt) == expected,
             repr(owner_prompt_for_event(no_id_newest_evt)),
+        )
+
+
+def _write_prompt_origin_marker(session_id: str, kind: str, prompt: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)
+    path = resolve_plugin_data_dir() / "prompt-origin" / f"{safe}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"kind": kind, "text": prompt[:200], "writtenAtMs": int(time.time() * 1000)}]))
+    return path
+
+
+def _assert_harness_origin_skips_before_row(
+    monkeypatch,
+    tmp_path,
+    *,
+    label_name: str,
+    prompt: str,
+    session_id: str,
+    source: str | None = None,
+    marker_kind: str | None = None,
+) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
+    branch_row = durable_answer("brn0001aaaa", title="Default branch policy?", body="Keep tests in CI.")
+    claude_dir = tmp_path / "claude-config"
+    overrides = reqenv.RequestOverrides(
+        env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id=session_id,
+    )
+
+    def attach(evt):
+        evt._raw["session_id"] = session_id
+        if source is not None:
+            evt._raw["source"] = source
+        return evt
+
+    with reqenv.use_request(overrides):
+        if marker_kind is not None:
+            _write_prompt_origin_marker(session_id, marker_kind, prompt)
+
+        origin_evt = attach(
+            prompt_event(
+                monkeypatch,
+                tmp_path / "origin",
+                [ruling],
+                prompt=prompt,
+                transcript=fixture_session([]),
+                prompt_id=f"p-{label_name}",
+            )
+        )
+        got_origin = owner_prompt_for_event(origin_evt)
+        check(
+            f"harness origin {label_name}: owner_prompt_for_event returns None before row lands",
+            got_origin is None,
+            repr(got_origin),
+        )
+
+        chat_asked: list[tuple[object, dict]] = []
+        chat_evt, chat_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "chat",
+            prompt,
+            transcript=fixture_session([]),
+            prompt_id=f"p-{label_name}",
+            decide_fn=stub_decide({"order": binary(0.95)}, chat_asked),
+        )
+        attach(chat_evt)
+        chat_notice = _run_chat_order_passes(chat_evt)
+        pending = chat_evt.ctx.s.load(ChatOrderState).pending
+        check(
+            f"harness origin {label_name}: record_chat_orders stages and records nothing before row lands",
+            pending == [] and not chat_calls and not chat_asked and chat_notice is None,
+            repr((pending, chat_calls, chat_asked, chat_notice)),
+        )
+
+        stage_evt = attach(
+            prompt_event(
+                monkeypatch,
+                tmp_path / "stage",
+                [ruling],
+                prompt=prompt,
+                transcript=fixture_session([]),
+                prompt_id=f"p-{label_name}",
+            )
+        )
+        stage_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, stage_asked))
+        stage_prompt_answers(stage_evt)
+        stage_floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "stage", []))
+        check(
+            f"harness origin {label_name}: stage_prompt_answers makes no Jev call before row lands",
+            not stage_asked and stage_floated is None,
+            repr((stage_asked, stage_floated)),
+        )
+
+        float_dir = tmp_path / "float"
+        float_evt = attach(
+            prompt_event(
+                monkeypatch,
+                float_dir,
+                [branch_row],
+                prompt=prompt,
+                transcript=fixture_session([]),
+                prompt_id=f"p-{label_name}",
+            )
+        )
+        orig_cli = float_evt.ctx.call_cli
+        float_cli: list[list[str]] = []
+        float_asked: list[tuple[object, dict]] = []
+
+        def tracked_cli(args, **kw):
+            float_cli.append(list(args))
+            return orig_cli(args, **kw)
+
+        monkeypatch.setattr(float_evt.ctx, "call_cli", tracked_cli)
+        monkeypatch.setattr(float_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, float_asked))
+        skipped = float_session_answers(float_evt)
+        check(
+            f"harness origin {label_name}: float_session_answers skips before row lands",
+            skipped is None and not float_cli and not float_asked,
+            repr((skipped, float_cli, float_asked)),
+        )
+
+        real_evt = named_prompt_event(
+            monkeypatch,
+            float_dir,
+            "switch ci runners to cheaper hosts",
+            [ruling],
+            transcript=fixture_session([]),
+        )
+        real_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(real_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, real_asked))
+        real_res = float_session_answers(real_evt)
+        check(
+            f"harness origin {label_name}: float_session_answers leaves first slot unspent",
+            real_res is not None
+            and real_res.action is Action.warn
+            and "gha0001" in (real_res.message or "")
+            and len(real_asked) == 1,
+            repr((real_res, real_asked)),
+        )
+
+
+def test_harness_origin_schedule_wakeup_payload_skips_before_row(monkeypatch, tmp_path) -> None:
+    prompt = (
+        "Cron check: verify the canary deployment health metrics across every staging cluster, "
+        "confirm no pending migrations are blocked on locks, and report any regressions back to "
+        "the release coordination channel immediately."
+    )
+    _assert_harness_origin_skips_before_row(
+        monkeypatch,
+        tmp_path,
+        label_name="schedule_wakeup-payload",
+        prompt=prompt,
+        session_id="sess.wakeup:1",
+        source="schedule_wakeup",
+    )
+
+
+def test_harness_origin_scheduled_trigger_marker_skips_before_row(monkeypatch, tmp_path) -> None:
+    prompt = (
+        "Scheduled trigger: poll the build queue for the release pipeline, verify all artifact "
+        "checksums match the signed manifest, and notify the deployment coordinator if any job "
+        "has been stuck waiting for more than twenty minutes."
+    )
+    _assert_harness_origin_skips_before_row(
+        monkeypatch,
+        tmp_path,
+        label_name="scheduled-trigger-marker",
+        prompt=prompt,
+        session_id="sess.cron:2",
+        marker_kind="scheduled-trigger",
+    )
+
+
+def test_harness_origin_task_notification_marker_skips_before_row(monkeypatch, tmp_path) -> None:
+    prompt = (
+        "Background worker finished running the integration shard suite and wrote the failure "
+        "summary to the workspace report; inspect the failing shard logs and determine whether "
+        "the timeout came from a flaky container or a real regression."
+    )
+    _assert_harness_origin_skips_before_row(
+        monkeypatch,
+        tmp_path,
+        label_name="task-notification-marker",
+        prompt=prompt,
+        session_id="sess.task:3",
+        marker_kind="task-notification",
+    )
+
+
+def test_harness_origin_composer_marker_records_and_stages_owner_prompt(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
+    prompt = (
+        "Always run database migrations on staging before promoting anything to production, "
+        "and verify row counts match across every shard before cutting traffic over to the new "
+        "cluster so no customer write is ever dropped."
+    )
+    session_id = "sess.composer:4"
+    pid = "p-composer-owner"
+    claude_dir = tmp_path / "claude-config"
+    overrides = reqenv.RequestOverrides(
+        env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id=session_id,
+    )
+
+    with reqenv.use_request(overrides):
+        _write_prompt_origin_marker(session_id, "composer", prompt)
+
+        origin_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "origin",
+            [ruling],
+            prompt=prompt,
+            transcript=fixture_session([]),
+            prompt_id=pid,
+        )
+        origin_evt._raw["session_id"] = session_id
+        got_origin = owner_prompt_for_event(origin_evt)
+        check(
+            "harness origin composer: owner_prompt_for_event classifies as typed before row lands",
+            origin_evt.harness_origin == HarnessOrigin(kind="composer", via="marker")
+            and got_origin == OwnerPrompt("typed", prompt, prompt),
+            repr((origin_evt.harness_origin, got_origin)),
+        )
+
+        stage_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "stage",
+            [ruling],
+            prompt=prompt,
+            transcript=fixture_session([]),
+            prompt_id=pid,
+        )
+        stage_evt._raw["session_id"] = session_id
+        stage_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, stage_asked))
+        stage_prompt_answers(stage_evt)
+        stage_floated = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "stage", []))
+        check(
+            "harness origin composer: stage_prompt_answers stages owner prompt before row lands",
+            stage_asked
+            and stage_asked[0][0] == prompt
+            and stage_floated is not None
+            and "gha0001" in (stage_floated.message or ""),
+            repr((stage_asked, stage_floated)),
+        )
+
+        float_evt = named_prompt_event(
+            monkeypatch,
+            tmp_path / "float",
+            prompt,
+            [ruling],
+            transcript=fixture_session([]),
+            prompt_id=pid,
+        )
+        float_evt._raw["session_id"] = session_id
+        float_asked: list[tuple[object, dict]] = []
+        monkeypatch.setattr(float_evt.ctx, "decide", stub_decide({"answer": label("gha0001aaaa")}, float_asked))
+        float_res = float_session_answers(float_evt)
+        check(
+            "harness origin composer: float_session_answers floats owner prompt before row lands",
+            float_res is not None
+            and float_res.action is Action.warn
+            and "gha0001" in (float_res.message or "")
+            and len(float_asked) == 1,
+            repr((float_res, float_asked)),
+        )
+
+        chat_dir = tmp_path / "chat"
+        chat_evt, chat_calls = _chat_order_event(
+            monkeypatch,
+            chat_dir,
+            prompt,
+            transcript=fixture_session([]),
+            prompt_id=pid,
+            added_ids=("cmp0001aaaa",),
+        )
+        chat_evt._raw["session_id"] = session_id
+        stage_chat_orders(chat_evt)
+        staged = chat_evt.ctx.s.load(ChatOrderState).pending
+        check(
+            "harness origin composer: stage_chat_orders stages owner prompt before row lands",
+            len(staged) == 1 and staged[0].text == prompt and staged[0].prompt_id == pid,
+            repr(staged),
+        )
+
+        landed_row = {
+            "type": "user",
+            "uuid": "u-composer-owner",
+            "isMeta": False,
+            "promptSource": "typed",
+            "promptId": pid,
+            "timestamp": "2026-12-09T18:00:00Z",
+            "message": {"role": "user", "content": prompt},
+        }
+        tool_evt, tool_calls = _chat_order_event(
+            monkeypatch,
+            chat_dir,
+            "",
+            event="PostToolUse",
+            transcript=fixture_session([landed_row]),
+            added_ids=("cmp0001aaaa",),
+        )
+        record_chat_orders(tool_evt)
+        chat_notice = float_deferred_notices(tool_evt)
+        adds = [c for c in [*chat_calls, *tool_calls] if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "harness origin composer: record_chat_orders records owner prompt",
+            len(adds) == 1
+            and any(a.startswith(f"--body={prompt}\nTime: ") for a in adds[0])
+            and chat_notice is not None
+            and "`cmp0001`" in chat_notice.message,
+            repr((adds, chat_notice)),
         )
 
 
