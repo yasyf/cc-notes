@@ -61,6 +61,11 @@ func (s *Store) importLegacyAuthority(ctx context.Context) (err error) {
 					key, _ := tips.Cursor().Seek(prefix)
 					hasAnswers = bytes.HasPrefix(key, prefix)
 				}
+				if hasAnswers {
+					if err := root.Put(managedAnswersStampOwedKey, []byte("1")); err != nil {
+						return err
+					}
+				}
 			}
 			return importLegacyQueryGenerations(ctx, source, tx)
 		})
@@ -78,7 +83,7 @@ func (s *Store) importLegacyAuthority(ctx context.Context) (err error) {
 		return err
 	}
 	if hasAnswers {
-		return managed.TouchAnswersStamp(s.recordsCommonDir)
+		return s.flushAnswersStampAtPath(context.WithoutCancel(ctx))
 	}
 	return nil
 }

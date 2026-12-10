@@ -20,7 +20,12 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-var managedPendingKey = []byte("pending")
+var (
+	managedPendingKey          = []byte("pending")
+	managedAnswersStampOwedKey = []byte("answers-stamp-owed")
+)
+
+type answersStampHookKey struct{}
 
 type managedIntent struct {
 	Updates  []gitcmd.RefUpdate `json:"updates"`
@@ -151,14 +156,14 @@ func (s *Store) managedView(ctx context.Context, read func(*bolt.Tx) error) (err
 	if err != nil {
 		return errors.Join(err, lock.Close())
 	}
-	pending := false
+	needsRecovery := false
 	err = db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
-		pending = root.Get(managedPendingKey) != nil
-		if pending {
+		needsRecovery = root.Get(managedPendingKey) != nil || root.Get(managedAnswersStampOwedKey) != nil
+		if needsRecovery {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -167,7 +172,7 @@ func (s *Store) managedView(ctx context.Context, read func(*bolt.Tx) error) (err
 		return read(tx)
 	})
 	err = errors.Join(err, db.Close(), lock.Close())
-	if err != nil || !pending {
+	if err != nil || !needsRecovery {
 		return errors.Join(err, s.CheckRecords(), ctx.Err())
 	}
 	lock, err = managed.Lock(ctx, s.recordsCommonDir, true)
@@ -723,39 +728,50 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 }
 
 func (s *Store) recoverManaged(ctx context.Context, db *bolt.DB) error {
+	owed, err := s.recoverPending(ctx, db)
+	if err != nil || !owed {
+		return err
+	}
+	return s.flushAnswersStamp(ctx, db)
+}
+
+func (s *Store) recoverPending(ctx context.Context, db *bolt.DB) (bool, error) {
 	var data []byte
+	var owed bool
 	if err := db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
 		data = bytes.Clone(root.Get(managedPendingKey))
+		owed = root.Get(managedAnswersStampOwedKey) != nil
 		return nil
 	}); err != nil {
-		return err
+		return false, err
 	}
 	if data == nil {
-		return nil
+		return owed, nil
 	}
 	var intent managedIntent
 	if err := json.Unmarshal(data, &intent); err != nil {
-		return errors.Join(managed.ErrReindex, err)
+		return false, errors.Join(managed.ErrReindex, err)
 	}
 	if len(intent.Updates) == 0 || len(intent.Before) != len(intent.Updates) {
-		return managed.ErrReindex
+		return false, managed.ErrReindex
 	}
 	applied, unchanged := true, true
 	for i, update := range intent.Updates {
 		tip, err := s.Repo.Tip(ctx, update.Ref)
 		if err != nil && !errors.Is(err, gitobj.ErrRefNotFound) {
-			return err
+			return false, err
 		}
 		applied = applied && tip == update.New
 		unchanged = unchanged && tip == intent.Before[i]
 	}
 	if !applied && !unchanged {
-		return fmt.Errorf("pending refs differ from managed transaction: %w", managed.ErrReindex)
+		return false, fmt.Errorf("pending refs differ from managed transaction: %w", managed.ErrReindex)
 	}
+	touch := applied && updatesContainAnswer(intent.Updates)
 	if err := db.Update(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
@@ -765,15 +781,42 @@ func (s *Store) recoverManaged(ctx context.Context, db *bolt.DB) error {
 			if err := s.applyManaged(ctx, tx, intent); err != nil {
 				return err
 			}
+			if touch {
+				if err := root.Put(managedAnswersStampOwedKey, []byte("1")); err != nil {
+					return err
+				}
+			}
 		}
 		return root.Delete(managedPendingKey)
 	}); err != nil {
+		return false, err
+	}
+	return owed || touch, nil
+}
+
+func (s *Store) flushAnswersStamp(ctx context.Context, db *bolt.DB) error {
+	if hook, _ := ctx.Value(answersStampHookKey{}).(func()); hook != nil {
+		hook()
+	}
+	if err := managed.TouchAnswersStamp(s.recordsCommonDir); err != nil {
+		return nil
+	}
+	return db.Update(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		return root.Delete(managedAnswersStampOwedKey)
+	})
+}
+
+func (s *Store) flushAnswersStampAtPath(ctx context.Context) (err error) {
+	db, err := s.openManaged(false)
+	if err != nil {
 		return err
 	}
-	if applied && updatesContainAnswer(intent.Updates) {
-		return managed.TouchAnswersStamp(s.recordsCommonDir)
-	}
-	return nil
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return s.flushAnswersStamp(ctx, db)
 }
 
 func updatesContainAnswer(updates []gitcmd.RefUpdate) bool {
