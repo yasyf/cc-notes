@@ -3210,7 +3210,7 @@ newest update then id. Answers that are expired or superseded never match.
 
 ### `cc-notes answer search QUERY`
 
-MCP: answer_search (query, labels, limit, author, path, dir, branch, commit)
+MCP: answer_search (query, labels, limit, author, path, dir, branch, commit, phrase)
 
 Ranked search across answer titles, labels, and bodies (more of the query's words first, then
 title > labels > body, ties broken by
@@ -3225,6 +3225,7 @@ recency). The flags below set the scope and result limit.
 | `--dir <dir>` | none | Require directory anchor |
 | `--branch <branch>` | none | Require branch anchor |
 | `--commit <sha>` | none | Require commit anchor |
+| `--phrase` | off | Match query as a single literal substring |
 | `--json` | off | Emit JSON |
 
 ```console

@@ -51,7 +51,9 @@ func registerNote(ts *toolset, b *bridge) {
 			return b.run(ctx, argvFor([]string{"note", "edit"}, flags, in.ID)...)
 		})
 
-	registerNoteDocShared(ts, b, "note", "Returns summaries without the body; note_show reads one back in full.")
+	noteSummaries := "Returns summaries without the body; note_show reads one back in full."
+	registerNoteDocShared(ts, b, "note", noteSummaries)
+	registerEntitySearch(ts, b, "note", noteSummaries)
 }
 
 // noteDocEditFlags builds the shared edit flags (including --json) for a note;
@@ -130,9 +132,24 @@ type reviewArgs struct {
 	Expired    bool   `json:"expired,omitempty" jsonschema:"limit to expired entities"`
 }
 
-// registerNoteDocShared registers the rm/list/show/search/verify/supersede/
-// expire/review tools common to note, doc, and answer under the given noun.
-// summaries tells the agent what the kind's list, search, and review rows carry.
+func entitySearchFlags(in entitySearchArgs) []string {
+	flags := []string{"--json"}
+	flags = optRepeated(flags, "--label", in.Labels)
+	flags = optInt(flags, "--limit", in.Limit)
+	flags = optStr(flags, "--author", in.Author)
+	flags = optStr(flags, "--path", in.Path)
+	flags = optStr(flags, "--dir", in.Dir)
+	flags = optStr(flags, "--branch", in.Branch)
+	return optStr(flags, "--commit", in.Commit)
+}
+
+func registerEntitySearch(ts *toolset, b *bridge, noun, summaries string) {
+	addTool(ts, &mcp.Tool{Name: noun + "_search", Description: "Ranked search across " + noun + " titles, labels, and bodies. " + summaries},
+		func(ctx context.Context, _ *mcp.CallToolRequest, in entitySearchArgs) (*mcp.CallToolResult, any, error) {
+			return b.run(ctx, argvFor([]string{noun, "search"}, entitySearchFlags(in), in.Query)...)
+		})
+}
+
 func registerNoteDocShared(ts *toolset, b *bridge, noun, summaries string) {
 	idTool(ts, b, noun+"_rm", "Tombstone "+withArticle(noun)+".", noun, "rm")
 
@@ -152,19 +169,6 @@ func registerNoteDocShared(ts *toolset, b *bridge, noun, summaries string) {
 		})
 
 	idTool(ts, b, noun+"_show", "Show one "+noun+" with its verdict and attachments.", noun, "show")
-
-	addTool(ts, &mcp.Tool{Name: noun + "_search", Description: "Ranked search across " + noun + " titles, labels, and bodies. " + summaries},
-		func(ctx context.Context, _ *mcp.CallToolRequest, in entitySearchArgs) (*mcp.CallToolResult, any, error) {
-			flags := []string{"--json"}
-			flags = optRepeated(flags, "--label", in.Labels)
-			flags = optInt(flags, "--limit", in.Limit)
-			flags = optStr(flags, "--author", in.Author)
-			flags = optStr(flags, "--path", in.Path)
-			flags = optStr(flags, "--dir", in.Dir)
-			flags = optStr(flags, "--branch", in.Branch)
-			flags = optStr(flags, "--commit", in.Commit)
-			return b.run(ctx, argvFor([]string{noun, "search"}, flags, in.Query)...)
-		})
 
 	idTool(ts, b, noun+"_verify", "Re-verify "+withArticle(noun)+", refreshing its witness against current HEAD.", noun, "verify")
 
