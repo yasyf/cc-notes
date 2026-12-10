@@ -26,6 +26,7 @@ from captain_hook import (
 )
 from captain_hook.cmd import Call
 from captain_hook.snapshots.client import EvidenceIncomplete
+from captain_hook.transcripts import tree_lines
 from captain_hook.util import reqenv
 from cc_transcript.command import parse_command_line
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
@@ -366,6 +367,12 @@ class PendingRestoreWork(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
         return PendingCompactEntities().check(evt) or PendingRestoreParts().check(evt)
+
+
+class NeedsWrittenNotesBackfill(CustomCondition):
+
+    def check(self, evt: BaseHookEvent) -> bool:
+        return not evt.is_subagent and not evt.ctx.s.load(WrittenNotes).backfilled
 
 
 def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
@@ -902,6 +909,53 @@ def record_written_notes(evt: PostToolUseEvent) -> HookResult | None:
     return None
 
 
+@on(
+    Event.PostToolUse,
+    only_if=[NeedsWrittenNotesBackfill()],
+    max_fires=None,
+    async_=True,
+    tests={
+        Input(tool="Read", file="m.py"): Allow(),
+        Input(tool="Read", file="m.py", state=[WrittenNotes(backfilled=True)]): Allow(),
+        Input(tool="Read", file="m.py", agent_id="lane-1"): Allow(),
+    },
+)
+def backfill_written_notes(evt: PostToolUseEvent) -> None:
+    if evt.is_subagent:
+        return
+    paths: list[str] = []
+    seen: set[str] = set()
+    earliest: datetime | None = None
+    for _, session in tree_lines(evt, '"tool_use"', ".md"):
+        for event in session.events:
+            if not isinstance(event, AssistantEvent):
+                continue
+            targets = [
+                path
+                for block in event.blocks
+                if isinstance(block, ToolUseBlock)
+                for path in _md_targets(block.name, block.input)
+            ]
+            if not targets:
+                continue
+            for path in targets:
+                text = str(path)
+                if text not in seen:
+                    paths.append(text)
+                    seen.add(text)
+            ts = event.meta.timestamp
+            earliest = ts if earliest is None else min(earliest, ts)
+    with evt.ctx.s[WrittenNotes].mutate(claim=True) as state:
+        existing = set(state.paths)
+        for text in paths:
+            if text not in existing:
+                state.paths.append(text)
+                existing.add(text)
+        if earliest is not None:
+            state.started = earliest if state.started is None else min(state.started, earliest)
+        state.backfilled = True
+
+
 def _mtime(path: Path) -> datetime | None:
     try:
         return datetime.fromtimestamp(path.stat().st_mtime, UTC)
@@ -981,27 +1035,27 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     except EvidenceIncomplete:
         summary = None
     summary_uuid = str(summary.meta.uuid) if summary is not None else ""
+    has_new_summary = False
+    picked_orders: list[PickedOwnerOrder] = []
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         was_pending_entities = agent in pending.entities
-        if from_post_tool and not was_pending_entities:
-            queued = pending.parts.get(agent, [])
-            part = queued.pop(0) if queued else None
-            return evt.warn(part) if part else None
-        if was_pending_entities:
-            pending.entities.remove(agent)
-        prior_uuid = pending.summary_scan.pop(agent, None)
-        has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
-        if defer_retry and not has_new_summary:
-            pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
-        order_slot = pending.owner_orders.get(agent)
-        picked_orders: list[PickedOwnerOrder] = []
-        if order_slot is not None:
-            if order_slot.done:
-                picked_orders = list(order_slot.picks)
-                order_slot.picks = []
-                order_slot.pending = False
-            elif not defer_retry:
-                order_slot.pending = False
+        if not (from_post_tool and not was_pending_entities):
+            if was_pending_entities:
+                pending.entities.remove(agent)
+            prior_uuid = pending.summary_scan.pop(agent, None)
+            has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
+            if defer_retry and not has_new_summary:
+                pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
+            order_slot = pending.owner_orders.get(agent)
+            if order_slot is not None:
+                if order_slot.done:
+                    picked_orders = list(order_slot.picks)
+                    order_slot.picks = []
+                    order_slot.pending = False
+                elif not defer_retry:
+                    order_slot.pending = False
+    if from_post_tool and not was_pending_entities:
+        return _next_restore_part(evt)
     include_full = from_session_start or was_pending_entities
     scan_summary = has_new_summary and summary is not None
     recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders or scan_summary) else []
