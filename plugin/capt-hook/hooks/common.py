@@ -637,13 +637,10 @@ def _find_prompt_row(
                 and normalize_owner_text(prompt_match_text(event.text)) == target
             ):
                 return idx, event
+        return None
     for idx in range(len(events) - 1, -1, -1):
         event = events[idx]
-        if (
-            isinstance(event, UserEvent)
-            and not (prompt_id and event.prompt_id and event.prompt_id != prompt_id)
-            and normalize_owner_text(prompt_match_text(event.text)) == target
-        ):
+        if isinstance(event, UserEvent) and normalize_owner_text(prompt_match_text(event.text)) == target:
             return idx, event
     return None
 

@@ -92,6 +92,8 @@ from hooks.common import (
     MAX_TITLE_BYTES,
     MCP_TOOL_PREFIX,
     NO_ANSWER,
+    OwnerPrompt,
+    owner_prompt_for_event,
     owner_prompt_origin,
     parse_relevant,
     parse_status,
@@ -10673,6 +10675,163 @@ def test_prompt_origin_fix_regression_across_hooks(monkeypatch, tmp_path) -> Non
         check(
             "fix regression bg opening brief: select_compact_owner_orders makes no Jev call",
             bg_pre.ctx.s.load(PendingCompactRestore).owner_orders["main"].picks == [],
+        )
+
+
+def test_owner_prompt_for_event_prompt_id_matching(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ruling = durable_answer("stg0001aaaa", title="Staging checks?", body="Verify migrations before promoting.")
+    prompt_text = "check staging"
+    old_system_row = {
+        "type": "user",
+        "uuid": "u-sys-old",
+        "isMeta": True,
+        "promptSource": "system",
+        "timestamp": "2026-12-09T10:00:00Z",
+        "message": {"role": "user", "content": prompt_text},
+    }
+    new_typed_row = {
+        "type": "user",
+        "uuid": "u-typed-new",
+        "isMeta": False,
+        "promptSource": "typed",
+        "promptId": "new",
+        "timestamp": "2026-12-09T10:05:00Z",
+        "message": {"role": "user", "content": prompt_text},
+    }
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="prompt-id-match")
+    with reqenv.use_request(overrides):
+        no_history_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "no-history",
+            [ruling],
+            prompt=prompt_text,
+            prompt_id="new",
+        )
+        expected = OwnerPrompt("typed", prompt_text, prompt_text)
+        check(
+            "prompt_id without history: classified as typed owner prompt",
+            owner_prompt_for_event(no_history_evt) == expected,
+            repr(owner_prompt_for_event(no_history_evt)),
+        )
+
+        before_row_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "before-row",
+            [ruling],
+            prompt=prompt_text,
+            transcript=fixture_session([old_system_row]),
+            prompt_id="new",
+        )
+        got_before = owner_prompt_for_event(before_row_evt)
+        check(
+            "prompt_id before new row lands: ignores id-less system row and classifies as typed",
+            got_before == expected,
+            repr(got_before),
+        )
+        asked_before: list[tuple[object, dict]] = []
+        monkeypatch.setattr(before_row_evt.ctx, "decide", stub_decide({"answer": label("stg0001aaaa")}, asked_before))
+        stage_prompt_answers(before_row_evt)
+        floated_before = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "before-row", []))
+        check(
+            "prompt_id before new row lands: stage_prompt_answers stages owner prompt",
+            asked_before
+            and asked_before[0][0] == prompt_text
+            and floated_before is not None
+            and "stg0001" in (floated_before.message or ""),
+            repr((asked_before, floated_before)),
+        )
+        session_before_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "session-before-row",
+            [ruling],
+            prompt=prompt_text,
+            transcript=fixture_session([old_system_row]),
+            prompt_id="new",
+        )
+        session_before_res = float_session_answers(session_before_evt)
+        check(
+            "prompt_id before new row lands: float_session_answers floats for owner prompt",
+            session_before_res is not None and "stg0001" in (session_before_res.message or ""),
+            repr(session_before_res),
+        )
+
+        landed_transcript = fixture_session([old_system_row, new_typed_row])
+        landed_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "landed",
+            [ruling],
+            prompt=prompt_text,
+            transcript=landed_transcript,
+            prompt_id="new",
+        )
+        got_landed = owner_prompt_for_event(landed_evt)
+        check(
+            "prompt_id after new row lands: matches typed row by id",
+            got_landed == expected,
+            repr(got_landed),
+        )
+        asked_landed: list[tuple[object, dict]] = []
+        monkeypatch.setattr(landed_evt.ctx, "decide", stub_decide({"answer": label("stg0001aaaa")}, asked_landed))
+        stage_prompt_answers(landed_evt)
+        floated_landed = float_prompt_answers(prompt_event(monkeypatch, tmp_path / "landed", []))
+        check(
+            "prompt_id after new row lands: stage_prompt_answers stages owner prompt",
+            asked_landed
+            and asked_landed[0][0] == prompt_text
+            and floated_landed is not None
+            and "stg0001" in (floated_landed.message or ""),
+            repr((asked_landed, floated_landed)),
+        )
+        landed_chat_evt, landed_chat_calls = _chat_order_event(
+            monkeypatch,
+            tmp_path / "landed-chat",
+            prompt_text,
+            transcript=landed_transcript,
+            prompt_id="new",
+            added_ids=("stg0002aaaa",),
+        )
+        landed_notice = _run_chat_order_passes(landed_chat_evt)
+        landed_adds = [c for c in landed_chat_calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check(
+            "prompt_id after new row lands: chat pipeline records owner prompt",
+            len(landed_adds) == 1
+            and any(a.startswith(f"--body={prompt_text}\nTime: ") for a in landed_adds[0])
+            and landed_notice is not None
+            and "`stg0002`" in landed_notice.message,
+            repr((landed_adds, landed_notice)),
+        )
+
+        no_id_sys_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "no-id-sys",
+            [ruling],
+            prompt=prompt_text,
+            transcript=fixture_session([old_system_row]),
+        )
+        check(
+            "no prompt_id: text fallback still matches system row and rejects non-owner",
+            owner_prompt_for_event(no_id_sys_evt) is None,
+            repr(owner_prompt_for_event(no_id_sys_evt)),
+        )
+        monkeypatch.setattr(no_id_sys_evt.ctx, "decide", _llm_boom)
+        stage_prompt_answers(no_id_sys_evt)
+        check(
+            "no prompt_id with system row: stage_prompt_answers skips without decide",
+            float_prompt_answers(prompt_event(monkeypatch, tmp_path / "no-id-sys", [])) is None,
+        )
+
+        no_id_newest_evt = prompt_event(
+            monkeypatch,
+            tmp_path / "no-id-newest",
+            [ruling],
+            prompt=prompt_text,
+            transcript=landed_transcript,
+        )
+        check(
+            "no prompt_id: text fallback scans newest-first and matches newer typed row",
+            owner_prompt_for_event(no_id_newest_evt) == expected,
+            repr(owner_prompt_for_event(no_id_newest_evt)),
         )
 
 
