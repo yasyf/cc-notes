@@ -52,6 +52,41 @@ func Path(commonDir string) string {
 	return filepath.Join(commonDir, "cc-notes-managed", "authority-v3.db")
 }
 
+// AnswersStampPath names the stamp file touched whenever an answer ref commits.
+func AnswersStampPath(commonDir string) string {
+	return filepath.Join(commonDir, "cc-notes-managed", "answers.stamp")
+}
+
+// TouchAnswersStamp creates or advances AnswersStampPath so caches watching
+// answer mutations observe a strictly newer mtime after a write commits.
+func TouchAnswersStamp(commonDir string) error {
+	path := AnswersStampPath(commonDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	var prev time.Time
+	info, err := os.Stat(path)
+	switch {
+	case err == nil:
+		prev = info.ModTime()
+	case errors.Is(err, os.ErrNotExist):
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: The stamp path is a fixed child of the bound records common directory.
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+	default:
+		return err
+	}
+	now := time.Now()
+	if !prev.IsZero() && !now.After(prev) {
+		now = prev.Add(time.Microsecond)
+	}
+	return os.Chtimes(path, now, now)
+}
+
 // LegacyPath names the authority database Path replaced, which an import
 // copies without its query graph.
 // TODO: remove once every machine has imported it.

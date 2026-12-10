@@ -46,10 +46,16 @@ func (s *Store) adoptSourceHead(ctx context.Context, db *bolt.DB) error {
 	if err != nil {
 		return err
 	}
-	return db.Update(func(tx *bolt.Tx) error {
+	if err := db.Update(func(tx *bolt.Tx) error {
 		_, err := s.applySourceAdoption(ctx, tx, adoption, stored)
 		return err
-	})
+	}); err != nil {
+		return err
+	}
+	if updatesContainAnswer(adoption.updates) {
+		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	}
+	return nil
 }
 
 func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head model.SHA, base sourceindex.Revision) (*sourceAdoption, error) {
