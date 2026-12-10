@@ -4,19 +4,19 @@
   "name": "cc-notes",
   "kind": "release-binary",
   "version": {
-    "static": "0.82.19"
+    "static": "0.82.20"
   },
   "platforms": {
     "macos-aarch64": {
       "size": 26942160,
       "hash": "sha256",
-      "digest": "c7ecfb2c739911cabe355ffa8967eeb1688ee096d876b9b79068bb1c004035a3",
+      "digest": "52e25bcd6e4aad311d969408e03121d5500f37769e11a2f5a6a7c765c2cbd894",
       "path": "cc-notes",
       "providers": [
         {
           "type": "github-release",
           "repo": "yasyf/cc-notes",
-          "tag": "v0.82.19",
+          "tag": "v0.82.20",
           "name": "cc-notes_darwin_arm64"
         }
       ]
@@ -24,13 +24,13 @@
     "macos-x86_64": {
       "size": 29535296,
       "hash": "sha256",
-      "digest": "df9cccc5b486d0fab88c140b65270a93b5fd30d47a88fe7629eff59fd488fe63",
+      "digest": "041406a5f5c97719310e6244cc9af5a22429a3f07a407c59de7b36ac240d759a",
       "path": "cc-notes",
       "providers": [
         {
           "type": "github-release",
           "repo": "yasyf/cc-notes",
-          "tag": "v0.82.19",
+          "tag": "v0.82.20",
           "name": "cc-notes_darwin_amd64"
         }
       ]
@@ -38,13 +38,13 @@
     "linux-x86_64": {
       "size": 28512418,
       "hash": "sha256",
-      "digest": "d1c2cb7972a832c9eb6353cbcfd629d3a915a399805308121f2fa29a04ce9d26",
+      "digest": "99d90bb1c324d5f7ff09926d1d124644e93297bbf87da81de8600b050ce2744e",
       "path": "cc-notes",
       "providers": [
         {
           "type": "github-release",
           "repo": "yasyf/cc-notes",
-          "tag": "v0.82.19",
+          "tag": "v0.82.20",
           "name": "cc-notes_linux_amd64"
         }
       ]
@@ -52,13 +52,13 @@
     "linux-aarch64": {
       "size": 25952418,
       "hash": "sha256",
-      "digest": "a5aa4283568841faf21a4391091b731b1a2841a8d22b876d37ef6724a77f8cc4",
+      "digest": "a47e002d757030982f7da91451780265c7cef21c17bed8d4fb63c4e9e702680c",
       "path": "cc-notes",
       "providers": [
         {
           "type": "github-release",
           "repo": "yasyf/cc-notes",
-          "tag": "v0.82.19",
+          "tag": "v0.82.20",
           "name": "cc-notes_linux_arm64"
         }
       ]
