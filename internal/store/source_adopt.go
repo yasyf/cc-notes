@@ -46,14 +46,24 @@ func (s *Store) adoptSourceHead(ctx context.Context, db *bolt.DB) error {
 	if err != nil {
 		return err
 	}
+	touch := updatesContainAnswer(adoption.updates)
 	if err := db.Update(func(tx *bolt.Tx) error {
-		_, err := s.applySourceAdoption(ctx, tx, adoption, stored)
-		return err
+		if _, err := s.applySourceAdoption(ctx, tx, adoption, stored); err != nil {
+			return err
+		}
+		if !touch {
+			return nil
+		}
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		return root.Put(managedAnswersStampOwedKey, []byte("1"))
 	}); err != nil {
 		return err
 	}
-	if updatesContainAnswer(adoption.updates) {
-		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	if touch {
+		return s.flushAnswersStamp(context.WithoutCancel(ctx), db)
 	}
 	return nil
 }

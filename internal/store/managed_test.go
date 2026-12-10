@@ -37,6 +37,9 @@ func requireManagedProjection(t *testing.T, s *Store, ref string, snapshot model
 		if root.Get(managedPendingKey) != nil {
 			t.Error("completed publication retained a pending intent")
 		}
+		if root.Get(managedAnswersStampOwedKey) != nil {
+			t.Error("completed publication retained an owed answers stamp")
+		}
 		return nil
 	})
 	if err := errors.Join(err, db.Close()); err != nil {

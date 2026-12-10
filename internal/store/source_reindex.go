@@ -477,7 +477,7 @@ func (s *Store) finishReindex(ctx context.Context, lock *os.File) (err error) {
 			}
 			published = true
 		}
-		if err := s.recoverManaged(context.WithoutCancel(ctx), db); err != nil {
+		if _, err := s.recoverPending(context.WithoutCancel(ctx), db); err != nil {
 			return err
 		}
 	}
@@ -487,37 +487,51 @@ func (s *Store) finishReindex(ctx context.Context, lock *os.File) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	newAnswers, err := readAnswerTips(db)
+	newAnswers, stagingOwed, err := readAnswerState(db)
 	if err != nil {
 		return err
+	}
+	oldAnswers, oldOwed, knownOld, err := existingAnswerState(path)
+	if err != nil {
+		return err
+	}
+	needStamp := !knownOld || oldOwed || stagingOwed || !maps.Equal(oldAnswers, newAnswers)
+	if needStamp && !stagingOwed {
+		if err := db.Update(func(tx *bolt.Tx) error {
+			root, err := managedRoot(tx)
+			if err != nil {
+				return err
+			}
+			return root.Put(managedAnswersStampOwedKey, []byte("1"))
+		}); err != nil {
+			return err
+		}
 	}
 	if err := db.Close(); err != nil {
 		return err
 	}
 	closed = true
-	oldAnswers, knownOld, err := existingAnswerTips(path)
-	if err != nil {
-		return err
-	}
 	if err := os.Rename(staging, path); err != nil {
 		return err
 	}
 	if err := syncManagedDirectory(path); err != nil {
 		return err
 	}
-	if !knownOld || !maps.Equal(oldAnswers, newAnswers) {
-		return managed.TouchAnswersStamp(s.recordsCommonDir)
+	if needStamp {
+		return s.flushAnswersStampAtPath(context.WithoutCancel(ctx))
 	}
 	return nil
 }
 
-func readAnswerTips(db *bolt.DB) (map[string]model.SHA, error) {
+func readAnswerState(db *bolt.DB) (map[string]model.SHA, bool, error) {
 	tips := make(map[string]model.SHA)
+	var owed bool
 	err := db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
+		owed = root.Get(managedAnswersStampOwedKey) != nil
 		cursor := root.Bucket([]byte("refs")).Cursor()
 		prefix := []byte(refs.Root(model.KindAnswer))
 		for key, value := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, value = cursor.Next() {
@@ -525,26 +539,26 @@ func readAnswerTips(db *bolt.DB) (map[string]model.SHA, error) {
 		}
 		return nil
 	})
-	return tips, err
+	return tips, owed, err
 }
 
-func existingAnswerTips(path string) (map[string]model.SHA, bool, error) {
+func existingAnswerState(path string) (map[string]model.SHA, bool, bool, error) {
 	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return map[string]model.SHA{}, true, nil
+			return map[string]model.SHA{}, false, true, nil
 		}
-		return nil, false, err
+		return nil, false, false, err
 	}
 	db, err := bolt.Open(path, 0o600, &bolt.Options{ReadOnly: true})
 	if err != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
-	tips, readErr := readAnswerTips(db)
+	tips, owed, readErr := readAnswerState(db)
 	closeErr := db.Close()
 	if readErr != nil || closeErr != nil {
-		return nil, false, nil
+		return nil, false, false, nil
 	}
-	return tips, true, nil
+	return tips, owed, true, nil
 }
 
 func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
