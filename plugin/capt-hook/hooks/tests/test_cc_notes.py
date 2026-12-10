@@ -195,6 +195,7 @@ from hooks.compact import (
     WRITTEN_NOTES_BUDGET,
     WRITTEN_NOTES_LEAD,
     _classify,
+    _next_restore_part,
     continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
@@ -4659,7 +4660,7 @@ def _short_time(ts: float) -> str:
 
 
 def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
-    """A root restore groups written markdown by directory newest first by mtime, including Bash heredocs, ahead of commitments."""
+    """A root restore groups written markdown by directory newest first by mtime, including Bash heredocs, after the commitments."""
     d1, d2 = tmp_path / "d1", tmp_path / "d2"
     ts_b = SESSION_START_TS + 60
     ts_a = SESSION_START_TS + 120
@@ -4679,17 +4680,17 @@ def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
     want = [
         COMPACT_RESTORE_HEADER,
         "```",
+        *COMMITMENT_COMMANDS,
+        "",
         WRITTEN_NOTES_LEAD,
         f"{d2}/",
         f"  c.md | {_short_time(ts_c)} | # Plan C",
         f"{d1}/",
         f"  a.md | {_short_time(ts_a)} | # Plan A",
         f"  b.md | {_short_time(ts_b)} | # Plan B",
-        "",
-        *COMMITMENT_COMMANDS,
         "```",
     ]
-    check("compact written notes ordering: exact grouped lines newest first ahead of commitments", lines == want, repr((lines, want)))
+    check("compact written notes ordering: exact grouped lines newest first after the commitments", lines == want, repr((lines, want)))
 
 
 def test_compact_restore_written_notes_mtime_window(monkeypatch, tmp_path) -> None:
@@ -4714,12 +4715,12 @@ def test_compact_restore_written_notes_mtime_window(monkeypatch, tmp_path) -> No
     want = [
         COMPACT_RESTORE_HEADER,
         "```",
+        *COMMITMENT_COMMANDS,
+        "",
         WRITTEN_NOTES_LEAD,
         f"{d}/",
         f"  loop.md | {_short_time(ts_loop)} | # From Loop",
         f"  a.md | {_short_time(ts_a)} | # Seeded",
-        "",
-        *COMMITMENT_COMMANDS,
         "```",
     ]
     check("compact written notes mtime window: includes in-window sibling only", lines == want, repr((lines, want)))
@@ -4759,6 +4760,8 @@ def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> No
     want = [
         COMPACT_RESTORE_HEADER,
         "```",
+        *COMMITMENT_COMMANDS,
+        "",
         WRITTEN_NOTES_LEAD,
         f"{tee_dir}/",
         f"  log.md | {_short_time(ts_log)} | # Pipeline Log",
@@ -4766,8 +4769,6 @@ def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> No
         f"  tilde.md | {_short_time(ts_tilde)} | # Tilde Target",
         f"{quoted_dir}/",
         f"  q.md | {_short_time(ts_quoted)} | # Quoted Target",
-        "",
-        *COMMITMENT_COMMANDS,
         "```",
     ]
     check(
@@ -4812,8 +4813,16 @@ def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None
     )
 
 
+def _drained_restore_lines(evt, result) -> list[str]:
+    parts = []
+    while result is not None:
+        parts.append(result.message.split("\n"))
+        result = _next_restore_part(evt)
+    return [line for part in parts for line in part[part.index("```") + 1 : -1]]
+
+
 def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
-    """Written notes fill up to WRITTEN_NOTES_BUDGET behind a directory-ls pointer, clipping first lines to WRITTEN_LINE_CAP."""
+    """Written notes fill up to WRITTEN_NOTES_BUDGET behind a directory-ls pointer, clipping first lines to WRITTEN_LINE_CAP, spilling past part 1 after the commitments."""
     d = tmp_path / "notes"
     notes = [_write_md(d / f"n{i:03d}.md", f"note-{i:03d}-" + "x" * 300 + "\n", SESSION_START_TS + i + 1) for i in range(120)]
     entries = [
@@ -4821,10 +4830,9 @@ def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
         *_md_write_entries("tu-0", notes[0], "2026-12-09T22:01:00Z"),
     ]
     evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
-    result = restore_after_compact(evt)
-    lines = result.message.split("\n") if result else []
+    lines = _drained_restore_lines(evt, restore_after_compact(evt))
     start = lines.index(WRITTEN_NOTES_LEAD)
-    end = next(i for i in range(start, len(lines)) if lines[i] in ("", "```"))
+    end = next((i for i in range(start, len(lines)) if lines[i] == ""), len(lines))
     section = lines[start:end]
     section_bytes = len("\n".join(section).encode())
     shown_lines = section[2:-1]

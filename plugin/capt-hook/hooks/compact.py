@@ -982,12 +982,12 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
     if include_full and not evt.is_subagent:
-        if written_notes := _written_notes_section(evt):
-            sections.append(written_notes)
         commitments = _session_commitments(evt)
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
         sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
+        if written_notes := _written_notes_section(evt):
+            sections.append(written_notes)
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
