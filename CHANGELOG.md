@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **The cc-notes capt-hook pack no longer tracks written markdown files across compaction.** `record_written_notes`, `backfill_written_notes`, `WrittenNotes`, and the written-notes compaction restore section are removed; tracking the documents a session writes moved to ccx's capt-hook pack. The cc-notes restore keeps commitments, recorded owner answers, picked owner orders, unsourced summary restrictions, and touched cc-notes records.
+
 ### Fixed
 
 - **The compaction restore records written markdown as the session writes it and falls back on the next tool call.** Only the root session's own successful `Write`, `Edit`, and `Bash` (`>`, `>>`, `tee`) calls targeting `.md` files now record their paths into per-session state as they happen instead of scanning the 4 MiB transcript tail window, a one-time background pass recovers the root session's earlier writes from before the release across the root transcript history (sidechains and subagents excluded), `PreCompact` and the restore no longer fail when the transcript snapshot is slow or incomplete, and a skipped `SessionStart` restore runs on the next `PostToolUse` tool call.
