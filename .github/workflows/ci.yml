@@ -5,36 +5,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # The weekly run grades what no PR run does: the strace cost budgets, the
-  # scale-work tests and govulncheck against new advisories. Main itself was
-  # graded on its PR, so the Linux suite and checks skip it.
+    types: [opened, synchronize, reopened, closed]
   schedule:
     - cron: "17 9 * * 1"
+    - cron: "43 10 * * *"
   workflow_dispatch:
 
-# The event is in the group so a merge never cancels the weekly run. The macOS
-# helper leg runs from macos.yml.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.schedule || github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  # One full CI per merge: a push to main whose tree is exactly a PR head that
-  # already passed CI skips everything. Any lookup failure leaves the output
-  # empty, so the push run falls back to running test and checks.
   pr-verified:
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 3
     permissions:
       actions: write
       contents: read
       pull-requests: read
     outputs:
-      subset: ${{ steps.check.outputs.subset }}
+      mode: ${{ steps.check.outputs.mode }}
     steps:
       - id: check
         env:
@@ -44,36 +38,132 @@ jobs:
           TREE: ${{ github.event.head_commit.tree_id }}
         run: |
           set -euo pipefail
-          head=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].head.sha // empty')
+          if ! head=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].head.sha // empty'); then
+            echo "PR lookup failed for $SHA; running full suite"
+            exit 0
+          fi
           if [ -z "$head" ]; then
-            echo "no merged PR for $SHA; running everything"
+            echo "no merged PR for $SHA; running full suite"
             exit 0
           fi
-          head_tree=$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha)
-          if [ "$head_tree" != "$TREE" ]; then
-            echo "tree $TREE differs from PR head $head tree $head_tree; running everything"
+          if ! run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=1" --jq '.workflow_runs[0].id // empty'); then
+            echo "PR CI run lookup failed for $head; running full suite"
             exit 0
           fi
-          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$head&event=pull_request&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
           if [ -z "$run" ]; then
-            echo "no passing PR CI run on $head; running everything"
+            echo "no passing PR CI run on $head; running full suite"
             exit 0
           fi
-          echo "subset=true" >> "$GITHUB_OUTPUT"
-          echo "PR head $head passed CI run $run with the same tree"
-      # A push to main that owes a release enables release-hourly.yml, whose next hourly run
-      # releases it; it disables itself once it has, so an hour with nothing owed runs no job.
+          if ! head_tree=$(gh api "repos/$REPO/git/commits/$head" --jq .tree.sha); then
+            echo "tree lookup failed for $head; running full suite"
+            exit 0
+          fi
+          if [ "$head_tree" = "$TREE" ]; then
+            echo "mode=skip" >> "$GITHUB_OUTPUT"
+            echo "PR head $head passed CI run $run with the same tree"
+          else
+            echo "mode=merge-check" >> "$GITHUB_OUTPUT"
+            echo "PR head $head passed CI run $run; tree $TREE differs from $head_tree, running merge-check"
+          fi
       - if: ${{ !cancelled() }}
         uses: yasyf/cc-skills/.github/actions/release-owed@14bae48af8f2c6c1cf2ebdb6ff039915eb5b2fe4
         with:
           enable: release-hourly.yml
+
+  merge-check:
+    needs: pr-verified
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.pr-verified.outputs.mode == 'merge-check' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Build (default, pure Go)
+        if: ${{ !cancelled() }}
+        run: go build ./...
+
+      - name: Cross-compile smoke (darwin/arm64)
+        if: ${{ !cancelled() }}
+        run: CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/cc-notes_darwin_arm64 ./cmd/cc-notes
+
+      - name: golangci-lint
+        if: ${{ !cancelled() }}
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+
+  nightly-gate:
+    if: github.event_name == 'schedule' && github.event.schedule == '43 10 * * *'
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if ! head_tree=$(gh api "repos/$REPO/git/commits/$SHA" --jq .tree.sha); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "HEAD tree lookup failed for $SHA; running nightly suite"
+            exit 0
+          fi
+          if ! runs=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=20" --jq '.workflow_runs[] | select(.event != "pull_request") | "\(.id) \(.head_sha)"'); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "workflow runs lookup failed; running nightly suite"
+            exit 0
+          fi
+          while read -r run_id run_sha; do
+            if [ -z "$run_id" ] || [ "$run_id" = "$RUN_ID" ]; then
+              continue
+            fi
+            if [ "$run_sha" = "$SHA" ]; then
+              run_tree="$head_tree"
+            else
+              if ! run_tree=$(gh api "repos/$REPO/git/commits/$run_sha" --jq .tree.sha); then
+                echo "run=true" >> "$GITHUB_OUTPUT"
+                echo "tree lookup failed for $run_sha; running nightly suite"
+                exit 0
+              fi
+            fi
+            if [ "$run_tree" != "$head_tree" ]; then
+              continue
+            fi
+            if ! ok=$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --jq '([.jobs[] | select(.name == "test" and .conclusion == "success")] | length > 0) and ([.jobs[] | select(.name == "checks" and .conclusion == "success")] | length > 0)'); then
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              echo "jobs lookup failed for run $run_id; running nightly suite"
+              exit 0
+            fi
+            if [ "$ok" = "true" ]; then
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "run $run_id ($run_sha) already passed test and checks on tree $head_tree; skipping"
+              exit 0
+            fi
+          done <<< "$runs"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          echo "no full-suite run passed on tree $head_tree; running nightly suite"
 
   # Fresh-process syscall budgets (strace), old-writer compatibility and the
   # 10000-record scale-work tests. Every correctness sibling runs in `test`;
   # these are perf budgets plus the tests `test` skips, so they run weekly, on
   # Run workflow, and on a PR labelled full-ci. Never on push.
   cost:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 9 * * 1') || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'closed' && contains(github.event.pull_request.labels.*.name, 'full-ci')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -121,8 +211,13 @@ jobs:
         run: ./scripts/test.sh -count=1 -timeout 8m -v -run '^(TestAnswerCorpusWarmAndChangedPayloadWork|TestQueryDuplicateSelectedWork|TestTaskRelationsDoNotReadUnrelatedBodies|TestRelevantCachedWarmHitIsConstantWork)$' ./internal/store ./notes
 
   test:
-    needs: pr-verified
-    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.pr-verified.outputs.subset != 'true' }}
+    needs: [pr-verified, nightly-gate]
+    if: >-
+      ${{ !cancelled()
+      && ((github.event_name == 'pull_request' && github.event.action != 'closed')
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && needs.pr-verified.outputs.mode != 'skip' && needs.pr-verified.outputs.mode != 'merge-check')
+      || (github.event_name == 'schedule' && github.event.schedule == '43 10 * * *' && needs.nightly-gate.outputs.run != 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -150,8 +245,13 @@ jobs:
   # earlier one failed, so one run reports every red check. Static analysis
   # type-checks the darwin file set from Linux (GOOS/GOARCH on the step).
   checks:
-    needs: pr-verified
-    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.pr-verified.outputs.subset != 'true' }}
+    needs: [pr-verified, nightly-gate]
+    if: >-
+      ${{ !cancelled()
+      && ((github.event_name == 'pull_request' && github.event.action != 'closed')
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'push' && needs.pr-verified.outputs.mode != 'skip' && needs.pr-verified.outputs.mode != 'merge-check')
+      || (github.event_name == 'schedule' && github.event.schedule == '43 10 * * *' && needs.nightly-gate.outputs.run != 'false')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -286,7 +386,7 @@ jobs:
 
   # A new advisory can turn main red with no code change.
   vuln:
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' && github.event.schedule == '17 9 * * 1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
