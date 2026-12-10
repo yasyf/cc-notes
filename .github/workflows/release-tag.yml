@@ -25,13 +25,9 @@ permissions:
   contents: write
 
 jobs:
-  # The gate decides on a tiny Linux runner, so a run with nothing to release starts no macOS job.
-  # A push asks only when its head commit's message contains [release]: give it as the squash
-  # subject (gh pr merge --squash --subject "<title> [release]") or in a commit message on the PR
-  # branch, which the squash body carries. A dispatch, by hand or by the hourly run, always asks.
   gate:
-    if: github.event_name != 'push' || contains(github.event.head_commit.message, '[release]')
-    runs-on: ubuntu-latest
+    if: github.event_name != 'push'
+    runs-on: ubuntu-slim
     timeout-minutes: 2
     permissions:
       contents: read
@@ -52,7 +48,7 @@ jobs:
 
   release:
     needs: gate
-    if: needs.gate.outputs.release == 'true'
+    if: ${{ !cancelled() && (needs.gate.outputs.release == 'true' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[release]'))) }}
     # [release] and dispatched runs cut one release at a time, and a running one is never
     # cancelled: a newer run waits for it, then finds the commits it tagged already released.
     concurrency:
