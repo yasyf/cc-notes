@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ func TestPushBatches(t *testing.T) {
 		{name: "exactly the budget", pending: []string{half, other}, want: [][]string{{half, other}}},
 		{name: "over the budget", pending: []string{half, other, third}, want: [][]string{{half, other}, {third}}},
 		{name: "one ref over the budget alone", pending: []string{ref('d', pushArgBudget), third}, want: [][]string{{ref('d', pushArgBudget)}, {third}}},
+		{name: "over the ref cap", pending: shortRefs(pushRefBatch + 1), want: [][]string{shortRefs(pushRefBatch), shortRefs(pushRefBatch + 1)[pushRefBatch:]}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -30,6 +32,14 @@ func TestPushBatches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func shortRefs(n int) []string {
+	refs := make([]string, n)
+	for i := range refs {
+		refs[i] = fmt.Sprintf("refs/cc-notes/notes/%04d", i)
+	}
+	return refs
 }
 
 func batchLens(batches [][]string) []int {
