@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["capt-hook==12.122.4", "pydantic>=2"]
+# dependencies = ["capt-hook==12.122.14", "pydantic>=2"]
 # ///
 """Direct unit tests for the cc-notes capt-hook pack's pure helpers and handlers.
 
@@ -181,6 +181,7 @@ from hooks.compact import (
     COMMITMENT_COMMANDS,
     CompactResume,
     MAX_ENTRIES,
+    NeedsWrittenNotesBackfill,
     OwnerOrderRestore,
     PRECOMPACT_STEERING,
     PendingCompactEntities,
@@ -198,6 +199,8 @@ from hooks.compact import (
     WrittenNotes,
     _classify,
     _next_restore_part,
+    _restore_entities_digest,
+    backfill_written_notes,
     continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
@@ -4954,6 +4957,156 @@ def test_compact_restore_post_tool_fallback(monkeypatch, tmp_path) -> None:
         and next_res.message == "next part"
         and seed_evt.ctx.s.load(PendingCompactRestore).parts.get("main") == ["last part"],
         repr((next_res, seed_evt.ctx.s.load(PendingCompactRestore))),
+    )
+
+    race_dir = tmp_path / "race"
+    race_evt = mock_tool_event(
+        tool="Edit", event=Event.PostToolUse, file="m.py", transcript=summary_transcript, session_dir=race_dir
+    )
+    race_evt.ctx.s[PendingCompactRestore].set(
+        PendingCompactRestore(summary_scan={"main": ""}, parts={"main": ["part 2", "part 3"]})
+    )
+    race_res = _restore_entities_digest(race_evt, from_session_start=False)
+    race_pending = race_evt.ctx.s.load(PendingCompactRestore)
+    check(
+        "post-tool fallback: _restore_entities_digest without pending entities delegates part delivery and keeps summary_scan armed",
+        race_res is not None
+        and race_res.message == "part 2"
+        and race_pending.parts.get("main") == ["part 3"]
+        and race_pending.summary_scan.get("main") == "",
+        repr((race_res, race_pending)),
+    )
+
+
+def test_backfill_written_notes_scans_root_and_lanes_once(monkeypatch, tmp_path) -> None:
+    """One root dispatch backfills root and lane .md writes via tree_lines, gates off a second dispatch, skips subagents, and merges cleanly with recorded state."""
+    from captain_hook.app import _state
+    from captain_hook.context import HookContext
+    from captain_hook.dispatch import execute_hook, matches_conditions
+    from captain_hook.events import PostToolUseEvent
+    from captain_hook.session import SessionStore
+    from captain_hook.testing.fixtures import T
+    from captain_hook.testing.helpers import fixture_line
+    import captain_hook.transcripts as transcripts
+
+    monkeypatch.setattr(transcripts, "TREE_LINES", transcripts.StampedCache(64))
+
+    root = tmp_path / "session.jsonl"
+    lane = transcripts.lanes_dir(root) / "agent-x.jsonl"
+    lane.parent.mkdir(parents=True, exist_ok=True)
+
+    root_write = tmp_path / "notes" / "root.md"
+    root_bash = tmp_path / "notes" / "heredoc.md"
+    lane_write = tmp_path / "notes" / "lane.md"
+    mention_md = tmp_path / "notes" / "mention.md"
+
+    root_lines = [
+        T.user("start working on the plan", timestamp="2026-12-09T19:00:00Z"),
+        T.assistant(f"See {mention_md} for context", timestamp="2026-12-09T19:30:00Z"),
+        T.assistant(T.tool("Write", file_path=str(root_write), content="# Root\n"), timestamp="2026-12-09T20:10:00Z"),
+        T.assistant(
+            T.tool("Bash", command=f"cat <<'EOF' > {root_bash}\n# Heredoc\nEOF"),
+            timestamp="2026-12-09T20:20:00Z",
+        ),
+    ]
+    lane_lines = [
+        T.assistant(
+            T.tool("Write", file_path=str(lane_write), content="# Lane\n"),
+            timestamp="2026-12-09T20:05:00Z",
+            isSidechain=True,
+        ),
+    ]
+    root.write_text("".join(json.dumps(fixture_line(i, line)) + "\n" for i, line in enumerate(root_lines)), encoding="utf-8")
+    lane.write_text("".join(json.dumps(fixture_line(i, line)) + "\n" for i, line in enumerate(lane_lines)), encoding="utf-8")
+
+    def boom():
+        raise AssertionError("backfill must not read evt.ctx.t")
+
+    def make_evt(session_dir: Path, *, agent_id: str | None = None) -> PostToolUseEvent:
+        raw: dict[str, object] = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": "m.py"},
+            "transcript_path": str(root),
+        }
+        if agent_id is not None:
+            raw["agent_id"] = agent_id
+        return PostToolUseEvent(
+            _raw=raw,
+            ctx=HookContext(
+                session=SessionStore(session_dir),
+                transcript=transcripts.LazyTranscript(transcripts.TranscriptPins(boom), seed=True),
+                settings=None,
+            ),
+        )
+
+    entry = next(h for h in _state.hooks if h.name == "backfill_written_notes")
+    check(
+        "backfill: registered as async_=True PostToolUse with max_fires=None",
+        entry.spec.async_ is True and entry.spec.max_fires is None and entry.spec.events == Event.PostToolUse,
+        repr(entry.spec),
+    )
+
+    session_dir = tmp_path / "root-session"
+    evt = make_evt(session_dir)
+    check("backfill: condition open before first root dispatch", matches_conditions(entry.spec, evt))
+    execute_hook(entry, evt, session_dir)
+    state = evt.ctx.s.load(WrittenNotes)
+    want_paths = [str(root_write), str(root_bash), str(lane_write)]
+    want_started = datetime.fromisoformat("2026-12-09T20:05:00+00:00")
+    check(
+        "backfill: one root dispatch sets the three paths, earliest write timestamp, and backfilled=True",
+        state.paths == want_paths and state.started == want_started and state.backfilled is True,
+        repr(state),
+    )
+
+    second_evt = make_evt(session_dir)
+    check(
+        "backfill: second root dispatch is gated off",
+        not check_condition(NeedsWrittenNotesBackfill(), second_evt) and not matches_conditions(entry.spec, second_evt),
+    )
+
+    sub_dir = tmp_path / "sub-session"
+    sub_evt = make_evt(sub_dir, agent_id="lane-1")
+    check(
+        "backfill: subagent dispatch is gated off",
+        not check_condition(NeedsWrittenNotesBackfill(), sub_evt) and not matches_conditions(entry.spec, sub_evt),
+    )
+    backfill_written_notes(sub_evt)
+    sub_state = sub_evt.ctx.s.load(WrittenNotes)
+    check(
+        "backfill: direct subagent call leaves state untouched",
+        sub_state.paths == [] and sub_state.started is None and sub_state.backfilled is False,
+        repr(sub_state),
+    )
+
+    merge_dir = tmp_path / "merge-session"
+    live_md = tmp_path / "notes" / "live.md"
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(live_md), session_dir=merge_dir))
+    record_written_notes(mock_tool_event(tool="Write", event=Event.PostToolUse, file=str(root_write), session_dir=merge_dir))
+    merge_evt = make_evt(merge_dir)
+    check("backfill merge: condition still open after recorder writes", matches_conditions(entry.spec, merge_evt))
+    execute_hook(entry, merge_evt, merge_dir)
+    merged = merge_evt.ctx.s.load(WrittenNotes)
+    check(
+        "backfill merge: preserves recorder paths, unions backfilled paths without duplicates, lowers started, and sets backfilled=True",
+        merged.paths == [str(live_md), str(root_write), str(root_bash), str(lane_write)]
+        and merged.started == want_started
+        and merged.backfilled is True,
+        repr(merged),
+    )
+
+    earlier_dir = tmp_path / "earlier-session"
+    earlier_ts = datetime(2020, 1, 1, tzinfo=UTC)
+    earlier_evt = make_evt(earlier_dir)
+    earlier_evt.ctx.s[WrittenNotes].set(WrittenNotes(paths=[str(live_md)], started=earlier_ts))
+    execute_hook(entry, earlier_evt, earlier_dir)
+    earlier_state = earlier_evt.ctx.s.load(WrittenNotes)
+    check(
+        "backfill merge: preserves an existing started earlier than any backfilled write",
+        earlier_state.paths == [str(live_md), *want_paths]
+        and earlier_state.started == earlier_ts
+        and earlier_state.backfilled is True,
+        repr(earlier_state),
     )
 
 
