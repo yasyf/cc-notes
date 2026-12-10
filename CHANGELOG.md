@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The compaction restore names the notes the session wrote.** After a compaction the root session's restore opens with the markdown files it wrote or edited, newest first, each with its time and first line, so a pending-work list kept in a file is not lost.
+- **The compaction restore names the notes the session wrote.** After a compaction the root session's restore lists, right after its open commitments, the markdown files it wrote or edited, including markdown written from the shell (heredocs, `tee`, loops) and any markdown modified in those directories during the session, grouped by directory newest first, each with its time and first line, up to a full restore part, so a pending-work list kept in a file is not lost.
 
 - **Sessions outside a git repository can surface relayed answers and opt out of the `SessionStart` ledger note.**
   - `HOOKS_CCN_REPOS`: `os.pathsep`-separated absolute repository paths that the relay hook matches against concurrently, pooling deduplicated durable answers into its single pick and including `--repo <path>` in the warning header.

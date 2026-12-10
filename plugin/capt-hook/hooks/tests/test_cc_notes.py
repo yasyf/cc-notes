@@ -192,8 +192,10 @@ from hooks.compact import (
     TouchedEntity,
     UNSOURCED_RESTRICTION_PREFIX,
     WRITTEN_LINE_CAP,
+    WRITTEN_NOTES_BUDGET,
     WRITTEN_NOTES_LEAD,
     _classify,
+    _next_restore_part,
     continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
@@ -4569,21 +4571,24 @@ def test_compact_restore_fits_the_budget(monkeypatch, tmp_path) -> None:
     )
 
 
-def _md_write_entries(
+SESSION_START_ISO = "2026-12-09T22:00:00Z"
+SESSION_START_TS = datetime.fromisoformat(SESSION_START_ISO).timestamp()
+
+
+def _session_start_entry(timestamp: str = SESSION_START_ISO) -> dict:
+    return {"type": "user", "timestamp": timestamp, "message": {"role": "user", "content": "start"}}
+
+
+def _tool_entries(
     tool_id: str,
-    path: Path,
+    tool: str,
+    tool_input: dict,
     timestamp: str,
     *,
-    tool: str = "Write",
     sidechain: bool = False,
     is_error: bool = False,
     include_result: bool = True,
 ) -> list[dict]:
-    tool_input = (
-        {"file_path": str(path), "old_string": "a", "new_string": "b"}
-        if tool == "Edit"
-        else {"file_path": str(path), "content": "..."}
-    )
     assistant: dict = {
         "type": "assistant",
         "timestamp": timestamp,
@@ -4609,17 +4614,65 @@ def _md_write_entries(
     return entries
 
 
+def _md_write_entries(
+    tool_id: str,
+    path: Path,
+    timestamp: str,
+    *,
+    tool: str = "Write",
+    sidechain: bool = False,
+    is_error: bool = False,
+    include_result: bool = True,
+) -> list[dict]:
+    tool_input = (
+        {"file_path": str(path), "old_string": "a", "new_string": "b"}
+        if tool == "Edit"
+        else {"file_path": str(path), "content": "..."}
+    )
+    return _tool_entries(
+        tool_id, tool, tool_input, timestamp, sidechain=sidechain, is_error=is_error, include_result=include_result
+    )
+
+
+def _bash_entries(
+    tool_id: str,
+    command: str,
+    timestamp: str,
+    *,
+    sidechain: bool = False,
+    is_error: bool = False,
+    include_result: bool = True,
+) -> list[dict]:
+    return _tool_entries(
+        tool_id, "Bash", {"command": command}, timestamp, sidechain=sidechain, is_error=is_error, include_result=include_result
+    )
+
+
+def _write_md(path: Path, text: str, ts: float) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    os.utime(path, (ts, ts))
+    return path
+
+
+def _short_time(ts: float) -> str:
+    return local_timestamp(datetime.fromtimestamp(ts, UTC)).partition("-")[2]
+
+
 def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
-    """A root restore opens with each markdown file the session wrote, newest write first, as path, local time and first non-empty line."""
-    a = tmp_path / "a.md"
-    a.write_text("\n\n# Plan A\nbody\n", encoding="utf-8")
-    b = tmp_path / "b.md"
-    b.write_text("# Plan B\nmore\n", encoding="utf-8")
-    t1, t2, t3 = "2026-12-09T22:31:00Z", "2026-12-09T22:32:00Z", "2026-12-09T22:33:09Z"
+    """A root restore groups written markdown by directory newest first by mtime, including Bash heredocs, after the commitments."""
+    d1, d2 = tmp_path / "d1", tmp_path / "d2"
+    ts_b = SESSION_START_TS + 60
+    ts_a = SESSION_START_TS + 120
+    ts_c = SESSION_START_TS + 180
+    a = _write_md(d1 / "a.md", "\n\n# Plan A\nbody\n", ts_a)
+    b = _write_md(d1 / "b.md", "# Plan B\nmore\n", ts_b)
+    c = _write_md(d2 / "c.md", "# Plan C\nheredoc\n", ts_c)
     entries = [
-        *_md_write_entries("tu-1", a, t1, tool="Write"),
-        *_md_write_entries("tu-2", b, t2, tool="Edit"),
-        *_md_write_entries("tu-3", a, t3, tool="Write"),
+        _session_start_entry(),
+        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
+        *_md_write_entries("tu-2", b, "2026-12-09T22:02:00Z", tool="Edit"),
+        *_bash_entries("tu-3", f"cat > {c} <<'EOF'\n# Plan C\nEOF", "2026-12-09T22:03:00Z"),
     ]
     evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
     result = restore_after_compact(evt)
@@ -4627,86 +4680,204 @@ def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
     want = [
         COMPACT_RESTORE_HEADER,
         "```",
-        WRITTEN_NOTES_LEAD,
-        f"{a} | {local_timestamp(datetime.fromisoformat(t3))} | # Plan A",
-        f"{b} | {local_timestamp(datetime.fromisoformat(t2))} | # Plan B",
-        "",
         *COMMITMENT_COMMANDS,
+        "",
+        WRITTEN_NOTES_LEAD,
+        f"{d2}/",
+        f"  c.md | {_short_time(ts_c)} | # Plan C",
+        f"{d1}/",
+        f"  a.md | {_short_time(ts_a)} | # Plan A",
+        f"  b.md | {_short_time(ts_b)} | # Plan B",
         "```",
     ]
-    check("compact written notes ordering: exact lines newest first ahead of commitments", lines == want, repr(lines))
+    check("compact written notes ordering: exact grouped lines newest first after the commitments", lines == want, repr((lines, want)))
+
+
+def test_compact_restore_written_notes_mtime_window(monkeypatch, tmp_path) -> None:
+    """A seeded directory picks up other in-session markdown files by mtime, leaving out older files, non-markdown, and unseeded directories."""
+    d, other = tmp_path / "d", tmp_path / "other"
+    ts_old = SESSION_START_TS - 60
+    ts_a = SESSION_START_TS + 60
+    ts_loop = SESSION_START_TS + 120
+    a = _write_md(d / "a.md", "# Seeded\n", ts_a)
+    _write_md(d / "loop.md", "# From Loop\n", ts_loop)
+    _write_md(d / "old.md", "# Before Session\n", ts_old)
+    _write_md(d / "notes.txt", "plain text\n", ts_loop)
+    _write_md(d / "sub" / "nested.md", "# Nested\n", ts_loop)
+    _write_md(other / "x.md", "# Unseeded\n", ts_loop)
+    entries = [
+        _session_start_entry(),
+        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
+    ]
+    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    result = restore_after_compact(evt)
+    lines = result.message.split("\n") if result else []
+    want = [
+        COMPACT_RESTORE_HEADER,
+        "```",
+        *COMMITMENT_COMMANDS,
+        "",
+        WRITTEN_NOTES_LEAD,
+        f"{d}/",
+        f"  loop.md | {_short_time(ts_loop)} | # From Loop",
+        f"  a.md | {_short_time(ts_a)} | # Seeded",
+        "```",
+    ]
+    check("compact written notes mtime window: includes in-window sibling only", lines == want, repr((lines, want)))
+
+
+def test_compact_restore_written_notes_bash_parsing(monkeypatch, tmp_path) -> None:
+    """Bash parsing includes literal tee and redirect targets and skips variable, relative, unknown-user, and errored commands."""
+    tee_dir = tmp_path / "tee"
+    home_dir = tmp_path / "home"
+    quoted_dir = tmp_path / "quoted"
+    var_dir = tmp_path / "var"
+    rel_dir = tmp_path / "rel"
+    err_dir = tmp_path / "err"
+    monkeypatch.setenv("HOME", str(home_dir))
+    ts_quoted = SESSION_START_TS + 60
+    ts_tilde = SESSION_START_TS + 120
+    ts_log = SESSION_START_TS + 180
+    log_md = _write_md(tee_dir / "log.md", "# Pipeline Log\n", ts_log)
+    tilde_md = _write_md(home_dir / "sub" / "tilde.md", "# Tilde Target\n", ts_tilde)
+    quoted_md = _write_md(quoted_dir / "q.md", "# Quoted Target\n", ts_quoted)
+    _write_md(var_dir / "v.md", "# Var Target\n", ts_log)
+    _write_md(rel_dir / "rel.md", "# Relative Target\n", ts_log)
+    err_md = _write_md(err_dir / "err.md", "# Failed Bash\n", ts_log)
+    entries = [
+        _session_start_entry(),
+        *_bash_entries("tu-tee", f"echo hi | tee -a {log_md}", "2026-12-09T22:01:00Z"),
+        *_bash_entries("tu-tilde", "cat >> ~/sub/tilde.md <<'EOF'\nhi\nEOF", "2026-12-09T22:02:00Z"),
+        *_bash_entries("tu-quoted", f'cat >> "{quoted_md}" <<\'EOF\'\nhi\nEOF', "2026-12-09T22:03:00Z"),
+        *_bash_entries("tu-var", f'd={var_dir}; cat > "$d/v.md" <<\'EOF\'\nhi\nEOF', "2026-12-09T22:04:00Z"),
+        *_bash_entries("tu-rel", f"cd {rel_dir} && cat > rel.md <<'EOF'\nhi\nEOF", "2026-12-09T22:05:00Z"),
+        *_bash_entries("tu-user", "cat > ~no_such_user_ccn/u.md <<'EOF'\nhi\nEOF", "2026-12-09T22:06:00Z"),
+        *_bash_entries("tu-err", f"cat > {err_md} <<'EOF'\nhi\nEOF", "2026-12-09T22:07:00Z", is_error=True),
+    ]
+    evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
+    result = restore_after_compact(evt)
+    lines = result.message.split("\n") if result else []
+    want = [
+        COMPACT_RESTORE_HEADER,
+        "```",
+        *COMMITMENT_COMMANDS,
+        "",
+        WRITTEN_NOTES_LEAD,
+        f"{tee_dir}/",
+        f"  log.md | {_short_time(ts_log)} | # Pipeline Log",
+        f"{tilde_md.parent}/",
+        f"  tilde.md | {_short_time(ts_tilde)} | # Tilde Target",
+        f"{quoted_dir}/",
+        f"  q.md | {_short_time(ts_quoted)} | # Quoted Target",
+        "```",
+    ]
+    check(
+        "compact written notes bash parsing: literal tee, tilde, and quoted redirects appear while variable, relative, unknown-user, and errored seed nothing",
+        lines == want,
+        repr((lines, want)),
+    )
 
 
 def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None:
-    """Non-markdown, failed, sidechain, unanswered, since-deleted and unreadable writes never reach the restore."""
-    py_file = tmp_path / "code.py"
-    py_file.write_text("x = 1\n", encoding="utf-8")
-    err_md = tmp_path / "failed.md"
-    err_md.write_text("# Failed\n", encoding="utf-8")
-    side_md = tmp_path / "side.md"
-    side_md.write_text("# Sidechain\n", encoding="utf-8")
-    pending_md = tmp_path / "pending.md"
-    pending_md.write_text("# Pending\n", encoding="utf-8")
-    gone_md = tmp_path / "gone.md"
-    gone_md.write_text("# Gone\n", encoding="utf-8")
+    """Non-markdown, failed, sidechain, unanswered, deleted, directory, and plain-file-parent writes never reach the restore."""
+    ts = SESSION_START_TS + 60
+    py_dir = tmp_path / "py"
+    py_file = _write_md(py_dir / "code.py", "x = 1\n", ts)
+    _write_md(py_dir / "beside.md", "# Beside Python\n", ts)
+    err_md = _write_md(tmp_path / "err" / "failed.md", "# Failed\n", ts)
+    side_md = _write_md(tmp_path / "side" / "side.md", "# Sidechain\n", ts)
+    pending_md = _write_md(tmp_path / "pend" / "pending.md", "# Pending\n", ts)
+    gone_md = _write_md(tmp_path / "gone" / "gone.md", "# Gone\n", ts)
     gone_md.unlink()
-    dir_md = tmp_path / "dir.md"
-    dir_md.mkdir()
-    plain = tmp_path / "plain"
-    plain.write_text("x\n", encoding="utf-8")
+    dir_md = tmp_path / "dir_case" / "dir.md"
+    dir_md.mkdir(parents=True)
+    os.utime(dir_md, (ts, ts))
+    plain = _write_md(tmp_path / "plain_case" / "plain", "x\n", ts)
     under_md = plain / "under.md"
     entries = [
-        *_md_write_entries("tu-py", py_file, "2026-12-09T22:30:00Z"),
-        *_md_write_entries("tu-err", err_md, "2026-12-09T22:31:00Z", is_error=True),
-        *_md_write_entries("tu-side", side_md, "2026-12-09T22:32:00Z", sidechain=True),
-        *_md_write_entries("tu-pend", pending_md, "2026-12-09T22:33:00Z", include_result=False),
-        *_md_write_entries("tu-gone", gone_md, "2026-12-09T22:34:00Z"),
-        *_md_write_entries("tu-dir", dir_md, "2026-12-09T22:35:00Z"),
-        *_md_write_entries("tu-under", under_md, "2026-12-09T22:36:00Z"),
+        _session_start_entry(),
+        *_md_write_entries("tu-py", py_file, "2026-12-09T22:01:00Z"),
+        *_md_write_entries("tu-err", err_md, "2026-12-09T22:02:00Z", is_error=True),
+        *_md_write_entries("tu-side", side_md, "2026-12-09T22:03:00Z", sidechain=True),
+        *_md_write_entries("tu-pend", pending_md, "2026-12-09T22:04:00Z", include_result=False),
+        *_md_write_entries("tu-gone", gone_md, "2026-12-09T22:05:00Z"),
+        *_md_write_entries("tu-dir", dir_md, "2026-12-09T22:06:00Z"),
+        *_md_write_entries("tu-under", under_md, "2026-12-09T22:07:00Z"),
     ]
     evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
     result = restore_after_compact(evt)
     check(
-        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, deleted, and unreadable stay out",
+        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, deleted, directory, and plain-parent stay out",
         result is not None and result.message == COMMANDS_ONLY,
         repr(result),
     )
 
 
+def _drained_restore_lines(evt, result) -> list[str]:
+    parts = []
+    while result is not None:
+        parts.append(result.message.split("\n"))
+        result = _next_restore_part(evt)
+    return [line for part in parts for line in part[part.index("```") + 1 : -1]]
+
+
 def test_compact_restore_written_notes_budget(monkeypatch, tmp_path) -> None:
-    """Written notes stop at COMPACT_DIGEST_BUDGET behind an older-count line, each first line clipped to WRITTEN_LINE_CAP."""
-    entries: list[dict] = []
-    for i in range(30):
-        note = tmp_path / f"n{i:02d}.md"
-        note.write_text(f"note-{i:02d}-" + "x" * 300 + "\n", encoding="utf-8")
-        entries.extend(_md_write_entries(f"tu-{i}", note, f"2026-12-09T22:{i:02d}:00Z"))
+    """Written notes fill up to WRITTEN_NOTES_BUDGET behind a directory-ls pointer, clipping first lines to WRITTEN_LINE_CAP, spilling past part 1 after the commitments."""
+    d = tmp_path / "notes"
+    notes = [_write_md(d / f"n{i:03d}.md", f"note-{i:03d}-" + "x" * 300 + "\n", SESSION_START_TS + i + 1) for i in range(120)]
+    entries = [
+        _session_start_entry(),
+        *_md_write_entries("tu-0", notes[0], "2026-12-09T22:01:00Z"),
+    ]
     evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
-    result = restore_after_compact(evt)
-    lines = result.message.split("\n") if result else []
+    lines = _drained_restore_lines(evt, restore_after_compact(evt))
     start = lines.index(WRITTEN_NOTES_LEAD)
-    end = lines.index("", start)
+    end = next((i for i in range(start, len(lines)) if lines[i] == ""), len(lines))
     section = lines[start:end]
     section_bytes = len("\n".join(section).encode())
-    shown_lines = section[1:-1]
+    shown_lines = section[2:-1]
     shown = len(shown_lines)
-    check("compact written notes budget: section inside COMPACT_DIGEST_BUDGET", section_bytes <= COMPACT_DIGEST_BUDGET, str(section_bytes))
-    check("compact written notes budget: shows at least one and counts remainder", 0 < shown < 30 and section[-1] == f"+{30 - shown} older.", repr(section))
+    check("compact written notes budget: section inside WRITTEN_NOTES_BUDGET", section_bytes <= WRITTEN_NOTES_BUDGET, str(section_bytes))
+    check("compact written notes budget: directory header follows lead", section[1] == f"{d}/", repr(section[:3]))
+    check(
+        "compact written notes budget: shows at least 60 and counts remainder",
+        60 <= shown < 120 and section[-1] == f"+{120 - shown} older; ls -t the directories above for the rest.",
+        repr((shown, section[-1])),
+    )
+    check(
+        "compact written notes budget: newest file first",
+        shown_lines[0].startswith("  n119.md | "),
+        repr(shown_lines[0]),
+    )
     check(
         "compact written notes budget: each first line clipped to WRITTEN_LINE_CAP",
-        all(len(parts := line.split(" | ")) == 3 and len(parts[2]) == WRITTEN_LINE_CAP and parts[2].endswith("…") for line in shown_lines),
-        repr(shown_lines),
+        all(
+            line.startswith("  ")
+            and len(parts := line.strip().split(" | ")) == 3
+            and len(parts[2]) == WRITTEN_LINE_CAP
+            and parts[2].endswith("…")
+            for line in shown_lines
+        ),
+        repr(shown_lines[:3]),
     )
 
 
 def test_compact_restore_written_notes_subagent_excluded(monkeypatch, tmp_path) -> None:
     """A subagent restore lists no written files, since Claude Code hands it the parent transcript."""
-    a = tmp_path / "a.md"
-    a.write_text("# Plan A\n", encoding="utf-8")
+    d1, d2 = tmp_path / "d1", tmp_path / "d2"
+    ts = SESSION_START_TS + 60
+    a = _write_md(d1 / "a.md", "# Plan A\n", ts)
+    c = _write_md(d2 / "c.md", "# Plan C\n", ts + 60)
+    entries = [
+        _session_start_entry(),
+        *_md_write_entries("tu-1", a, "2026-12-09T22:01:00Z", tool="Write"),
+        *_bash_entries("tu-2", f"cat > {c} <<'EOF'\n# Plan C\nEOF", "2026-12-09T22:02:00Z"),
+    ]
     evt = compact_start(
         monkeypatch,
         tmp_path,
         agent_id="lane-1",
-        transcript=fixture_session(_md_write_entries("tu-1", a, "2026-12-09T22:33:09Z")),
+        transcript=fixture_session(entries),
     )
     check("compact written notes subagent: excluded and returns None when nothing else restores", restore_after_compact(evt) is None)
 

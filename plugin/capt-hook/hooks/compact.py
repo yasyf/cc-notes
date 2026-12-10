@@ -25,6 +25,7 @@ from captain_hook import (
 )
 from captain_hook.cmd import Call
 from captain_hook.util import reqenv
+from cc_transcript.command import parse_command_line
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer
@@ -269,9 +270,10 @@ COMPACT_RESTORE_HEADER = (
 )
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
+WRITTEN_NOTES_BUDGET = RESTORE_PART_BUDGET - utf8_len(COMPACT_RESTORE_HEADER) - 100
 WRITE_TOOLS = frozenset({"Write", "Edit"})
 WRITTEN_NOTES_LEAD = "Markdown files this session wrote, newest first; reopen any that holds pending work:"
-WRITTEN_LINE_CAP = 120
+WRITTEN_LINE_CAP = 40
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
@@ -841,51 +843,115 @@ def _digest(entries: list[TouchedEntity]) -> list[str]:
     return [*kept, _digest_pointer(len(entries) - len(kept))]
 
 
-def _written_notes(events: Sequence[Any]) -> list[tuple[str, datetime]]:
-    pending: dict[str, tuple[str, datetime]] = {}
-    written: dict[str, datetime] = {}
+def _bash_md_target(word: str) -> Path | None:
+    if len(word) >= 2 and word[0] == word[-1] and word[0] in ("'", '"'):
+        word = word[1:-1]
+    if not word.lower().endswith(".md") or "$" in word or "`" in word or not word.startswith(("/", "~/")):
+        return None
+    return Path(word).expanduser()
+
+
+def _bash_md_targets(command: str) -> list[Path]:
+    return [
+        path
+        for cmd in parse_command_line(command).commands
+        for word in (
+            *(r.target for r in cmd.redirects if r.op in (">", ">>")),
+            *(arg for arg in cmd.args if cmd.executable == "tee" and not arg.startswith("-")),
+        )
+        if (path := _bash_md_target(word)) is not None
+    ]
+
+
+def _markdown_writes(events: Sequence[Any]) -> set[Path]:
+    pending: dict[str, list[Path]] = {}
+    written: set[Path] = set()
     for event in events:
         if isinstance(event, AssistantEvent) and not event.meta.is_sidechain:
             for block in event.blocks:
-                if (
-                    isinstance(block, ToolUseBlock)
-                    and block.name in WRITE_TOOLS
-                    and (path := str(block.input.get("file_path", ""))).lower().endswith(".md")
-                ):
-                    pending[str(block.id)] = (path, event.meta.timestamp)
+                if not isinstance(block, ToolUseBlock):
+                    continue
+                if block.name in WRITE_TOOLS and (path := str(block.input.get("file_path", ""))).lower().endswith(".md"):
+                    pending[str(block.id)] = [Path(path)]
+                elif block.name == "Bash" and (targets := _bash_md_targets(str(block.input.get("command") or ""))):
+                    pending[str(block.id)] = targets
         elif isinstance(event, UserEvent):
             for block in event.blocks:
                 if (
                     isinstance(block, ToolResultBlock)
-                    and (entry := pending.pop(str(block.tool_use_id), None)) is not None
+                    and (paths := pending.pop(str(block.tool_use_id), None)) is not None
                     and not block.is_error
                 ):
-                    path, at = entry
-                    written.pop(path, None)
-                    written[path] = at
-    return list(reversed(written.items()))
+                    written.update(paths)
+    return written
 
 
-def _written_note_line(path: str, at: datetime) -> str | None:
+def _mtime(path: Path) -> datetime | None:
     try:
-        fh = Path(path).open(encoding="utf-8", errors="replace")
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC)
     except OSError:
         return None
-    with fh:
-        first = next((stripped for line in fh if (stripped := line.strip())), "")
-    parts = (path, local_timestamp(at), flat_clip(first, WRITTEN_LINE_CAP))
-    return " | ".join(part for part in parts if part)
+
+
+def _written_notes(events: Sequence[Any]) -> list[tuple[Path, datetime]]:
+    seeds = _markdown_writes(events)
+    if not seeds:
+        return []
+    start = next(e.meta.timestamp for e in events if isinstance(e, (UserEvent, AssistantEvent)))
+    found: dict[Path, datetime] = {}
+    for path in seeds:
+        if (at := _mtime(path)) is not None:
+            found[path] = at
+    for directory in {path.parent for path in seeds}:
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry in found or not entry.name.lower().endswith(".md"):
+                continue
+            if (at := _mtime(entry)) is not None and at >= start:
+                found[entry] = at
+    return sorted(found.items(), key=lambda item: (item[1], item[0]), reverse=True)
+
+
+def _written_note_line(path: Path, at: datetime) -> str | None:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            first = next((stripped for line in fh if (stripped := line.strip())), "")
+    except OSError:
+        return None
+    parts = (path.name, local_timestamp(at).partition("-")[2], flat_clip(first, WRITTEN_LINE_CAP))
+    return "  " + " | ".join(part for part in parts if part)
+
+
+def _written_notes_pointer(hidden: int) -> str:
+    return f"+{hidden} older; ls -t the directories above for the rest."
 
 
 def _written_notes_section(evt: BaseHookEvent) -> list[str]:
-    lines = [line for path, at in _written_notes(evt.ctx.t.events) if (line := _written_note_line(path, at)) is not None]
-    if not lines:
+    candidates = _written_notes(evt.ctx.t.events)
+    if not candidates:
         return []
-    reserved = utf8_len(WRITTEN_NOTES_LEAD) + utf8_len(f"+{len(lines)} older.") + 10
-    kept = fit_lines(lines, COMPACT_DIGEST_BUDGET - reserved)
-    section = [WRITTEN_NOTES_LEAD, *kept]
-    if hidden := len(lines) - len(kept):
-        section.append(f"+{hidden} older.")
+    budget = WRITTEN_NOTES_BUDGET - utf8_len(WRITTEN_NOTES_LEAD) - utf8_len(_written_notes_pointer(len(candidates))) - 10
+    groups: dict[Path, list[str]] = {}
+    used = 0
+    hidden = 0
+    for i, (path, at) in enumerate(candidates):
+        if (line := _written_note_line(path, at)) is None:
+            continue
+        directory = path.parent
+        cost = utf8_len(line) + 1 + (0 if directory in groups else utf8_len(f"{directory}/") + 1)
+        if used + cost > budget:
+            hidden = len(candidates) - i
+            break
+        groups.setdefault(directory, []).append(line)
+        used += cost
+    if not groups and not hidden:
+        return []
+    section = [WRITTEN_NOTES_LEAD, *(line for directory, lines in groups.items() for line in (f"{directory}/", *lines))]
+    if hidden:
+        section.append(_written_notes_pointer(hidden))
     return section
 
 
@@ -916,12 +982,12 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
     if include_full and not evt.is_subagent:
-        if written_notes := _written_notes_section(evt):
-            sections.append(written_notes)
         commitments = _session_commitments(evt)
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
         sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
+        if written_notes := _written_notes_section(evt):
+            sections.append(written_notes)
     if include_full and recorded_owners:
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
