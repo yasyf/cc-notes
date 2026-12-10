@@ -4626,7 +4626,7 @@ def test_compact_restore_written_notes_ordering(monkeypatch, tmp_path) -> None:
 
 
 def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None:
-    """Non-markdown, failed, sidechain, unanswered and since-deleted writes never reach the restore."""
+    """Non-markdown, failed, sidechain, unanswered, since-deleted and unreadable writes never reach the restore."""
     py_file = tmp_path / "code.py"
     py_file.write_text("x = 1\n", encoding="utf-8")
     err_md = tmp_path / "failed.md"
@@ -4638,17 +4638,24 @@ def test_compact_restore_written_notes_exclusions(monkeypatch, tmp_path) -> None
     gone_md = tmp_path / "gone.md"
     gone_md.write_text("# Gone\n", encoding="utf-8")
     gone_md.unlink()
+    dir_md = tmp_path / "dir.md"
+    dir_md.mkdir()
+    plain = tmp_path / "plain"
+    plain.write_text("x\n", encoding="utf-8")
+    under_md = plain / "under.md"
     entries = [
         *_md_write_entries("tu-py", py_file, "2026-12-09T22:30:00Z"),
         *_md_write_entries("tu-err", err_md, "2026-12-09T22:31:00Z", is_error=True),
         *_md_write_entries("tu-side", side_md, "2026-12-09T22:32:00Z", sidechain=True),
         *_md_write_entries("tu-pend", pending_md, "2026-12-09T22:33:00Z", include_result=False),
         *_md_write_entries("tu-gone", gone_md, "2026-12-09T22:34:00Z"),
+        *_md_write_entries("tu-dir", dir_md, "2026-12-09T22:35:00Z"),
+        *_md_write_entries("tu-under", under_md, "2026-12-09T22:36:00Z"),
     ]
     evt = compact_start(monkeypatch, tmp_path, transcript=fixture_session(entries))
     result = restore_after_compact(evt)
     check(
-        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, and deleted stay out",
+        "compact written notes exclusions: non-md, errored, sidechain, unconfirmed, deleted, and unreadable stay out",
         result is not None and result.message == COMMANDS_ONLY,
         repr(result),
     )

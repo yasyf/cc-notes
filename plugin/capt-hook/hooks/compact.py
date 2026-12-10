@@ -869,7 +869,7 @@ def _written_notes(events: Sequence[Any]) -> list[tuple[str, datetime]]:
 def _written_note_line(path: str, at: datetime) -> str | None:
     try:
         fh = Path(path).open(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
+    except OSError:
         return None
     with fh:
         first = next((stripped for line in fh if (stripped := line.strip())), "")
