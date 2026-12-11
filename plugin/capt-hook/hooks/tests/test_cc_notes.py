@@ -5096,6 +5096,7 @@ def test_record_user_answers_writes_everything_in_one_add(monkeypatch, tmp_path)
     )
     check("one add: scope, paths and retrieval text on the add", answer_adds(calls) == [expected], repr(calls))
     check("one add: no edit follows the add", answer_edits(calls) == [], repr(calls))
+    check("one add: a sync publishes the answer after the add", calls[-1][:1] == ("sync",) and calls.index(expected) < len(calls) - 1, repr(calls))
 
 
 def test_record_user_answers_prepares_paths_before_model_release(monkeypatch, tmp_path) -> None:
@@ -6689,6 +6690,7 @@ def test_record_chat_orders_retrieval_text_and_failure(monkeypatch, tmp_path) ->
             and not any(c[:3] == ["cc-notes", "answer", "edit"] for c in calls),
             repr(calls),
         )
+        check("chat order retrieval queued: a sync publishes the order after the add", calls[-1][:2] == ["cc-notes", "sync"], repr(calls))
         check(
             "chat order retrieval queued: prompt includes preceding assistant message",
             len(seen_prompts) == 1 and "Should I keep the spend cap at 2500?" in seen_prompts[0] and "nonraise it by 2500" in seen_prompts[0],
@@ -9351,7 +9353,7 @@ def test_ccx_answer_index_build_off_hot_path(monkeypatch, tmp_path) -> None:
             )
         ]
     monkeypatch.setattr(chat_evt.ctx, "call_cli", lambda *_a, **_kw: '{"id":"anscht0001"}')
-    monkeypatch.setattr(chat_evt.ctx, "git", lambda *_a, **_kw: "feat/x\n")
+    monkeypatch.setattr(chat_evt.ctx, "git", lambda *a, **_kw: None if "config" in a else "feat/x\n")
     monkeypatch.setattr(chat_evt.ctx, "decide", stub_decide({"order": binary(0.95)}))
     monkeypatch.setattr(chat_evt.ctx, "call_llm", lambda *_a, **_kw: RetrievalText(retrieval_text="Always keep the hybrid index warm."))
     with reqenv.use_request(
