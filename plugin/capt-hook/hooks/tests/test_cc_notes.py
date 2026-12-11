@@ -4949,6 +4949,7 @@ def answer_event(
 ):
     """An AskUserQuestion PostToolUse with the answer CLI, git, and triage stubbed; returns (evt, calls)."""
     monkeypatch.setattr(common.shutil, "which", lambda _name, **_: "/usr/bin/cc-notes")
+    monkeypatch.setattr(common, "ANSWER_READS", common.OrderedDict())
     evt = mock_tool_event(
         tool="AskUserQuestion", event=Event.PostToolUse, tool_input={"questions": questions},
         transcript=touched_transcript(*paths), session_dir=tmp_path,
@@ -6179,12 +6180,47 @@ def _chat_order_event(
     return evt, calls
 
 
+def float_notices_at_next_tool_call(evt):
+    return float_deferred_notices(mock_event("PostToolUse", tool="Bash", command="git status", session_dir=evt.ctx.s._dir))
+
+
+def test_float_deferred_notices_holds_on_automated_prompts(tmp_path) -> None:
+    staged = "Recorded cc-notes answer `ace5b82`."
+    automated = {
+        "cci channel": '<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n@12:00 PM\n1001 note worker-a>peer:00000001 Placeholder status note.\n</channel>',
+        "task notification": "<task-notification>\n<task-id>task-0001</task-id>\n<status>completed</status>\n<summary>Background command finished</summary>\n</task-notification>",
+        "teammate message": 'Another Claude session sent a message:\n<teammate-message teammate_id="worker-2" color="green">\nPlaceholder peer message.\n</teammate-message>',
+        "cross-session notice": "[Cross-session delivery notice] Your message to lane-1 was delivered.",
+    }
+    for name, prompt in automated.items():
+        session = tmp_path / name.replace(" ", "-")
+        evt = mock_event("UserPromptSubmit", prompt=prompt, session_dir=session)
+        with evt.ctx.s[DeferredNotices].mutate() as state:
+            state.by_agent = {"main": [staged]}
+        check(f"deferred hold: {name} floats nothing", float_deferred_notices(evt) is None)
+        check(f"deferred hold: {name} keeps the notice", evt.ctx.s.load(DeferredNotices).by_agent.get("main") == [staged])
+        typed = float_deferred_notices(mock_event("UserPromptSubmit", prompt="keep going", session_dir=session))
+        check(f"deferred hold: next typed prompt after {name} floats it", typed is not None and "ace5b82" in (typed.message or ""), repr(typed))
+    cron = "Give the owner a 30-minute status."
+    cron_evt = mock_event(
+        "UserPromptSubmit",
+        prompt=cron,
+        session_dir=tmp_path / "cron",
+        transcript=fixture_session([{"type": "user", "uuid": "u-cron", "isMeta": True, "promptSource": "system", "message": {"role": "user", "content": cron}}]),
+    )
+    with cron_evt.ctx.s[DeferredNotices].mutate() as state:
+        state.by_agent = {"main": [staged]}
+    check("deferred hold: cron fire floats nothing", float_deferred_notices(cron_evt) is None)
+    tool = float_notices_at_next_tool_call(cron_evt)
+    check("deferred hold: the next tool call floats the held notice", tool is not None and "ace5b82" in (tool.message or ""), repr(tool))
+
+
 def _run_chat_order_passes(evt):
     fg = stage_chat_orders(evt)
     check("chat order foreground: returns None", fg is None, repr(fg))
     bg = record_chat_orders(evt)
     check("chat order background: returns None", bg is None, repr(bg))
-    return float_deferred_notices(evt)
+    return float_notices_at_next_tool_call(evt)
 
 
 def test_stage_chat_orders_foreground(monkeypatch, tmp_path) -> None:
@@ -6461,13 +6497,13 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
             len(remaining) == 1 and remaining[0].text == "stage notices through deferred",
             repr(remaining),
         )
-        partial_notice = float_deferred_notices(bg1)
+        partial_notice = float_notices_at_next_tool_call(bg1)
         check("mid-run abort: defers notice for handled candidate", partial_notice is not None and "`prt0001`" in partial_notice.message, repr(partial_notice))
         check("mid-run abort: recorded first candidate only", len([c for c in bg1_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(bg1_calls))
 
         bg2, bg2_calls = _chat_order_event(monkeypatch, partial_dir, "", typed=partial_typed, added_ids=("prt0002bbbb",))
         check("mid-run recovery: next run handles remaining candidate", record_chat_orders(bg2) is None and bg2.ctx.s.load(ChatOrderState).pending == [])
-        recovery_notice = float_deferred_notices(bg2)
+        recovery_notice = float_notices_at_next_tool_call(bg2)
         check("mid-run recovery: floats notice for second candidate only", recovery_notice is not None and "`prt0002`" in recovery_notice.message and "`prt0001`" not in recovery_notice.message, repr(recovery_notice))
         check("mid-run recovery: adds second candidate once", len([c for c in bg2_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(bg2_calls))
 
@@ -6531,7 +6567,7 @@ def test_record_chat_orders_dropped_run_and_lock(monkeypatch, tmp_path) -> None:
     check("lock serialization: both background runs finished cleanly", not errors and not t1.is_alive() and not t2.is_alive(), repr(errors))
     check("lock serialization: candidate classified and recorded once", decide_count == 1 and add_count == 1, f"decide={decide_count} add={add_count}")
     check("lock serialization: stage drained", evt_a.ctx.s.load(ChatOrderState).pending == [])
-    lock_notice = float_deferred_notices(evt_a)
+    lock_notice = float_notices_at_next_tool_call(evt_a)
     check("lock serialization: single deferred notice floated", lock_notice is not None and "`lck0001`" in lock_notice.message, repr(lock_notice))
 
 
@@ -6644,7 +6680,7 @@ def test_record_chat_orders_queued_messages(monkeypatch, tmp_path) -> None:
             monkeypatch, stale_dir, "", typed=("keep the lease safe",), added_ids=("stl0001aaaa",)
         )
         check("stale lease recovery: next readable run records the typed candidate", record_chat_orders(recover_evt) is None and recover_evt.ctx.s.load(ChatOrderState).pending == [])
-        stale_notice = float_deferred_notices(recover_evt)
+        stale_notice = float_notices_at_next_tool_call(recover_evt)
         check("stale lease recovery: notice floats", stale_notice is not None and "`stl0001`" in stale_notice.message, repr(stale_notice))
         check("stale lease recovery: adds once", len([c for c in recover_calls if c[:3] == ["cc-notes", "answer", "add"]]) == 1, repr(recover_calls))
 
@@ -7714,7 +7750,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
         )
         monkeypatch.setattr(recover_evt.ctx, "call_cli", flaky_cli)
         record_chat_orders(recover_evt)
-        typed_notice = float_deferred_notices(recover_evt)
+        typed_notice = float_notices_at_next_tool_call(recover_evt)
 
         after_evt, _ = _chat_order_event(
             monkeypatch,
@@ -7731,7 +7767,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
         check(
             "repeated write failure typed: records once on recovery and calls Jev once",
             decide_calls == 1
-            and len(cli_calls) == failures + 1
+            and len([c for c in cli_calls if c[:3] == ["cc-notes", "answer", "add"]]) == failures + 1
             and len(succeeded_adds) == 1
             and f"--body={order_text}\nTime: " in "\n".join(succeeded_adds[0])
             and typed_state.pending == []
@@ -7809,7 +7845,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
         )
         monkeypatch.setattr(q_recover_evt.ctx, "call_cli", flaky_q_cli)
         record_chat_orders(q_recover_evt)
-        queued_notice = float_deferred_notices(q_recover_evt)
+        queued_notice = float_notices_at_next_tool_call(q_recover_evt)
 
         q_after_evt, _ = _chat_order_event(
             monkeypatch,
@@ -7826,7 +7862,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
         check(
             "repeated write failure queued: records once on recovery and calls Jev once",
             q_decide_calls == 1
-            and len(q_cli_calls) == failures + 1
+            and len([c for c in q_cli_calls if c[:3] == ["cc-notes", "answer", "add"]]) == failures + 1
             and len(q_succeeded_adds) == 1
             and f"--body={queued_text}\nTime: " in "\n".join(q_succeeded_adds[0])
             and queued_state.pending == []
