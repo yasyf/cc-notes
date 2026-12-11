@@ -78,7 +78,7 @@ from .common import (
     utf8_len,
 )
 from .deferred import defer
-from .workflow import CommandFamily, invocation
+from .workflow import CommandFamily, do_sync, invocation, record_sync, records_git
 
 MAX_ANSWER_PATHS = 10
 RECENT_ANSWER_LIMIT = 100
@@ -536,6 +536,7 @@ def record_captured_answers(evt: PostToolUseEvent) -> None:
         if old := candidate_id(supersedes.get(index, ""), candidates):
             run_cc_notes(evt, "answer", "supersede", old, "--by", answer_id, "--json")
     build_answer_index()
+    record_sync(evt, "", do_sync(evt, records_git(evt)))
 
 
 @on(
@@ -1091,6 +1092,7 @@ def _record_staged_and_queued(evt: BaseHookEvent) -> None:
         if added or updated_ids:
             build_answer_index()
             defer(evt, evt.warn(_chat_order_notice(added, updated_ids)))
+            record_sync(evt, "", do_sync(evt, records_git(evt)))
 
 
 @on(
