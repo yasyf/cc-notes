@@ -1309,6 +1309,13 @@ def recording_run(*, raises: BaseException | None = None):
     return _run, calls
 
 
+def recording_popen(monkeypatch):
+    """Stub ``workflow.subprocess.Popen`` so a timed-out sync's detached handoff records ``(argv, kwargs)`` instead of spawning."""
+    calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
+    monkeypatch.setattr(workflow.subprocess, "Popen", lambda args, **kw: calls.append((tuple(args), kw)))
+    return calls
+
+
 def _run_dirs(calls: list[tuple[tuple[str, ...], dict[str, object]]]) -> list[object]:
     """The cwd each recorded ``subprocess.run`` ran in — the foreign dirs ``cross_sync`` targeted."""
     return [kw["cwd"] for _argv, kw in calls]
@@ -2832,6 +2839,7 @@ def test_auto_sync_success_clears_a_pending_failure(monkeypatch, tmp_path) -> No
     sync_after_ref_move(claim_event(tmp_path, monkeypatch, cli=failing))
     check("failure then success: the failure is pending", _pending_sync_failures(tmp_path) != {}, repr(_pending_sync_failures(tmp_path)))
 
+    recording_popen(monkeypatch)
     benign, _calls = recording_cli(raises={("sync",): subprocess.TimeoutExpired(cmd="cc-notes sync", timeout=15)})
     sync_after_ref_move(claim_event(tmp_path, monkeypatch, cli=benign))
     check("failure then timeout: the failure still stands", _pending_sync_failures(tmp_path) != {}, repr(_pending_sync_failures(tmp_path)))
@@ -2876,6 +2884,7 @@ def test_partial_success_keeps_the_other_remotes_pending_failure(monkeypatch, tm
 
     both_fail, _ = recording_cli(raises={("sync", "--remote", "origin"): _rejected("! [rejected]\n"), ("sync", "--remote", "upstream"): _rejected("! [rejected]\n")})
     sync(both_fail)
+    recording_popen(monkeypatch)
     upstream_times_out, _ = recording_cli(
         {("sync", "--remote", "origin"): "ok"},
         raises={("sync", "--remote", "upstream"): subprocess.TimeoutExpired(cmd="cc-notes sync", timeout=15)},
@@ -2897,10 +2906,14 @@ def test_auto_sync_benign_outcomes_queue_nothing(monkeypatch, tmp_path) -> None:
     ):
         session = tmp_path / name
         session.mkdir()
+        detached = recording_popen(monkeypatch)
         cli, calls = recording_cli(raises={("sync",): exc})
         evt = claim_event(session, monkeypatch, cli=cli)
         sync_after_ref_move(evt)
         check(f"{name}: the sync was attempted", _calls_of(calls, "sync") == [0], repr(calls))
+        handed_off = [(argv, kw["cwd"], kw["start_new_session"]) for argv, kw in detached]
+        expected = [(("cc-notes", "sync"), str(session / "session-repo"), True)] if name == "timeout" else []
+        check(f"{name}: only a timeout hands the sync to a detached run", handed_off == expected, repr(handed_off))
         check(f"{name}: nothing surfaces on the next event", surface_sync_failures(_next_event(session)) is None)
         check(f"{name}: do_sync is neither synced nor failed", do_sync(evt := claim_event(session, monkeypatch, cli=cli), records_git(evt)) == [("", False, None)])
 
@@ -3776,6 +3789,7 @@ def test_session_end_silent_on_sync_failure(monkeypatch, tmp_path) -> None:
     """A dirty ref whose sync raises (rejected push / timeout / missing binary) returns None and never raises."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
     out = "refs/cc-notes/notes/abc aaa\n"
+    recording_popen(monkeypatch)
     for exc in (
         subprocess.CalledProcessError(1, ["cc-notes", "sync"], stderr="! [rejected] non-fast-forward\n"),
         subprocess.TimeoutExpired(cmd="cc-notes sync", timeout=15),
@@ -4005,6 +4019,7 @@ def _cross_event(tmp_path, monkeypatch, *, command, base, run_raises=None):
     monkeypatch.setattr(workflow.subprocess, "run", run)
     evt._cli_calls = cli_calls  # type: ignore[attr-defined]
     evt._run_calls = run_calls  # type: ignore[attr-defined]
+    evt._popen_calls = recording_popen(monkeypatch)  # type: ignore[attr-defined]
     return evt
 
 
@@ -4069,6 +4084,8 @@ def test_cross_repo_timeout_silent(monkeypatch, tmp_path) -> None:
     evt = _cross_event(tmp_path, monkeypatch, command=f"cd {other} && cc-notes note add x", base=base, run_raises=subprocess.TimeoutExpired(cmd="cc-notes sync", timeout=15))
     sync_after_record_write(evt)
     check("cross timeout: silent", surface_sync_failures(_next_event(tmp_path)) is None)
+    handed_off = [(argv, kw["cwd"], kw["start_new_session"]) for argv, kw in evt._popen_calls]
+    check("cross timeout: a detached sync finishes in the foreign dir", handed_off == [(("cc-notes", "sync"), str(other.resolve()), True)], repr(handed_off))
 
 
 def test_cross_repo_subdir_of_session_uses_session_path(monkeypatch, tmp_path) -> None:
@@ -5798,7 +5815,7 @@ def test_render_answer_line_multiline_answer(monkeypatch, tmp_path) -> None:
     evt, calls = answer_event(monkeypatch, tmp_path, [question("Rollout plan?")], {"answers": {"Rollout plan?": "B"}}, candidates=[record], added=("ans0002bbbb",))
     monkeypatch.setattr(evt.ctx, "call_llm", lambda prompt, **kw: triage_prompts.append(str(prompt)) or supersede_triage())
     record_user_answers(evt)
-    check("multiline: triage candidate carries the whole answer", triage_prompts and "ans0001aaaa\tans0001 Rollout plan? → Canary first / then 10%" in triage_prompts[0], repr(triage_prompts))
+    check("multiline: triage candidate carries the whole answer", any("ans0001aaaa\tans0001 Rollout plan? → Canary first / then 10%" in p for p in triage_prompts), repr(triage_prompts))
 
 
 def test_render_answer_line() -> None:

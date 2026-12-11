@@ -745,7 +745,11 @@ func (e *engine) push(ctx context.Context, pending []string) (pushed int, err er
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
 	git := e.store.RecordsGit.Holding(lock)
-	for _, batch := range pushBatches(pending) {
+	split := slices.IndexFunc(pending, func(ref string) bool { return e.outgoing[ref].Old != "" })
+	if split < 0 {
+		split = len(pending)
+	}
+	for _, batch := range slices.Concat(pushBatches(pending[:split]), pushBatches(pending[split:])) {
 		if pushed > 0 {
 			wanted, err := e.wanted()
 			if err != nil {

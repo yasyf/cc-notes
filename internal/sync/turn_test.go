@@ -41,7 +41,7 @@ func TestSyncWhileAnotherHoldsTheTurnNamesTheHolderAndPushesNothing(t *testing.T
 	}
 }
 
-func TestSyncPushesNewRefsFirstAndYieldsToAWantedSyncAfterABatch(t *testing.T) {
+func TestSyncPushesNewRefsInTheirOwnBatchAndYieldsToAWantedSync(t *testing.T) {
 	ccsync.SetPushRefBatch(t, 2)
 	bare := gittest.InitBare(t)
 	a := clone(t, bare, "Alice", "alice@example.com")
@@ -72,7 +72,7 @@ fi
 
 	report := sync(t, a)
 	if report.Pushed != len(backlog)+1 || report.Rounds != 2 {
-		t.Fatalf("Sync of %d edits and one new note = %+v, want every ref pushed over two runs", len(backlog), report)
+		t.Fatalf("Sync of %d edits and one new ref = %+v, want every ref pushed over two runs", len(backlog), report)
 	}
 	data, err := os.ReadFile(log)
 	if err != nil {
@@ -80,12 +80,12 @@ fi
 	}
 	pushes := strings.Split(strings.TrimSuffix(string(data), "--\n"), "--\n")
 	if len(pushes) != 2 {
-		t.Fatalf("remote saw %d pushes, want the first batch and then the rest after the yield", len(pushes))
+		t.Fatalf("remote saw %d pushes, want the new ref and then the edits after the yield", len(pushes))
 	}
-	if first := strings.Split(strings.TrimSpace(pushes[0]), "\n"); len(first) != 2 || !strings.Contains(pushes[0], " "+fresh+"\n") {
-		t.Fatalf("first push carried %q, want two refs including the new note %s", first, fresh)
+	if first := strings.Split(strings.TrimSpace(pushes[0]), "\n"); len(first) != 1 || !strings.Contains(pushes[0], " "+fresh+"\n") {
+		t.Fatalf("first push carried %q, want only the new ref %s", first, fresh)
 	}
-	if second := strings.Split(strings.TrimSpace(pushes[1]), "\n"); len(second) != 1 {
-		t.Fatalf("second push carried %d refs, want the one the yield left", len(second))
+	if second := strings.Split(strings.TrimSpace(pushes[1]), "\n"); len(second) != len(backlog) {
+		t.Fatalf("second push carried %d refs, want the %d edits the yield left", len(second), len(backlog))
 	}
 }
