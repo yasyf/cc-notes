@@ -6,12 +6,13 @@ from captain_hook import (
     Event,
     HookResult,
     Input,
+    UserPromptSubmitEvent,
     Warn,
     on,
 )
 from pydantic import BaseModel
 
-from .common import agent_key
+from .common import agent_key, owner_prompt_for_event
 
 
 class DeferredNotices(BaseModel):
@@ -51,6 +52,8 @@ def defer(evt: BaseHookEvent, result: HookResult | None) -> None:
 def float_deferred_notices(evt: BaseHookEvent) -> HookResult | None:
     agent = agent_key(evt)
     if not evt.ctx.s.load(DeferredNotices).by_agent.get(agent):
+        return None
+    if isinstance(evt, UserPromptSubmitEvent) and not owner_prompt_for_event(evt):
         return None
     with evt.ctx.s[DeferredNotices].mutate() as state:
         staged = state.by_agent.pop(agent, [])

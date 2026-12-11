@@ -57,8 +57,9 @@ and then into nothing at all once the hook was abandoned at the collection cutof
 these handlers is registered `async_=True` and runs after that result has gone back. Because
 Claude Code never reads a background hook's output, each stages its advisory in session state
 through `deferred.defer`, and `float_deferred_notices` — the one hook still on the synchronous
-path — floats the queue on the next `PostToolUse`, `PostToolUseFailure`, or `UserPromptSubmit`
-and clears it. Every staged advisory floats: each deferring hook already dedups its own subject
+path — floats the queue on the next `PostToolUse`, `PostToolUseFailure`, or owner `UserPromptSubmit`
+and clears it; an automated prompt (a channel delivery, task notification, scheduled fire or peer
+message) leaves the queue for the next event. Every staged advisory floats: each deferring hook already dedups its own subject
 through the `unseen` scopes below, so a second fire about the same file carries only what was
 new. So an advisory arrives one event after the event that earned it, and a hook that is still
 thinking costs that event nothing.
