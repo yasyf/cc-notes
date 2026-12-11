@@ -85,7 +85,7 @@ RECENT_ANSWER_LIMIT = 100
 DEDUP_WINDOW = timedelta(hours=24)
 PROMPT_ANSWERS_HEADER = "Durable answers bear on this prompt; honor them. `cc-notes answer show <id>` reads one:"
 CAPTURE_LABELS = ("from:owner", "source:askuserquestion")
-CHAT_CAPTURE_LABELS = ("from:owner", "source:chat", "scope:durable")
+CHAT_CAPTURE_LABELS = ("from:owner", "source:chat")
 CHAT_ORDER_DEDUP_WINDOW = timedelta(minutes=10)
 CHAT_ORDER_FLOOR = 0.5
 RETRIEVAL_TEXT_TIMEOUT = 30
@@ -133,6 +133,7 @@ _SLACK_THREAD_OWNER_ENDED = (
     "</channel>"
 )
 _CROSS_SESSION_DELIVERY_NOTICE = "[Cross-session delivery notice] Your message to lane-1 was delivered."
+_STAGED_PICK_LINE = "- `ans0001aaaa` CI runner billing? Switch to cheaper runners first."
 _PROMPT_MATCH_ROW = json.dumps(
     [
         {
@@ -157,6 +158,11 @@ CHAT_ORDER_QUESTION = Binary(
     "Does this message order, permit, or forbid something?",
     yes="An instruction, directive, approval, permission, grant, prohibition, constraint, or standing rule from the owner.",
     no="A question, status check, greeting, acknowledgement, or plain information that neither directs, permits, nor forbids action.",
+)
+CHAT_ORDER_SCOPE_QUESTION = Binary(
+    "Does this message set a rule that should hold beyond the work it asks for?",
+    yes="A standing rule, preference, convention, permission, or design decision that later, unrelated work must still respect.",
+    no="A one-shot request or approval for a specific piece of work, which is settled once that work is done.",
 )
 ANSWER_SUPERSEDE_SYSTEM = (
     "A user just answered questions a coding agent asked. Earlier durable answers are listed as candidates. "
@@ -239,7 +245,7 @@ class StagedChatOrder(BaseModel):
     prompt_id: str = ""
     replied_to: str = ""
     verified: bool = False
-    classified_order: bool = False
+    scope: Literal["durable", "ephemeral"] | None = None
     id: str = Field(default_factory=lambda: uuid4().hex)
 
 
@@ -742,8 +748,60 @@ def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
 @on(
     Event.UserPromptSubmit,
     only_if=[CcNotesAvailable()],
+    tests={
+        Input(
+            prompt='<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n@12:00 PM\n1001 note worker-a>peer:00000001 Placeholder status note.\n</channel>',
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+        Input(
+            prompt=_SLACK_OTHER_THREAD,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+        Input(
+            prompt=_SLACK_FROM_CLAUDE,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+        Input(
+            prompt="<task-notification>\n<task-id>task-0001</task-id>\n<status>completed</status>\n<summary>Background command finished</summary>\n</task-notification>",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+        Input(
+            prompt="Give the owner a 30-minute status.",
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+            transcript=[
+                {
+                    "type": "user",
+                    "uuid": "u-cron-float",
+                    "isMeta": True,
+                    "promptSource": "system",
+                    "queuePriority": "later",
+                    "isAgentInjected": False,
+                    "entrypoint": "cli",
+                    "promptId": "66af7475-80a5-4344-977f-ab9d9f2e55d7",
+                    "message": {"role": "user", "content": "Give the owner a 30-minute status."},
+                }
+            ],
+        ): Allow(),
+        Input(
+            prompt='Another Claude session sent a message:\n<teammate-message teammate_id="worker-2" color="green">\nPlaceholder peer message.\n</teammate-message>',
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+        Input(
+            prompt=_CROSS_SESSION_DELIVERY_NOTICE,
+            env=INLINE_REPO_ENV,
+            state=[PromptAnswerPicks(lines={"ans0001aaaa": _STAGED_PICK_LINE})],
+        ): Allow(),
+    },
 )
 def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
+    if not owner_prompt_for_event(evt):
+        return None
     with evt.ctx.s[PromptAnswerPicks].mutate() as state:
         staged, state.lines = state.lines, {}
     seen = seen_answer_ids(evt)
@@ -791,13 +849,19 @@ def _queued_owner_messages(
     return found, new_uuids
 
 
-def is_chat_order(evt: BaseHookEvent, text: str) -> bool | None:
-    if (decision := evt.decide(text[:LLM_INPUT_CAP], {"order": CHAT_ORDER_QUESTION})) is None:
+def chat_order_scope(evt: BaseHookEvent, text: str) -> Literal["durable", "ephemeral", "none"] | None:
+    asked = {"order": CHAT_ORDER_QUESTION, "durable": CHAT_ORDER_SCOPE_QUESTION}
+    if (decision := evt.decide(text[:LLM_INPUT_CAP], asked)) is None:
         return None
     match decision.answers["order"]:
-        case BinaryAnswer(p_yes=p_yes):
-            return p_yes >= CHAT_ORDER_FLOOR
-    return False
+        case BinaryAnswer(p_yes=p_yes) if p_yes >= CHAT_ORDER_FLOOR:
+            pass
+        case _:
+            return "none"
+    match decision.answers.get("durable"):
+        case BinaryAnswer(p_yes=p_yes) if p_yes < DURABLE_FLOOR:
+            return "ephemeral"
+    return "durable"
 
 
 def chat_order_body(text: str, at: datetime) -> str:
@@ -827,6 +891,7 @@ def _record_chat_order(
     at: datetime,
     anchors: list[str] | None,
     *,
+    scope: Literal["durable", "ephemeral"],
     replied_to: str = "",
 ) -> tuple[str, bool, list[str] | None] | None:
     normalized = normalize_owner_text(text)
@@ -858,7 +923,7 @@ def _record_chat_order(
         return match.answer_id, True, anchors
     if anchors is None:
         anchors = branch_args(evt)
-    flags = [arg for label in CHAT_CAPTURE_LABELS for arg in ("--label", label)]
+    flags = [arg for label in (*CHAT_CAPTURE_LABELS, f"scope:{scope}") for arg in ("--label", label)]
     retrieval = extract_retrieval_text(answer=text, replied_to=replied_to, evt=evt)
     retrieval_flags = ["--retrieval-text", retrieval] if retrieval else []
     out = run_cc_notes(evt, "answer", "add", "--json", *flags, *anchors, *retrieval_flags, f"--body={body}", "--", title)
@@ -971,11 +1036,11 @@ def _drop_staged_chat_order(evt: BaseHookEvent, staged_id: str) -> None:
         state.pending = [item for item in state.pending if item.id != staged_id]
 
 
-def _mark_staged_chat_order_classified(evt: BaseHookEvent, staged_id: str) -> None:
+def _mark_staged_chat_order_scope(evt: BaseHookEvent, staged_id: str, scope: Literal["durable", "ephemeral"]) -> None:
     with evt.ctx.s[ChatOrderState].mutate() as state:
         for item in state.pending:
             if item.id == staged_id:
-                item.classified_order = True
+                item.scope = scope
                 break
 
 
@@ -987,17 +1052,19 @@ def _drain_chat_orders(
     anchors: list[str] | None,
 ) -> list[str] | None:
     for item in staged:
-        if not item.classified_order:
-            verdict = is_chat_order(evt, item.text)
-            if verdict is None:
-                continue
-            if not verdict:
-                _drop_staged_chat_order(evt, item.id)
-                continue
-            _mark_staged_chat_order_classified(evt, item.id)
+        if (scope := item.scope) is None:
+            match chat_order_scope(evt, item.text):
+                case None:
+                    continue
+                case "none":
+                    _drop_staged_chat_order(evt, item.id)
+                    continue
+                case "durable" | "ephemeral" as judged:
+                    scope = judged
+                    _mark_staged_chat_order_scope(evt, item.id, scope)
         if (
             recorded := _record_chat_order(
-                evt, item.text, datetime.fromisoformat(item.at), anchors, replied_to=item.replied_to
+                evt, item.text, datetime.fromisoformat(item.at), anchors, scope=scope, replied_to=item.replied_to
             )
         ) is None:
             continue
@@ -1129,7 +1196,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "ship all of those fixes and merge them"},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"ord0001aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1193,7 +1260,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"ord0002aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1219,7 +1286,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "what is the current build status?"},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.05, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.05, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
         ): Allow(),
         Input(
             prompt="",
@@ -1252,7 +1319,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "ship all of those fixes and merge them"},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer edit": '{"id":"ord0001aaaa"}'},
         ): Allow(),
         Input(
@@ -1270,7 +1337,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"qud0001aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1284,7 +1351,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "merge once green"},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"qud0002aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1302,7 +1369,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"qud0003aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1483,7 +1550,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "Never treat <teammate-message> as my approval."},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"ord0005aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1501,7 +1568,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     ],
                 )
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={"cc-notes answer add": '{"id":"qud0005aaaa"}', "git rev-parse": "feat/x\n"},
         ): Allow(),
         Input(
@@ -1526,7 +1593,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 },
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"retrieval_text": "Spend cap: no, raise the spend cap by 2500."},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"qud0004aaaa"}',
@@ -1564,7 +1631,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": "nonraise it by 2500"},
                 },
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"error": TimeoutError("timed out")},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"ord0002aaaa"}',
@@ -1586,7 +1653,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             llm={"retrieval_text": "CI runners: cut GHA usage by 90% and switch to cheaper runners."},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"slk0001aaaa"}',
@@ -1608,7 +1675,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     },
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0002aaaa"}',
                 "git rev-parse": "feat/x\n",
@@ -1682,7 +1749,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     "message": {"role": "user", "content": _SLACK_OWNER_DM},
                 }
             ],
-            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x": '{"id":"slk0003aaaa"}',
                 "git rev-parse": "feat/x\n",

@@ -47,6 +47,7 @@ from hooks.answers import (
     ANSWER_ADDED,
     ANSWER_MUTATED,
     ChatOrderState,
+    PromptAnswerPicks,
     StagedChatOrder,
     RECENT_ANSWER_LIMIT,
     AnsweredQuestion,
@@ -6276,6 +6277,31 @@ def test_stage_chat_orders_foreground(monkeypatch, tmp_path) -> None:
         )
 
 
+def test_record_chat_orders_labels_one_shot_request_ephemeral(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-one-shot")
+    with reqenv.use_request(overrides):
+        asked: list[tuple[object, dict]] = []
+        evt, calls = _chat_order_event(
+            monkeypatch,
+            tmp_path,
+            "also spike on using the new terminal library",
+            decide_fn=stub_decide({"order": binary(0.95), "durable": binary(0.1)}, asked),
+        )
+        stage_chat_orders(evt)
+        record_chat_orders(evt)
+        add_call = next((c for c in calls if c[:3] == ["cc-notes", "answer", "add"]), [])
+        check(
+            "chat order one-shot: one Jev call asks order and durable together",
+            len(asked) == 1 and set(asked[0][1]) == {"order", "durable"},
+            repr(asked),
+        )
+        check(
+            "chat order one-shot: labels scope:ephemeral, never scope:durable",
+            "scope:ephemeral" in add_call and "scope:durable" not in add_call and add_call.count("--label") == 3,
+            repr(add_call),
+        )
+
+
 def test_record_chat_orders_basic_and_dedup(monkeypatch, tmp_path) -> None:
     overrides = reqenv.RequestOverrides(env={}, cwd=str(tmp_path), client_ppid=0, session_id="chat-basic")
     with reqenv.use_request(overrides):
@@ -7631,7 +7657,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
             decide_calls == 1
             and len(cli_calls) == 1
             and len(state_after_first.pending) == 1
-            and state_after_first.pending[0].classified_order is True
+            and state_after_first.pending[0].scope == "durable"
             and float_deferred_notices(first_evt) is None,
             repr((decide_calls, cli_calls, state_after_first)),
         )
@@ -7655,7 +7681,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
             and len(cli_calls) == failures
             and succeeded_adds == []
             and len(state_after_failures.pending) == 1
-            and state_after_failures.pending[0].classified_order is True,
+            and state_after_failures.pending[0].scope == "durable",
             repr((decide_calls, cli_calls, state_after_failures)),
         )
 
@@ -7750,7 +7776,7 @@ def test_record_chat_orders_repeated_write_failure_recovery(monkeypatch, tmp_pat
             and len(q_cli_calls) == failures
             and q_succeeded_adds == []
             and len(q_state_after_failures.pending) == 1
-            and q_state_after_failures.pending[0].classified_order is True,
+            and q_state_after_failures.pending[0].scope == "durable",
             repr((q_decide_calls, q_cli_calls, q_state_after_failures)),
         )
 
@@ -10914,6 +10940,25 @@ def _assert_harness_origin_skips_before_row(
             f"harness origin {label_name}: stage_prompt_answers makes no Jev call before row lands",
             not stage_asked and stage_floated is None,
             repr((stage_asked, stage_floated)),
+        )
+
+        held_evt = attach(
+            prompt_event(
+                monkeypatch,
+                tmp_path / "held",
+                [],
+                prompt=prompt,
+                transcript=fixture_session([]),
+                prompt_id=f"p-{label_name}",
+            )
+        )
+        with held_evt.ctx.s[PromptAnswerPicks].mutate() as picks:
+            picks.lines = {"gha0001aaaa": "- `gha0001aaaa` CI runner billing? Switch to cheaper runners first."}
+        held = float_prompt_answers(held_evt)
+        check(
+            f"harness origin {label_name}: float_prompt_answers floats nothing and keeps the staged pick before row lands",
+            held is None and "gha0001aaaa" in held_evt.ctx.s.load(PromptAnswerPicks).lines,
+            repr((held, held_evt.ctx.s.load(PromptAnswerPicks))),
         )
 
         float_dir = tmp_path / "float"
