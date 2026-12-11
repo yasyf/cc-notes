@@ -378,8 +378,8 @@ func TestPrefixedSyncRunsWhileASyncOfAnotherPrefixHoldsItsTrackingLock(t *testin
 	sync(t, a)
 	same, cancelSame := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancelSame()
-	if report, err := ccsync.Prefixed(same, b, "origin", false, notes); err != nil || report != (ccsync.Report{}) {
-		t.Fatalf("second Prefixed(%s) while the first runs = %+v, %v; want an empty report at once", notes, report, err)
+	if report, err := ccsync.Prefixed(same, b, "origin", false, notes); err != nil || report.QueuedBehind == "" || report != (ccsync.Report{QueuedBehind: report.QueuedBehind}) {
+		t.Fatalf("second Prefixed(%s) while the first runs = %+v, %v; want it queued behind the first at once", notes, report, err)
 	}
 
 	if err := os.WriteFile(release, nil, 0o600); err != nil {

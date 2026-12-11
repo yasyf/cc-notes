@@ -26,6 +26,7 @@ from captain_hook import (
     on,
 )
 from captain_hook.cmd import Call, Cmd
+from captain_hook.util import reqenv
 from captain_hook.util.paths import resolve_project_dir
 from pydantic import BaseModel, Field
 
@@ -248,7 +249,18 @@ def run_sync(evt: BaseHookEvent, *, remote: str | None = None, cwd: str | None =
         if cwd is None:
             evt.ctx.call_cli(args, timeout=15, env={"PATH": cc_notes_search_path()})
         else:
-            subprocess.run(args, cwd=cwd, env=os.environ | {"PATH": cc_notes_search_path()}, check=True, capture_output=True, text=True, timeout=15)
+            subprocess.run(args, cwd=cwd, env=reqenv.env_map() | {"PATH": cc_notes_search_path()}, check=True, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        subprocess.Popen(
+            args,
+            cwd=cwd or resolve_project_dir() or reqenv.cwd(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=reqenv.env_map() | {"PATH": cc_notes_search_path()},
+        )
+        return None
     except subprocess.CalledProcessError as e:
         return None if "remote not configured" in (e.stderr or "") else False
     except (OSError, subprocess.SubprocessError):
