@@ -416,7 +416,7 @@ numbered parts, the first at the restore and one more on each following `UserPro
 A root session's `SessionStart` (any source but `compact`, unless `HOOKS_CCN_LEDGER_NOTE=off`) also tells the model the calls that
 record, close, or park a commitment, so every promise or delegation it makes lands in the ledger the restore reads.
 
-On `Stop`, `require_commitment_wake` refuses the turn end when the root session's commitments ledger holds any row whose status is not `done`, `dropped`, or `owner` and `evt.session_crons` carries no recurring cron. Background tasks and one-shot crons do not count as a wake. Subagents, headless `claude -p` runs, plan mode, and sessions whose ledger cannot be read pass through. When `CronCreate` is disallowed, the block directs the session to set row status to `done`, `dropped`, or `owner` so it is never trapped.
+On `Stop`, `require_commitment_wake` refuses the turn end when the root session's commitments ledger holds any row whose status is not `done`, `dropped`, or `owner` and `evt.session_crons` carries no recurring cron. Background tasks and one-shot crons do not count as a wake. Subagents, headless `claude -p` runs, plan mode, sessions where `evt.disallowed_tools` glob-matches `CronCreate` or `CLAUDE_CODE_DISABLE_CRON` is set, and sessions whose ledger cannot be read pass through.
 
 Claude Code 2.1.289 omits `agent_id` from `SessionStart` and supplies the parent session's
 `transcript_path` even for subagent compactions. Those events resolve to `main`, so a

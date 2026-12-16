@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from itertools import takewhile
 from typing import Any, NamedTuple
 
@@ -16,12 +17,12 @@ from captain_hook import (
     Event,
     FromSubagent,
     HookResult,
-    InPlanMode,
     Input,
     PostToolUseEvent,
     PreCompactEvent,
     SessionStartEvent,
     StopEvent,
+    T,
     UserPromptSubmitEvent,
     Warn,
     on,
@@ -279,15 +280,11 @@ COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 STOP_EXEMPT_COMMITMENT_STATUSES = CLOSED_COMMITMENT_STATUSES | frozenset({"owner"})
-WAKE_BLOCK_WITH_CRON = (
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+WAKE_BLOCK = (
     "Open session commitments have no recurring wake armed. "
     "Arm a recurring `CronCreate` check that reads each row's own artifact, "
     "close finished rows with `status=done` or `status=dropped`, "
-    "or mark rows waiting on the owner with `status=owner`."
-)
-WAKE_BLOCK_NO_CRON = (
-    "Open session commitments remain while scheduling is unavailable. "
-    "Close finished rows with `status=done` or `status=dropped`, "
     "or mark rows waiting on the owner with `status=owner`."
 )
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
@@ -838,6 +835,12 @@ def _needs_wake(row: Mapping[str, str]) -> bool:
     return row.get("status", "").strip().lower() not in STOP_EXEMPT_COMMITMENT_STATUSES
 
 
+def _cron_unavailable(evt: StopEvent) -> bool:
+    return (reqenv.getenv("CLAUDE_CODE_DISABLE_CRON") or "").strip().lower() in _TRUTHY_ENV or any(
+        fnmatchcase("CronCreate", pattern) for pattern in evt.disallowed_tools
+    )
+
+
 def _commitment_line(row: Mapping[str, str]) -> str:
     head = f"{row['key']} [{row.get('status') or 'open'}] {row.get('item', '')}".rstrip()
     parts = [head, *(f"{label}{row[name]}" for name, label in COMMITMENT_FIELDS if row.get(name))]
@@ -1272,7 +1275,7 @@ _ONESHOT_CRON = [{"id": "c2", "schedule": "0 12 * * *", "recurring": False, "pro
 
 @on(
     Event.Stop,
-    skip_if=[FromSubagent(), InPlanMode()],
+    skip_if=[FromSubagent()],
     tests={
         Input(commands=_OPEN_COMMITMENT_COMMANDS): Block(
             pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"
@@ -1288,20 +1291,33 @@ _ONESHOT_CRON = [{"id": "c2", "schedule": "0 12 * * *", "recurring": False, "pro
         Input(agent_id="lane-1", commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
         Input(env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
         Input(permission_mode="plan", commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(
+            permission_mode="default",
+            transcript=[T.assistant(T.tool("EnterPlanMode"))],
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
         Input(commands={"cc-notes ledger list": (1, "not a git repository")}): Allow(),
-        Input(disallowed_tools=("CronCreate",), commands=_OPEN_COMMITMENT_COMMANDS): Block(
-            pattern=r"(?s)scheduling is unavailable.*status=owner.*dashboard \[open\] ship dashboard fix"
-        ),
-        Input(disallowed_tools=("CronCreate",), commands=_OWNER_ONLY_COMMANDS): Allow(),
+        Input(disallowed_tools=("CronCreate",), commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(disallowed_tools=("Cron*",), commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(env={"CLAUDE_CODE_DISABLE_CRON": "1"}, commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(
+            disallowed_tools=("mcp__*",),
+            env={"CLAUDE_CODE_DISABLE_CRON": "0"},
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
     },
 )
 def require_commitment_wake(evt: StopEvent) -> HookResult | None:
-    if reqenv.is_headless() or any(cron.recurring for cron in evt.session_crons):
+    if (
+        evt.permission_mode == "plan"
+        or reqenv.is_headless()
+        or any(cron.recurring for cron in evt.session_crons)
+        or _cron_unavailable(evt)
+    ):
         return None
     if not (rows := _session_commitments(evt)):
         return None
     if not (open_rows := [row for row in rows if _needs_wake(row)]):
         return None
-    lead = WAKE_BLOCK_NO_CRON if "CronCreate" in evt.disallowed_tools else WAKE_BLOCK_WITH_CRON
     body = _fence([COMMITMENT_CLOSE, COMMITMENT_OWNER, *(_commitment_line(row) for row in open_rows)])
-    return evt.block(f"{lead}\n{body}")
+    return evt.block(f"{WAKE_BLOCK}\n{body}")

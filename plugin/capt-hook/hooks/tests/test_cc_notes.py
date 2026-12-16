@@ -222,7 +222,7 @@ from hooks.relay import (
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
 from hooks.bootstrap import ensure_cc_notes_binary
-from captain_hook import FromSubagent, HarnessOrigin, InPlanMode, Input
+from captain_hook import FromSubagent, HarnessOrigin, Input, T
 from captain_hook.cmd import Cmd
 from captain_hook.conditions import check_condition
 from captain_hook.dispatch import format_output
@@ -8718,7 +8718,7 @@ def test_require_commitment_wake(tmp_path) -> None:
         evt = input_to_event(Event.Stop, inp)
         overrides = reqenv.RequestOverrides(env=env or {}, cwd=str(tmp_path), client_ppid=0, session_id=evt.session_id)
         with reqenv.use_request(overrides), stubbed_commands(inp.commands):
-            if check_condition(FromSubagent(), evt) or check_condition(InPlanMode(), evt):
+            if check_condition(FromSubagent(), evt):
                 return None
             return require_commitment_wake(evt)
 
@@ -8749,21 +8749,42 @@ def test_require_commitment_wake(tmp_path) -> None:
     )
     check("commitment wake: subagent passes", run_stop(Input(agent_id="lane-1", commands=open_cmds)) is None)
     check("commitment wake: plan mode passes", run_stop(Input(permission_mode="plan", commands=open_cmds)) is None)
-    check("commitment wake: headless run passes", run_stop(Input(commands=open_cmds), env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}) is None)
-
-    no_cron_blocked = run_stop(Input(disallowed_tools=("CronCreate",), commands=open_cmds))
-    check(
-        "commitment wake: CronCreate disallowed offers status exit without demanding CronCreate",
-        no_cron_blocked is not None
-        and no_cron_blocked.action is Action.block
-        and "CronCreate" not in no_cron_blocked.message
-        and "status=owner" in no_cron_blocked.message
-        and "status=done" in no_cron_blocked.message,
-        repr(no_cron_blocked),
+    left_plan_blocked = run_stop(
+        Input(permission_mode="default", transcript=[T.assistant(T.tool("EnterPlanMode"))], commands=open_cmds)
     )
     check(
-        "commitment wake: CronCreate disallowed exits once rows become owner/done",
-        run_stop(Input(disallowed_tools=("CronCreate",), commands=owner_only_cmds)) is None,
+        "commitment wake: normal mode blocks despite unmatched historical EnterPlanMode",
+        left_plan_blocked is not None
+        and left_plan_blocked.action is Action.block
+        and "CronCreate" in left_plan_blocked.message,
+        repr(left_plan_blocked),
+    )
+    check("commitment wake: headless run passes", run_stop(Input(commands=open_cmds), env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}) is None)
+
+    check(
+        "commitment wake: CronCreate disallowed passes",
+        run_stop(Input(disallowed_tools=("CronCreate",), commands=open_cmds)) is None,
+    )
+    check(
+        "commitment wake: glob-matched CronCreate disallowed passes",
+        run_stop(Input(disallowed_tools=("Cron*",), commands=open_cmds)) is None,
+    )
+    check(
+        "commitment wake: CLAUDE_CODE_DISABLE_CRON passes",
+        run_stop(Input(commands=open_cmds), env={"CLAUDE_CODE_DISABLE_CRON": "1"}) is None,
+    )
+    cron_available_blocked = run_stop(
+        Input(disallowed_tools=("mcp__*",), commands=open_cmds),
+        env={"CLAUDE_CODE_DISABLE_CRON": "0"},
+    )
+    check(
+        "commitment wake: session with cron available still blocks",
+        cron_available_blocked is not None
+        and cron_available_blocked.action is Action.block
+        and "CronCreate" in cron_available_blocked.message
+        and "status=owner" in cron_available_blocked.message
+        and "dashboard [open] ship dashboard fix" in cron_available_blocked.message,
+        repr(cron_available_blocked),
     )
 
 
