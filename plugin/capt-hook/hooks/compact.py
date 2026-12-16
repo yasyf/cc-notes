@@ -5,19 +5,24 @@ import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from itertools import takewhile
 from typing import Any, NamedTuple
 
 from captain_hook import (
     Allow,
     BaseHookEvent,
+    Block,
     CustomCondition,
     Event,
+    FromSubagent,
     HookResult,
     Input,
     PostToolUseEvent,
     PreCompactEvent,
     SessionStartEvent,
+    StopEvent,
+    T,
     UserPromptSubmitEvent,
     Warn,
     on,
@@ -260,7 +265,12 @@ COMMITMENT_WRITE = (
     '--field owner=<who does it> --field done="<the check that proves it>"'
 )
 COMMITMENT_CLOSE = "ccn ledger row set --session --key <slug> --field status=done --field answers=<answer ids it settles>"
-COMMITMENT_COMMANDS = (f"Record a commitment: {COMMITMENT_WRITE}", f"Close one once its check passes: {COMMITMENT_CLOSE}")
+COMMITMENT_OWNER = "ccn ledger row set --session --key <slug> --field status=owner"
+COMMITMENT_COMMANDS = (
+    f"Record a commitment: {COMMITMENT_WRITE}",
+    f"Close one once its check passes: {COMMITMENT_CLOSE}",
+    f"Mark one waiting on the owner: {COMMITMENT_OWNER}",
+)
 COMMITMENT_STEERING = "When you promise something or delegate work, record it in one call, and close it once its check passes. Every open row comes back after a compaction."
 COMPACT_RESTORE_HEADER = (
     "Context was compacted; honor these open commitments, session answers and records, "
@@ -269,6 +279,14 @@ COMPACT_RESTORE_HEADER = (
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
+STOP_EXEMPT_COMMITMENT_STATUSES = CLOSED_COMMITMENT_STATUSES | frozenset({"owner"})
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+WAKE_BLOCK = (
+    "Open session commitments have no recurring wake armed. "
+    "Arm a recurring `CronCreate` check that reads each row's own artifact, "
+    "close finished rows with `status=done` or `status=dropped`, "
+    "or mark rows waiting on the owner with `status=owner`."
+)
 COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
 PRECOMPACT_STEERING = (
@@ -813,6 +831,16 @@ def _is_closed(row: Mapping[str, str]) -> bool:
     return row.get("status", "").strip().lower() in CLOSED_COMMITMENT_STATUSES
 
 
+def _needs_wake(row: Mapping[str, str]) -> bool:
+    return row.get("status", "").strip().lower() not in STOP_EXEMPT_COMMITMENT_STATUSES
+
+
+def _cron_unavailable(evt: StopEvent) -> bool:
+    return (reqenv.getenv("CLAUDE_CODE_DISABLE_CRON") or "").strip().lower() in _TRUTHY_ENV or any(
+        fnmatchcase("CronCreate", pattern) for pattern in evt.disallowed_tools
+    )
+
+
 def _commitment_line(row: Mapping[str, str]) -> str:
     head = f"{row['key']} [{row.get('status') or 'open'}] {row.get('item', '')}".rstrip()
     parts = [head, *(f"{label}{row[name]}" for name, label in COMMITMENT_FIELDS if row.get(name))]
@@ -1095,6 +1123,7 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
             pattern=(
                 r"(?s)Record a commitment: ccn ledger row set --session .*\n"
                 r"Close one once its check passes: .*\n"
+                r"Mark one waiting on the owner: ccn ledger row set --session --key <slug> --field status=owner\n"
                 r"ship \[open\] ship the fix \| words: Dec 5 10:00 UTC: ship it \| owner: lane-a \| done when: PR merged\n\n"
                 r"new2222 2026-12-05 04:00 PST "
                 + "A" * 200
@@ -1214,3 +1243,81 @@ def steer_session_commitments(evt: SessionStartEvent) -> HookResult | None:
     if evt.source == "compact" or evt.is_subagent or reqenv.getenv("HOOKS_CCN_LEDGER_NOTE") == "off":
         return None
     return evt.warn(COMMITMENT_STEERING, _fence(COMMITMENT_COMMANDS))
+
+
+_OPEN_COMMITMENT_COMMANDS = {
+    "cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]),
+    "cc-notes ledger show": json.dumps(
+        {
+            "rows": [
+                {"key": "dashboard", "fields": {"item": "ship dashboard fix", "owner": "lane-meta", "done": "installed"}},
+                {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                {"key": "old-task", "fields": {"item": "finished task", "status": "done"}},
+            ]
+        }
+    ),
+}
+_OWNER_ONLY_COMMANDS = {
+    "cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]),
+    "cc-notes ledger show": json.dumps(
+        {
+            "rows": [
+                {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                {"key": "old-task", "fields": {"item": "finished task", "status": "done"}},
+                {"key": "abandoned", "fields": {"item": "dropped task", "status": "dropped"}},
+            ]
+        }
+    ),
+}
+_RECURRING_CRON = [{"id": "c1", "schedule": "*/15 * * * *", "recurring": True, "prompt": "check branches and CI"}]
+_ONESHOT_CRON = [{"id": "c2", "schedule": "0 12 * * *", "recurring": False, "prompt": "one-shot ping"}]
+
+
+@on(
+    Event.Stop,
+    skip_if=[FromSubagent()],
+    tests={
+        Input(commands=_OPEN_COMMITMENT_COMMANDS): Block(
+            pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"
+        ),
+        Input(
+            session_crons=[],
+            background_tasks=[{"id": "t1", "type": "shell", "status": "running", "description": "other watch"}],
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"CronCreate"),
+        Input(session_crons=_ONESHOT_CRON, commands=_OPEN_COMMITMENT_COMMANDS): Block(pattern=r"CronCreate"),
+        Input(session_crons=_RECURRING_CRON, commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(commands=_OWNER_ONLY_COMMANDS): Allow(),
+        Input(agent_id="lane-1", commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}, commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(permission_mode="plan", commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(
+            permission_mode="default",
+            transcript=[T.assistant(T.tool("EnterPlanMode"))],
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
+        Input(commands={"cc-notes ledger list": (1, "not a git repository")}): Allow(),
+        Input(disallowed_tools=("CronCreate",), commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(disallowed_tools=("Cron*",), commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(env={"CLAUDE_CODE_DISABLE_CRON": "1"}, commands=_OPEN_COMMITMENT_COMMANDS): Allow(),
+        Input(
+            disallowed_tools=("mcp__*",),
+            env={"CLAUDE_CODE_DISABLE_CRON": "0"},
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
+    },
+)
+def require_commitment_wake(evt: StopEvent) -> HookResult | None:
+    if (
+        evt.permission_mode == "plan"
+        or reqenv.is_headless()
+        or any(cron.recurring for cron in evt.session_crons)
+        or _cron_unavailable(evt)
+    ):
+        return None
+    if not (rows := _session_commitments(evt)):
+        return None
+    if not (open_rows := [row for row in rows if _needs_wake(row)]):
+        return None
+    body = _fence([COMMITMENT_CLOSE, COMMITMENT_OWNER, *(_commitment_line(row) for row in open_rows)])
+    return evt.block(f"{WAKE_BLOCK}\n{body}")

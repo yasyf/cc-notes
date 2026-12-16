@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["capt-hook==12.122.16", "pydantic>=2"]
+# dependencies = ["capt-hook==12.122.19", "pydantic>=2"]
 # ///
 """Direct unit tests for the cc-notes capt-hook pack's pure helpers and handlers.
 
@@ -184,6 +184,7 @@ from hooks.redirect import (
 from hooks.compact import (
     COMPACT_RESTORE_HEADER,
     COMMITMENT_COMMANDS,
+    COMMITMENT_OWNER,
     CompactResume,
     MAX_ENTRIES,
     OwnerOrderRestore,
@@ -203,6 +204,7 @@ from hooks.compact import (
     continue_compact_restore,
     mark_pending_compact_restore,
     record_touched_entities,
+    require_commitment_wake,
     restore_after_compact,
     restore_after_precompact,
     select_compact_owner_orders,
@@ -220,11 +222,11 @@ from hooks.relay import (
 from cc_transcript.command import parse_command_line
 import hooks.bootstrap as bootstrap
 from hooks.bootstrap import ensure_cc_notes_binary
-from captain_hook import HarnessOrigin
+from captain_hook import FromSubagent, HarnessOrigin, Input, T
 from captain_hook.cmd import Cmd
 from captain_hook.conditions import check_condition
 from captain_hook.dispatch import format_output
-from captain_hook.testing.helpers import fixture_session, mock_event, mock_session_start_event, mock_tool_event
+from captain_hook.testing.helpers import fixture_session, input_to_event, mock_event, mock_session_start_event, mock_tool_event, stubbed_commands
 from captain_hook.types import Action, Event
 from captain_hook.util import reqenv
 from captain_hook.util.paths import resolve_plugin_data_dir
@@ -3183,6 +3185,7 @@ def test_pack_loads_under_discover_pack() -> None:
         "ensure_cc_notes_binary",
         "stage_chat_orders",
         "record_chat_orders",
+        "require_commitment_wake",
     }
     missing = expected - names
     check("discover_pack: every cc-notes handler registered", not missing, f"missing handlers: {sorted(missing)}; got={sorted(names)}")
@@ -8667,7 +8670,7 @@ def test_compact_restore_parts_drain_on_prompt_and_tool_use(monkeypatch, tmp_pat
 def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:
     """A fresh or resumed root session is told the one call that records a commitment; a compaction or a subagent is not."""
     startup = steer_session_commitments(mock_event("SessionStart", source="startup", session_dir=tmp_path))
-    check("steer: startup names the call", startup is not None and COMMITMENT_COMMANDS[0] in startup.message, repr(startup))
+    check("steer: startup names the call", startup is not None and COMMITMENT_COMMANDS[0] in startup.message and COMMITMENT_OWNER in startup.message, repr(startup))
     check("steer: compaction is the restore's job", steer_session_commitments(mock_event("SessionStart", source="compact", session_dir=tmp_path)) is None)
     check("steer: a subagent is not told", steer_session_commitments(mock_session_start_event("startup", agent_id="lane-1", session_dir=tmp_path)) is None)
     for label, env, want_warn in [
@@ -8681,6 +8684,108 @@ def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:
             res = steer_session_commitments(mock_event("SessionStart", source="startup", session_dir=tmp_path))
         ok = (res is not None and COMMITMENT_COMMANDS[0] in res.message) if want_warn else res is None
         check(f"steer HOOKS_CCN_LEDGER_NOTE {label}", ok, repr(res))
+
+
+def test_require_commitment_wake(tmp_path) -> None:
+    open_cmds = {
+        "cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]),
+        "cc-notes ledger show": json.dumps(
+            {
+                "rows": [
+                    {"key": "dashboard", "fields": {"item": "ship dashboard fix", "owner": "lane-meta", "done": "installed"}},
+                    {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                ]
+            }
+        ),
+    }
+    owner_only_cmds = {
+        "cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]),
+        "cc-notes ledger show": json.dumps(
+            {
+                "rows": [
+                    {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": " Owner "}},
+                    {"key": "old-task", "fields": {"item": "finished", "status": "DONE"}},
+                    {"key": "abandoned", "fields": {"item": "dropped", "status": "dropped"}},
+                ]
+            }
+        ),
+    }
+    recurring = [{"id": "c1", "schedule": "*/15 * * * *", "recurring": True, "prompt": "check branches and CI"}]
+    oneshot = [{"id": "c2", "schedule": "0 12 * * *", "recurring": False, "prompt": "one-shot ping"}]
+    bg_tasks = [{"id": "t1", "type": "shell", "status": "running", "description": "other watch"}]
+
+    def run_stop(inp: Input, *, env: dict[str, str] | None = None) -> object:
+        evt = input_to_event(Event.Stop, inp)
+        overrides = reqenv.RequestOverrides(env=env or {}, cwd=str(tmp_path), client_ppid=0, session_id=evt.session_id)
+        with reqenv.use_request(overrides), stubbed_commands(inp.commands):
+            if check_condition(FromSubagent(), evt):
+                return None
+            return require_commitment_wake(evt)
+
+    blocked = run_stop(Input(commands=open_cmds))
+    check(
+        "commitment wake: open row with no cron blocks",
+        blocked is not None
+        and blocked.action is Action.block
+        and "CronCreate" in blocked.message
+        and "status=owner" in blocked.message
+        and "dashboard [open] ship dashboard fix" in blocked.message,
+        repr(blocked),
+    )
+
+    bg_blocked = run_stop(Input(session_crons=[], background_tasks=bg_tasks, commands=open_cmds))
+    check("commitment wake: background task does not satisfy wake", bg_blocked is not None and bg_blocked.action is Action.block, repr(bg_blocked))
+
+    oneshot_blocked = run_stop(Input(session_crons=oneshot, commands=open_cmds))
+    check("commitment wake: one-shot cron does not satisfy wake", oneshot_blocked is not None and oneshot_blocked.action is Action.block, repr(oneshot_blocked))
+
+    check("commitment wake: recurring cron passes without shelling out", run_stop(Input(session_crons=recurring)) is None)
+    check("commitment wake: only owner/done/dropped rows pass", run_stop(Input(commands=owner_only_cmds)) is None)
+    check("commitment wake: empty ledger passes", run_stop(Input(commands={"cc-notes ledger list": "[]"})) is None)
+    check("commitment wake: unreadable ledger list passes", run_stop(Input(commands={"cc-notes ledger list": (1, "not a git repo")})) is None)
+    check(
+        "commitment wake: unreadable ledger show passes",
+        run_stop(Input(commands={"cc-notes ledger list": json.dumps([{"id": "led7777dddd"}]), "cc-notes ledger show": (1, "missing")})) is None,
+    )
+    check("commitment wake: subagent passes", run_stop(Input(agent_id="lane-1", commands=open_cmds)) is None)
+    check("commitment wake: plan mode passes", run_stop(Input(permission_mode="plan", commands=open_cmds)) is None)
+    left_plan_blocked = run_stop(
+        Input(permission_mode="default", transcript=[T.assistant(T.tool("EnterPlanMode"))], commands=open_cmds)
+    )
+    check(
+        "commitment wake: normal mode blocks despite unmatched historical EnterPlanMode",
+        left_plan_blocked is not None
+        and left_plan_blocked.action is Action.block
+        and "CronCreate" in left_plan_blocked.message,
+        repr(left_plan_blocked),
+    )
+    check("commitment wake: headless run passes", run_stop(Input(commands=open_cmds), env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}) is None)
+
+    check(
+        "commitment wake: CronCreate disallowed passes",
+        run_stop(Input(disallowed_tools=("CronCreate",), commands=open_cmds)) is None,
+    )
+    check(
+        "commitment wake: glob-matched CronCreate disallowed passes",
+        run_stop(Input(disallowed_tools=("Cron*",), commands=open_cmds)) is None,
+    )
+    check(
+        "commitment wake: CLAUDE_CODE_DISABLE_CRON passes",
+        run_stop(Input(commands=open_cmds), env={"CLAUDE_CODE_DISABLE_CRON": "1"}) is None,
+    )
+    cron_available_blocked = run_stop(
+        Input(disallowed_tools=("mcp__*",), commands=open_cmds),
+        env={"CLAUDE_CODE_DISABLE_CRON": "0"},
+    )
+    check(
+        "commitment wake: session with cron available still blocks",
+        cron_available_blocked is not None
+        and cron_available_blocked.action is Action.block
+        and "CronCreate" in cron_available_blocked.message
+        and "status=owner" in cron_available_blocked.message
+        and "dashboard [open] ship dashboard fix" in cron_available_blocked.message,
+        repr(cron_available_blocked),
+    )
 
 
 def test_relay_cat_substitution_and_heredoc(tmp_path) -> None:
