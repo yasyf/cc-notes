@@ -7,10 +7,11 @@ enabled in a repo by `cc-notes hooks install`, and the Claude Code plugin's own
 same-named `packs.toml` pin takes precedence over the attached copy, so a repo
 carrying both never double-loads the pack.
 
-These are **nudges plus allow-only approvers** — no hook ever blocks or
-rewrites a tool call. The nudges only warn; the approvers in `approval.py`
-answer a would-be permission dialog with *allow* for cc-notes' own surface and
-stay silent on everything else.
+These are **nudges, allow-only approvers, and one root Stop guard**. No hook
+blocks or rewrites a tool call. The nudges warn, the approvers in `approval.py`
+answer a permission dialog with *allow* for cc-notes' own surface and stay
+silent on everything else, and `require_commitment_wake` blocks `Stop` in a root
+session while open commitment rows have no recurring wake.
 
 ## What the hooks teach
 
@@ -391,8 +392,8 @@ When `SessionStart` fires with source `compact` — or on the next `PostToolUse`
 `UserPromptSubmit` prompt when a harness omits or skips `SessionStart`, and on `UserPromptSubmit`
 when Claude Code flushes the compact summary after `SessionStart`, the summary snapshot read is
 incomplete, or `SessionStart` fires before the async `PreCompact` selection finishes — one ordered
-synchronous restore emits a fenced block containing: (1) for the root agent, the two
-commands that record and close a session commitment, then every open row of the session's
+synchronous restore emits a fenced block containing: (1) for the root agent, the three
+commands that record, close, or mark a session commitment `status=owner`, then every open row of the session's
 commitments ledger (labelled `session:<session id>`, written with `ccn ledger row set --session`) as
 `<key> [<status>] <item> | words: … | owner: … | done when: …`, where a row whose status is not
 `done` or `dropped` is open, (2) every `from:owner` answer recorded in `SessionAnswers` for that
@@ -412,8 +413,10 @@ file and shows the model only a 2 KB preview, so a restore longer than 6,000 byt
 numbered parts, the first at the restore and one more on each following `UserPromptSubmit` or
 `PostToolUse` until all have arrived. Neither synchronous restore calls a model.
 
-A root session's `SessionStart` (any source but `compact`, unless `HOOKS_CCN_LEDGER_NOTE=off`) also tells the model the one call that
-records a commitment, so every promise or delegation it makes lands in the ledger the restore reads.
+A root session's `SessionStart` (any source but `compact`, unless `HOOKS_CCN_LEDGER_NOTE=off`) also tells the model the calls that
+record, close, or park a commitment, so every promise or delegation it makes lands in the ledger the restore reads.
+
+On `Stop`, `require_commitment_wake` refuses the turn end when the root session's commitments ledger holds any row whose status is not `done`, `dropped`, or `owner` and `evt.session_crons` carries no recurring cron. Background tasks and one-shot crons do not count as a wake. Subagents, headless `claude -p` runs, plan mode, and sessions whose ledger cannot be read pass through. When `CronCreate` is disallowed, the block directs the session to set row status to `done`, `dropped`, or `owner` so it is never trapped.
 
 Claude Code 2.1.289 omits `agent_id` from `SessionStart` and supplies the parent session's
 `transcript_path` even for subagent compactions. Those events resolve to `main`, so a
