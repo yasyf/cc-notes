@@ -2,7 +2,7 @@ module github.com/yasyf/cc-notes
 
 go 1.26.5
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/ebitengine/purego v0.10.1
