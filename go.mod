@@ -12,7 +12,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.6.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.10
-	github.com/yasyf/daemonkit v0.35.2
+	github.com/yasyf/daemonkit v0.39.1
 	github.com/yasyf/fusekit v1.21.0
 	go.etcd.io/bbolt v1.5.0
 	golang.org/x/mod v0.41.0
