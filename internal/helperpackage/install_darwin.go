@@ -11,20 +11,25 @@ import (
 	"path/filepath"
 
 	"github.com/yasyf/cc-notes/internal/helperclient"
+	"github.com/yasyf/daemonkit/bundle"
 )
 
 const packagedDirectory = "libexec"
 
 type operations struct {
-	packagedPath  func() (string, error)
-	installedPath func() (string, error)
-	apply         func(context.Context, string) error
-	uninstall     func(context.Context) error
+	packagedPath     func() (string, error)
+	installedPath    func() (string, error)
+	installedVersion func(string) (string, error)
+	marketingVersion func() (string, error)
+	apply            func(context.Context, string) error
+	uninstall        func(context.Context) error
 }
 
 var defaultOperations = operations{
-	packagedPath:  PackagedPath,
-	installedPath: helperclient.InstalledPath,
+	packagedPath:     PackagedPath,
+	installedPath:    helperclient.InstalledPath,
+	installedVersion: bundle.ShortVersion,
+	marketingVersion: helperclient.MarketingVersion,
 	apply: func(ctx context.Context, source string) error {
 		return invokeAt(ctx, source, helperclient.VerbPackageInstall)
 	},
@@ -71,6 +76,29 @@ func install(ctx context.Context, ops operations) error {
 		return err
 	}
 	return ops.apply(ctx, source)
+}
+
+// EnsureCurrent installs the delivered helper unless the installed one already carries this release's version.
+func EnsureCurrent(ctx context.Context) error {
+	return ensureCurrent(ctx, defaultOperations)
+}
+
+func ensureCurrent(ctx context.Context, ops operations) error {
+	target, err := ops.installedPath()
+	if err != nil {
+		return err
+	}
+	want, err := ops.marketingVersion()
+	if err != nil {
+		return err
+	}
+	switch have, err := ops.installedVersion(target); {
+	case err == nil && have == want:
+		return nil
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("cc-notes package: read installed helper version: %w", err)
+	}
+	return install(ctx, ops)
 }
 
 // Uninstall removes the controller-sealed installed helper through daemonkit.
