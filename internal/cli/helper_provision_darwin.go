@@ -15,6 +15,9 @@ func provisionRepositoryPlatform(ctx context.Context, root string) error {
 }
 
 func installServicePlatform(ctx context.Context) error {
+	if err := helperpackage.EnsureCurrent(ctx); err != nil {
+		return err
+	}
 	if err := helperpackage.Invoke(ctx, helperclient.VerbServiceInstall); err != nil {
 		return err
 	}

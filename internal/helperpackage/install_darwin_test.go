@@ -98,3 +98,38 @@ func TestUninstallDelegatesToDaemonkit(t *testing.T) {
 		t.Fatalf("uninstall calls = %d, want 1", calls)
 	}
 }
+
+func TestEnsureCurrentInstallsOnlyWhenInstalledVersionDiffers(t *testing.T) {
+	for name, test := range map[string]struct {
+		installed func(string) (string, error)
+		wantApply bool
+	}{
+		"older":   {func(string) (string, error) { return "0.82.24", nil }, true},
+		"missing": {func(string) (string, error) { return "", os.ErrNotExist }, true},
+		"same":    {func(string) (string, error) { return "0.82.26", nil }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			applied := false
+			ops := operations{
+				packagedPath:     func() (string, error) { return filepath.Join(root, "libexec", "CCNotesHelper.app"), nil },
+				installedPath:    func() (string, error) { return filepath.Join(root, "Applications", "CCNotesHelper.app"), nil },
+				installedVersion: test.installed,
+				marketingVersion: func() (string, error) { return "0.82.26", nil },
+				apply: func(context.Context, string) error {
+					applied = true
+					return nil
+				},
+			}
+			if err := ensureCurrent(t.Context(), ops); err != nil {
+				t.Fatal(err)
+			}
+			if applied != test.wantApply {
+				t.Fatalf("applied = %v, want %v", applied, test.wantApply)
+			}
+		})
+	}
+}
