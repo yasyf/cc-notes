@@ -20,6 +20,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/internal/version"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -60,6 +61,7 @@ type relevantInputs struct {
 	variant   string
 	gitDir    string
 	commonDir string
+	callCwd   string
 	start     time.Time
 	cwd       gitCwd
 
@@ -102,6 +104,7 @@ func (c *Client) relevantInputs(ctx context.Context, p string, filter RelevantFi
 		return nil, err
 	}
 	c.s.EnsureCaches()
+	callCwd, _ := store.Workdir(ctx)
 	in := &relevantInputs{
 		client:    c,
 		path:      p,
@@ -109,6 +112,7 @@ func (c *Client) relevantInputs(ctx context.Context, p string, filter RelevantFi
 		variant:   variant,
 		gitDir:    c.s.GitDir(),
 		commonDir: c.s.CommonDir(),
+		callCwd:   callCwd,
 		start:     time.Now(),
 		watched:   make(map[string]fileStamp),
 		guarded:   make(map[string]fileStamp),
@@ -189,10 +193,14 @@ func (in *relevantInputs) resolve(s fileStamp) (string, bool) {
 	// appeared since the stamp can vanish again before close.
 	path := s.Path
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			in.revalidate = true
-			return "", false
+		cwd := in.callCwd
+		if cwd == "" {
+			var err error
+			cwd, err = os.Getwd()
+			if err != nil {
+				in.revalidate = true
+				return "", false
+			}
 		}
 		path = joinPath(cwd, path)
 	}

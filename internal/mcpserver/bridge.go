@@ -11,7 +11,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -21,28 +23,73 @@ import (
 	"github.com/yasyf/cc-notes/internal/store"
 )
 
-// bridge runs argv against a fresh cobra root and maps stdout/stderr/error into
-// an MCP tool result. The CLI seams are injected so this package never imports
-// internal/cli (which imports this one to register the mcp command).
+type toolRunError struct {
+	label   string
+	message string
+	hint    string
+	err     error
+}
+
+func (e *toolRunError) Error() string {
+	text := fmt.Sprintf("%s: %s", e.label, e.message)
+	if e.hint != "" {
+		text += "\n" + e.hint
+	}
+	return text
+}
+
+func (e *toolRunError) Unwrap() error { return e.err }
+
 type bridge struct {
 	newRoot func() *cobra.Command
 	label   func(error) string
 	message func(error) string
 	hint    func(error) string
 
-	retained  *store.Retained
-	successor func() string
+	retained    *store.Retained
+	retainedFor func(context.Context, string) (*store.Retained, func())
+	successor   func() string
 }
 
-// run executes argv in-process and returns the tool result: stdout (the JSON
-// DTO) with any stderr notices appended, or a `<label>: <message>` error — plus
-// the error's hint line, so a caller sees the same way forward the CLI prints —
-// that the SDK renders as an error result. It never touches os.Stdout — the stdio
-// protocol owns it — and pins stdin to empty so no command blocks on the
-// protocol's own stdin. A call that names its repository runs with --repo,
-// which the CLI resolves ahead of the retained store.
+type lineProgressWriter struct {
+	buf     *bytes.Buffer
+	pending []byte
+	emit    ProgressFunc
+}
+
+func (w *lineProgressWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	w.pending = append(w.pending, p[:n]...)
+	for {
+		idx := bytes.IndexByte(w.pending, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(w.pending[:idx]))
+		w.pending = w.pending[idx+1:]
+		if line != "" {
+			w.emit(Progress{
+				Message: line,
+				Content: []ContentBlock{{Type: "text", Text: line}},
+			})
+		}
+	}
+	return n, err
+}
+
+func (w *lineProgressWriter) Flush() {
+	if line := strings.TrimSpace(string(w.pending)); line != "" {
+		w.emit(Progress{
+			Message: line,
+			Content: []ContentBlock{{Type: "text", Text: line}},
+		})
+	}
+	w.pending = nil
+}
+
 func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, any, error) {
-	if repo, ok := repoFrom(ctx); ok {
+	repo, hasRepo := repoFrom(ctx)
+	if hasRepo {
 		argv = append([]string{"--repo=" + repo}, argv...)
 	}
 	if b.successor != nil {
@@ -50,34 +97,71 @@ func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, 
 			return runInstalled(ctx, installed, argv)
 		}
 	}
-	if b.retained != nil {
+	if b.retainedFor != nil {
+		if targetDir := effectiveRepoDir(ctx, repo); targetDir != "" {
+			if r, release := b.retainedFor(ctx, targetDir); r != nil {
+				defer release()
+				ctx = store.WithRetained(ctx, r)
+			}
+		}
+	} else if b.retained != nil {
 		ctx = store.WithRetained(ctx, b.retained)
 	}
 	ctx, scope := store.WithScope(ctx)
 	defer func() { _ = scope.Close() }()
 	root := b.newRoot()
 	var out, errBuf bytes.Buffer
+	var errWriter io.Writer = &errBuf
+	var progressWriter *lineProgressWriter
+	if fn, ok := progressFrom(ctx); ok {
+		progressWriter = &lineProgressWriter{buf: &errBuf, emit: fn}
+		errWriter = progressWriter
+	}
 	root.SetOut(&out)
-	root.SetErr(&errBuf)
+	root.SetErr(errWriter)
 	root.SetIn(bytes.NewReader(nil))
 	root.SetArgs(argv)
-	if err := root.ExecuteContext(ctx); err != nil {
-		text := fmt.Sprintf("%s: %s", b.label(err), b.message(err))
-		if hint := b.hint(err); hint != "" {
-			text += "\n" + hint
+	err := root.ExecuteContext(ctx)
+	if progressWriter != nil {
+		progressWriter.Flush()
+	}
+	if err != nil {
+		return nil, nil, &toolRunError{
+			label:   b.label(err),
+			message: b.message(err),
+			hint:    b.hint(err),
+			err:     err,
 		}
-		return nil, nil, errors.New(text)
 	}
 	return toolResult(out.String(), errBuf.String()), nil, nil
 }
 
+func effectiveRepoDir(ctx context.Context, repo string) string {
+	wd, hasWD := store.Workdir(ctx)
+	target := repo
+	if target == "" {
+		if hasWD {
+			target, _ = store.LookupCallEnv(ctx, "CCN_REPO")
+		} else {
+			target, _ = store.LookupEnv(ctx, "CCN_REPO")
+		}
+	}
+	if target == "" {
+		return wd
+	}
+	if !filepath.IsAbs(target) && hasWD {
+		return filepath.Join(wd, target)
+	}
+	return target
+}
+
 func runInstalled(ctx context.Context, installed string, argv []string) (*mcp.CallToolResult, any, error) {
-	//nolint:gosec // G204: installed is the binary this server's own argv[0] resolves to, and argv is a tool's CLI argv.
-	cmd := exec.CommandContext(ctx, installed, argv...)
+	cmd := exec.CommandContext(ctx, installed, argv...) //nolint:gosec
 	var out, errBuf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	var exit *exec.ExitError
-	switch err := cmd.Run(); {
+	err := cmd.Run()
+	switch {
 	case errors.As(err, &exit):
 		return nil, nil, errors.New(strings.TrimSpace(errBuf.String()))
 	case err != nil:

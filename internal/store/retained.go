@@ -180,8 +180,10 @@ func (r *Retained) Close() error {
 	return nil
 }
 
-// WithRetained returns ctx carrying r: commands run under it take their store
-// from r instead of opening the repository themselves.
+func (r *Retained) Dir() string {
+	return r.dir
+}
+
 func WithRetained(ctx context.Context, r *Retained) context.Context {
 	return context.WithValue(ctx, retainedKey{}, r)
 }

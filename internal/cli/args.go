@@ -58,8 +58,7 @@ func flagText(cmd *cobra.Command, name, value string) (string, error) {
 	if path == "-" {
 		return bodyArg(cmd, path)
 	}
-	//nolint:gosec // G304: path is the operator-supplied --*-file argument; reading it is the intended behavior.
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(resolveWorkdirPath(cmd.Context(), path)) //nolint:gosec
 	if err != nil {
 		return "", fmt.Errorf("read --%s-file %s: %w", name, path, err)
 	}

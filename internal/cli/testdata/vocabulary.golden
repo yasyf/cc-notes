@@ -2225,6 +2225,17 @@ command: cc-notes search
   inherited:
     --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
 
+command: cc-notes serve
+  use: serve
+  aliases: -
+  short: Run the long-lived cc-notes tool protocol daemon over a Unix socket
+  hidden: false
+  flags:
+    --socket shorthand=none type=string default="" usage="Unix domain socket path (default: <tools-dir>/cc-notes.sock)"
+    --tools-dir shorthand=none type=string default="" usage="agent-core tools discovery directory (default: $AGENT_CORE_TOOLS_DIR or ~/.local/state/agent-core/tools)"
+  inherited:
+    --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
+
 command: cc-notes service
   use: service
   aliases: -

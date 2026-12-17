@@ -350,25 +350,29 @@ func (s *Store) Actor(ctx context.Context) (model.Actor, error) {
 }
 
 func (s *Store) actor(ctx context.Context) (name, email string, err error) {
-	if value, ok := os.LookupEnv(actorEnv); ok {
+	if value, ok := LookupEnv(ctx, actorEnv); ok {
 		return parseActor(value)
 	}
 	return s.Git.AuthorIdent(ctx)
 }
 
-// Session is the agent session id each write stamps, resolved from the
-// environment in the order sessionEnv documents, or "" when none resolves.
 func Session(ctx context.Context) string {
+	if value, ok := LookupCallEnv(ctx, sessionEnv); ok {
+		return value
+	}
+	if value, ok := SessionOverride(ctx); ok {
+		return value
+	}
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
-	if value := os.Getenv(grokSessionEnv); value != "" {
+	if value, ok := LookupEnv(ctx, grokSessionEnv); ok && value != "" {
 		return value
 	}
-	if value := os.Getenv(claudeSessionEnv); value != "" {
+	if value, ok := LookupEnv(ctx, claudeSessionEnv); ok && value != "" {
 		return value
 	}
-	if sock, ok := os.LookupEnv(cursorAgentSocketEnv); ok {
+	if sock, ok := LookupEnv(ctx, cursorAgentSocketEnv); ok {
 		if sock == "" {
 			return ""
 		}

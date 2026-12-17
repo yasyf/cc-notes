@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yasyf/cc-notes/internal/render"
+	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/model"
 	"github.com/yasyf/cc-notes/notes"
 )
@@ -155,13 +155,12 @@ the address holds whatever --limit or ordering the listing used.`,
 	return cmd
 }
 
-// resolvePapercutModel resolves the entry's model identity: the --model flag
-// verbatim when set, else the trimmed CC_NOTES_MODEL environment variable.
 func resolvePapercutModel(cmd *cobra.Command, flag string) string {
 	if cmd.Flags().Changed("model") {
 		return flag
 	}
-	return strings.TrimSpace(os.Getenv("CC_NOTES_MODEL"))
+	val, _ := store.LookupEnv(cmd.Context(), "CC_NOTES_MODEL")
+	return strings.TrimSpace(val)
 }
 
 // findOrCreatePapercutLog returns the canonical papercut journal, creating it
