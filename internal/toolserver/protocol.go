@@ -9,12 +9,15 @@ import (
 )
 
 const (
-	ProtocolVersion           = 1
-	DefaultMaxFrameBytes      = 32 << 20
-	DefaultControlFrameBytes  = 64 << 10
-	DefaultProgressFrameBytes = 1 << 20
-	DefaultTimeoutMS          = 120_000
-	MaxSunPathBytes           = 103
+	// DefaultTimeoutMS is the default per-call execution timeout in milliseconds.
+	DefaultTimeoutMS = 120_000
+	// MaxSunPathBytes is the maximum Unix domain socket path length portable across Darwin and Linux.
+	MaxSunPathBytes = 103
+
+	protocolVersion           = 1
+	defaultMaxFrameBytes      = 32 << 20
+	defaultControlFrameBytes  = 64 << 10
+	defaultProgressFrameBytes = 1 << 20
 )
 
 type envelope struct {
@@ -23,7 +26,7 @@ type envelope struct {
 	ID   string `json:"id"`
 }
 
-type HelloClient struct {
+type helloClient struct {
 	Name      string `json:"name"`
 	Version   string `json:"version"`
 	Harness   string `json:"harness,omitempty"`
@@ -31,17 +34,17 @@ type HelloClient struct {
 	PID       int    `json:"pid"`
 }
 
-type HelloRequest struct {
+type helloRequest struct {
 	V            int         `json:"v"`
 	Type         string      `json:"type"`
 	ID           string      `json:"id"`
 	MinV         int         `json:"min_v"`
 	MaxV         int         `json:"max_v"`
-	Client       HelloClient `json:"client"`
+	Client       helloClient `json:"client"`
 	Capabilities []string    `json:"capabilities,omitempty"`
 }
 
-type HelloServer struct {
+type helloServer struct {
 	Name         string `json:"name"`
 	Version      string `json:"version"`
 	PID          int    `json:"pid"`
@@ -49,28 +52,28 @@ type HelloServer struct {
 	Instructions string `json:"instructions,omitempty"`
 }
 
-type HelloLimits struct {
+type helloLimits struct {
 	MaxFrameBytes    int `json:"max_frame_bytes,omitempty"`
 	DefaultTimeoutMS int `json:"default_timeout_ms,omitempty"`
 }
 
-type HelloOK struct {
+type helloOK struct {
 	V            int          `json:"v"`
 	Type         string       `json:"type"`
 	ID           string       `json:"id"`
 	SelectedV    int          `json:"selected_v"`
-	Server       HelloServer  `json:"server"`
+	Server       helloServer  `json:"server"`
 	Capabilities []string     `json:"capabilities,omitempty"`
-	Limits       *HelloLimits `json:"limits,omitempty"`
+	Limits       *helloLimits `json:"limits,omitempty"`
 }
 
-type HealthPing struct {
+type healthPing struct {
 	V    int    `json:"v"`
 	Type string `json:"type"`
 	ID   string `json:"id"`
 }
 
-type HealthOK struct {
+type healthOK struct {
 	V        int    `json:"v"`
 	Type     string `json:"type"`
 	ID       string `json:"id"`
@@ -79,7 +82,7 @@ type HealthOK struct {
 	UptimeMS int64  `json:"uptime_ms"`
 }
 
-type ToolsListRequest struct {
+type toolsListRequest struct {
 	V         int    `json:"v"`
 	Type      string `json:"type"`
 	ID        string `json:"id"`
@@ -87,6 +90,7 @@ type ToolsListRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 }
 
+// ToolNamespace describes the tool server's namespace metadata advertised in tools.list.ok.
 type ToolNamespace struct {
 	Name         string   `json:"name"`
 	Aliases      []string `json:"aliases,omitempty"`
@@ -94,6 +98,7 @@ type ToolNamespace struct {
 	Instructions string   `json:"instructions,omitempty"`
 }
 
+// ToolDescriptor describes one tool's schema, annotations, and exposure metadata in tools.list.ok.
 type ToolDescriptor struct {
 	Name             string                     `json:"name"`
 	Label            string                     `json:"label,omitempty"`
@@ -109,6 +114,7 @@ type ToolDescriptor struct {
 	Meta             map[string]any             `json:"meta,omitempty"`
 }
 
+// ToolsListOK is the wire response payload for a tools.list request.
 type ToolsListOK struct {
 	V         int              `json:"v"`
 	Type      string           `json:"type"`
@@ -117,7 +123,7 @@ type ToolsListOK struct {
 	Tools     []ToolDescriptor `json:"tools"`
 }
 
-type ToolCallContext struct {
+type toolCallContext struct {
 	Harness        string            `json:"harness"`
 	SessionID      string            `json:"session_id"`
 	CWD            string            `json:"cwd"`
@@ -128,16 +134,16 @@ type ToolCallContext struct {
 	StreamProgress *bool             `json:"stream_progress,omitempty"`
 }
 
-type ToolsCallRequest struct {
+type toolsCallRequest struct {
 	V         int             `json:"v"`
 	Type      string          `json:"type"`
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
-	Context   ToolCallContext `json:"context"`
+	Context   toolCallContext `json:"context"`
 }
 
-type ToolsProgress struct {
+type toolsProgress struct {
 	V        int                      `json:"v"`
 	Type     string                   `json:"type"`
 	ID       string                   `json:"id"`
@@ -149,7 +155,7 @@ type ToolsProgress struct {
 	Details  any                      `json:"details,omitempty"`
 }
 
-type ToolsResult struct {
+type toolsResult struct {
 	V                 int                      `json:"v"`
 	Type              string                   `json:"type"`
 	ID                string                   `json:"id"`
@@ -162,20 +168,20 @@ type ToolsResult struct {
 	ElapsedMS         float64                  `json:"elapsed_ms"`
 }
 
-type ToolsCancel struct {
+type toolsCancel struct {
 	V        int    `json:"v"`
 	Type     string `json:"type"`
 	TargetID string `json:"target_id"`
 	Reason   string `json:"reason,omitempty"`
 }
 
-type ToolsChanged struct {
+type toolsChanged struct {
 	V      int    `json:"v"`
 	Type   string `json:"type"`
 	Reason string `json:"reason,omitempty"`
 }
 
-type ProtocolError struct {
+type protocolError struct {
 	V         int            `json:"v"`
 	Type      string         `json:"type"`
 	ID        string         `json:"id,omitempty"`
@@ -185,6 +191,7 @@ type ProtocolError struct {
 	Details   map[string]any `json:"details,omitempty"`
 }
 
+// PointerFile is the JSON discovery file written when a socket path must be shortened to fit sun_path.
 type PointerFile struct {
 	V       int    `json:"v"`
 	Name    string `json:"name"`

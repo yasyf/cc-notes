@@ -180,10 +180,12 @@ func (r *Retained) Close() error {
 	return nil
 }
 
+// Dir returns the directory this retained store owner was opened for.
 func (r *Retained) Dir() string {
 	return r.dir
 }
 
+// WithRetained attaches r to ctx so operations can borrow its retained store.
 func WithRetained(ctx context.Context, r *Retained) context.Context {
 	return context.WithValue(ctx, retainedKey{}, r)
 }

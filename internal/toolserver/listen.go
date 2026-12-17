@@ -13,8 +13,10 @@ import (
 	"time"
 )
 
+// ToolsDirEnv names the environment variable overriding the agent-core tools discovery directory.
 const ToolsDirEnv = "AGENT_CORE_TOOLS_DIR"
 
+// ListenOptions configures Unix domain socket binding and optional pointer file publication.
 type ListenOptions struct {
 	Name         string
 	Version      string
@@ -23,12 +25,14 @@ type ListenOptions struct {
 	WritePointer bool
 }
 
+// Listener wraps a bound Unix domain socket listener with its socket and pointer file paths.
 type Listener struct {
 	net.Listener
 	SocketPath  string
 	PointerPath string
 }
 
+// Listen binds a private Unix domain socket for the tool daemon and optionally publishes a pointer file.
 func Listen(opts ListenOptions) (*Listener, error) {
 	name := opts.Name
 	if name == "" {
@@ -89,7 +93,7 @@ func Listen(opts ListenOptions) (*Listener, error) {
 	}
 	if pointerPath != "" {
 		if err := writePointer(pointerPath, PointerFile{
-			V:       ProtocolVersion,
+			V:       protocolVersion,
 			Name:    name,
 			Socket:  socketPath,
 			PID:     os.Getpid(),
@@ -107,6 +111,7 @@ func Listen(opts ListenOptions) (*Listener, error) {
 	}, nil
 }
 
+// Close stops accepting connections and removes the listener's pointer file and socket path.
 func (l *Listener) Close() error {
 	err := l.Listener.Close()
 	if l.PointerPath != "" {
@@ -122,6 +127,7 @@ func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
+	//nolint:gosec // G302: private socket directory requires owner execute permission (0o700) for traversal.
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return fmt.Errorf("chmod %s: %w", dir, err)
 	}
@@ -139,6 +145,7 @@ func clearStaleSocket(path string) error {
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("path %s exists and is not a Unix socket (%s)", path, info.Mode().Type())
 	}
+	//nolint:gosec // G704: probing our own local Unix domain socket path for a live listener.
 	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
 	if err == nil {
 		_ = conn.Close()

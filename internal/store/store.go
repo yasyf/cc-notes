@@ -356,11 +356,12 @@ func (s *Store) actor(ctx context.Context) (name, email string, err error) {
 	return s.Git.AuthorIdent(ctx)
 }
 
+// Session resolves the active session identifier from per-call overrides, environment variables, or the Cursor agent socket.
 func Session(ctx context.Context) string {
 	if value, ok := LookupCallEnv(ctx, sessionEnv); ok {
 		return value
 	}
-	if value, ok := SessionOverride(ctx); ok {
+	if value, ok := sessionOverride(ctx); ok {
 		return value
 	}
 	if value, ok := os.LookupEnv(sessionEnv); ok {
