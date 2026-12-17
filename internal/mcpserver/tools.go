@@ -2,6 +2,7 @@ package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -9,8 +10,9 @@ import (
 )
 
 type toolset struct {
-	srv   *mcp.Server
-	props map[string]toolProps
+	srv     *mcp.Server
+	catalog *Catalog
+	props   map[string]toolProps
 }
 
 type toolProps struct {
@@ -18,9 +20,6 @@ type toolProps struct {
 	required map[string]bool
 }
 
-// repoArg is the property every tool accepts to name the repository a call
-// operates on, the MCP form of the CLI's --repo. A session rooted outside a
-// repository passes it on each call.
 const repoArg = "repo"
 
 func addTool[In, Out any](ts *toolset, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out]) {
@@ -50,8 +49,34 @@ func addTool[In, Out any](ts *toolset, t *mcp.Tool, h mcp.ToolHandlerFor[In, Out
 	}
 	sort.Strings(optional)
 	accepted = append(accepted, optional...)
-	ts.props[t.Name] = toolProps{accepted: accepted, required: required}
-	mcp.AddTool(ts.srv, t, h)
+	props := toolProps{accepted: accepted, required: required}
+	ts.props[t.Name] = props
+	if ts.srv != nil {
+		mcp.AddTool(ts.srv, t, h)
+	}
+	if ts.catalog != nil {
+		ann, mode := annotationsFor(t.Name)
+		ts.catalog.add(catalogEntry{
+			tool: CatalogTool{
+				Name:          t.Name,
+				Description:   t.Description,
+				InputSchema:   schema,
+				Annotations:   ann,
+				ExecutionMode: mode,
+			},
+			props: props,
+			invoke: func(ctx context.Context, strippedArgs json.RawMessage) (*mcp.CallToolResult, error) {
+				var in In
+				if len(strippedArgs) > 0 {
+					if err := json.Unmarshal(strippedArgs, &in); err != nil {
+						return nil, &argUnmarshalError{err: err}
+					}
+				}
+				res, _, err := h(ctx, nil, in)
+				return res, err
+			},
+		})
+	}
 }
 
 // idTool registers a tool that takes only an entity id and runs the sub

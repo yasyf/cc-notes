@@ -29,27 +29,22 @@ type Config struct {
 	// unset, each call opens the repository itself. The caller closes a supplied
 	// retained owner after the server finishes.
 	Store *store.Retained
-	// Successor, when set, names the installed binary each call runs as a
-	// subprocess instead of in-process, or "" while that binary is still the
-	// one the server started as.
+	RetainedFor func(context.Context, string) *store.Retained
 	Successor func() string
 }
 
-// New builds the MCP server with every tool table registered.
 func New(cfg Config) *mcp.Server {
 	srv := mcp.NewServer(
 		&mcp.Implementation{Name: "cc-notes", Version: cfg.Version},
 		&mcp.ServerOptions{Instructions: instructions},
 	)
-	b := &bridge{newRoot: cfg.NewRoot, label: cfg.Label, message: cfg.Message, hint: cfg.Hint, retained: cfg.Store, successor: cfg.Successor}
+	b := &bridge{newRoot: cfg.NewRoot, label: cfg.Label, message: cfg.Message, hint: cfg.Hint, retained: cfg.Store, retainedFor: cfg.RetainedFor, successor: cfg.Successor}
 	ts := &toolset{srv: srv, props: map[string]toolProps{}}
 	registerAll(ts, b)
 	srv.AddReceivingMiddleware(didYouMeanMiddleware(ts.props), repoMiddleware())
 	return srv
 }
 
-// registerAll installs every tool table onto ts, recording each tool's accepted
-// properties for the did-you-mean middleware.
 func registerAll(ts *toolset, b *bridge) {
 	registerRepo(ts, b)
 	registerNote(ts, b)
@@ -61,7 +56,6 @@ func registerAll(ts *toolset, b *bridge) {
 	registerTask(ts, b)
 	registerPlanning(ts, b)
 	registerRunbook(ts, b)
-	registerLedger(ts, b)
 	registerInvestigation(ts, b)
 	registerPlan(ts, b)
 }
