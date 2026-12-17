@@ -33,6 +33,7 @@ type Config struct {
 	Successor   func() string
 }
 
+// New constructs an MCP server wired to the CLI bridge and middleware configured in cfg.
 func New(cfg Config) *mcp.Server {
 	srv := mcp.NewServer(
 		&mcp.Implementation{Name: "cc-notes", Version: cfg.Version},

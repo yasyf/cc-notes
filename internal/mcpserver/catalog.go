@@ -14,6 +14,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/store"
 )
 
+// ContentBlock is a transport-neutral content item returned by a tool call or progress update.
 type ContentBlock struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
@@ -21,6 +22,7 @@ type ContentBlock struct {
 	MimeType string `json:"mime_type,omitempty"`
 }
 
+// ToolError is a structured error returned when a tool invocation fails.
 type ToolError struct {
 	Code      string         `json:"code"`
 	Message   string         `json:"message"`
@@ -29,6 +31,7 @@ type ToolError struct {
 	Details   map[string]any `json:"details,omitempty"`
 }
 
+// Progress is an incremental status or output update emitted during a tool call.
 type Progress struct {
 	Message  string
 	Progress *float64
@@ -37,10 +40,12 @@ type Progress struct {
 	Details  any
 }
 
+// ProgressFunc receives incremental progress updates for an in-flight tool call.
 type ProgressFunc func(Progress)
 
 type progressKey struct{}
 
+// WithProgress attaches fn to ctx so tool execution can stream progress updates.
 func WithProgress(ctx context.Context, fn ProgressFunc) context.Context {
 	if fn == nil {
 		return ctx
@@ -48,6 +53,7 @@ func WithProgress(ctx context.Context, fn ProgressFunc) context.Context {
 	return context.WithValue(ctx, progressKey{}, fn)
 }
 
+// ReportProgress sends p to the progress callback attached to ctx, if any.
 func ReportProgress(ctx context.Context, p Progress) {
 	if fn, ok := progressFrom(ctx); ok {
 		fn(p)
@@ -59,6 +65,7 @@ func progressFrom(ctx context.Context) (ProgressFunc, bool) {
 	return fn, ok && fn != nil
 }
 
+// ToolAnnotations describes behavioral hints for a tool in the catalog.
 type ToolAnnotations struct {
 	ReadOnly    bool `json:"read_only"`
 	Destructive bool `json:"destructive"`
@@ -66,6 +73,7 @@ type ToolAnnotations struct {
 	OpenWorld   bool `json:"open_world"`
 }
 
+// CatalogTool describes a registered tool's schema, annotations, and execution mode.
 type CatalogTool struct {
 	Name          string
 	Description   string
@@ -74,6 +82,7 @@ type CatalogTool struct {
 	ExecutionMode string
 }
 
+// CallOutcome holds the transport-neutral result or structured error of a tool invocation.
 type CallOutcome struct {
 	Content           []ContentBlock
 	StructuredContent any
@@ -87,12 +96,14 @@ type catalogEntry struct {
 	invoke func(ctx context.Context, strippedArgs json.RawMessage) (*mcp.CallToolResult, error)
 }
 
+// Catalog is the transport-neutral registry of cc-notes tools shared by MCP and toolserver.
 type Catalog struct {
 	entries      []catalogEntry
 	byName       map[string]int
 	instructions string
 }
 
+// NewCatalog builds a Catalog wired to the CLI bridge described by cfg.
 func NewCatalog(cfg Config) *Catalog {
 	b := &bridge{
 		newRoot:     cfg.NewRoot,
@@ -120,10 +131,12 @@ func (c *Catalog) add(entry catalogEntry) {
 	c.entries = append(c.entries, entry)
 }
 
+// Instructions returns the server-level tool usage instructions for clients.
 func (c *Catalog) Instructions() string {
 	return c.instructions
 }
 
+// Tools returns a snapshot of all registered tool descriptors in registration order.
 func (c *Catalog) Tools() []CatalogTool {
 	out := make([]CatalogTool, len(c.entries))
 	for i, e := range c.entries {
@@ -132,11 +145,13 @@ func (c *Catalog) Tools() []CatalogTool {
 	return out
 }
 
+// Has reports whether a tool with the given name is registered in the catalog.
 func (c *Catalog) Has(name string) bool {
 	_, ok := c.byName[name]
 	return ok
 }
 
+// Call validates rawArgs and invokes the named tool, reporting whether the tool existed.
 func (c *Catalog) Call(ctx context.Context, name string, rawArgs json.RawMessage) (*CallOutcome, bool) {
 	idx, ok := c.byName[name]
 	if !ok {
@@ -387,6 +402,7 @@ func isIdempotentMutation(name string) bool {
 	return false
 }
 
+// Successor returns a probe that reports the installed binary path once arg0 resolves to a different file than self.
 func Successor(self, arg0 string) (func() string, error) {
 	return successor(self, arg0)
 }
