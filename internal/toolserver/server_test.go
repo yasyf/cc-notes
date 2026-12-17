@@ -976,7 +976,9 @@ func TestDefaultTimeoutAppliedWhenDeadlineOmittedOrZero(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		_ = ln.Close()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("serve exit: %v", err)
+		}
 	})
 
 	c := dialTestClient(t, ln.SocketPath)
@@ -1165,7 +1167,9 @@ func TestStalledPeerWriteDeadlineClosesStalledAndUnblocksHealthy(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		_ = baseLn.Close()
-		<-done
+		if err := <-done; err != nil {
+			t.Errorf("serve exit: %v", err)
+		}
 	})
 
 	stalledClient := dialTestClient(t, baseLn.SocketPath)

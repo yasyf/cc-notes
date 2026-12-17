@@ -18,6 +18,7 @@ type poolEntry struct {
 	evicted  bool
 }
 
+// RetainedPool caches retained repository store owners in an LRU pool pinned for active calls.
 type RetainedPool struct {
 	capacity int
 	mu       sync.Mutex
@@ -26,6 +27,7 @@ type RetainedPool struct {
 	byDir    map[string]*list.Element
 }
 
+// NewRetainedPool returns a RetainedPool with the given capacity, defaulting to 32 when non-positive.
 func NewRetainedPool(capacity int) *RetainedPool {
 	if capacity <= 0 {
 		capacity = defaultPoolCapacity
@@ -37,6 +39,7 @@ func NewRetainedPool(capacity int) *RetainedPool {
 	}
 }
 
+// Get returns a retained store owner for dir and a release callback that unpins it when the call finishes.
 func (p *RetainedPool) Get(ctx context.Context, dir string) (*store.Retained, func()) {
 	if dir == "" {
 		return nil, nil
@@ -124,6 +127,7 @@ func (p *RetainedPool) releaser(entry *poolEntry) func() {
 	}
 }
 
+// Close closes the pool and releases all unpinned retained store owners.
 func (p *RetainedPool) Close() {
 	p.mu.Lock()
 	if p.closed {

@@ -1,3 +1,5 @@
+// Package toolserver serves the cc-notes tool catalog over a local Unix domain
+// socket using Agent Core Protocol v1.
 package toolserver
 
 import (
@@ -18,10 +20,11 @@ import (
 )
 
 const (
-	DefaultWriteTimeout         = 5 * time.Second
-	DefaultUpgradeCheckInterval = 5 * time.Second
+	defaultWriteTimeout         = 5 * time.Second
+	defaultUpgradeCheckInterval = 5 * time.Second
 )
 
+// Options configures a tool protocol Server instance.
 type Options struct {
 	Name                 string
 	Version              string
@@ -35,6 +38,7 @@ type Options struct {
 	Successor            func() string
 }
 
+// Server speaks Agent Core Protocol v1 over Unix domain socket connections.
 type Server struct {
 	name                 string
 	version              string
@@ -77,6 +81,7 @@ func (e cancelError) Error() string {
 	return "tool call cancelled"
 }
 
+// New constructs a Server configured with opts and default protocol limits.
 func New(opts Options) *Server {
 	name := opts.Name
 	if name == "" {
@@ -99,7 +104,7 @@ func New(opts Options) *Server {
 	}
 	maxFrame := opts.MaxFrameBytes
 	if maxFrame < 1024 {
-		maxFrame = DefaultMaxFrameBytes
+		maxFrame = defaultMaxFrameBytes
 	}
 	timeoutMS := opts.DefaultTimeoutMS
 	if timeoutMS < 1 {
@@ -107,11 +112,11 @@ func New(opts Options) *Server {
 	}
 	writeTimeout := opts.WriteTimeout
 	if writeTimeout <= 0 {
-		writeTimeout = DefaultWriteTimeout
+		writeTimeout = defaultWriteTimeout
 	}
 	upgradeInterval := opts.UpgradeCheckInterval
 	if upgradeInterval <= 0 {
-		upgradeInterval = DefaultUpgradeCheckInterval
+		upgradeInterval = defaultUpgradeCheckInterval
 	}
 	return &Server{
 		name:                 name,
@@ -135,6 +140,7 @@ func (s *Server) currentCatalog() *mcpserver.Catalog {
 	return s.catalog
 }
 
+// SetCatalog replaces the active tool catalog and notifies connected clients with reason.
 func (s *Server) SetCatalog(catalog *mcpserver.Catalog, reason string) {
 	s.catalogMu.Lock()
 	s.catalog = catalog
@@ -151,9 +157,10 @@ func (s *Server) writePeer(cc *clientConn, v any, maxBytes int) error {
 	return err
 }
 
+// NotifyToolsChanged broadcasts a tools.changed notification with reason to all connected peers.
 func (s *Server) NotifyToolsChanged(reason string) {
-	msg := ToolsChanged{
-		V:      ProtocolVersion,
+	msg := toolsChanged{
+		V:      protocolVersion,
 		Type:   "tools.changed",
 		Reason: reason,
 	}
@@ -168,7 +175,7 @@ func (s *Server) NotifyToolsChanged(reason string) {
 		wg.Add(1)
 		go func(peer *clientConn) {
 			defer wg.Done()
-			_ = s.writePeer(peer, msg, DefaultControlFrameBytes)
+			_ = s.writePeer(peer, msg, defaultControlFrameBytes)
 		}(cc)
 	}
 	wg.Wait()
@@ -214,6 +221,7 @@ func (s *Server) checkUpgrade(exclude *clientConn) bool {
 	return true
 }
 
+// Serve accepts and handles client connections on ln until ctx is cancelled or the server drains for an upgrade.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	s.connsMu.Lock()
 	s.listener = ln
@@ -410,7 +418,7 @@ func (s *Server) serveConn(parentCtx context.Context, cc *clientConn) {
 			continue
 		}
 		if env.Type == "hello" {
-			if len(line) > DefaultControlFrameBytes {
+			if len(line) > defaultControlFrameBytes {
 				_ = s.sendError(cc, env.ID, "frame_too_large", "hello frame exceeds 64 KiB limit")
 				return
 			}
@@ -419,19 +427,19 @@ func (s *Server) serveConn(parentCtx context.Context, cc *clientConn) {
 			}
 			continue
 		}
-		if env.V == nil || *env.V != ProtocolVersion {
+		if env.V == nil || *env.V != protocolVersion {
 			_ = s.sendError(cc, env.ID, "unsupported_version", "only protocol v1 is supported")
 			continue
 		}
 		switch env.Type {
 		case "health.ping":
-			if len(line) > DefaultControlFrameBytes {
+			if len(line) > defaultControlFrameBytes {
 				_ = s.sendError(cc, env.ID, "frame_too_large", "health.ping frame exceeds 64 KiB limit")
 				return
 			}
 			s.handleHealthPing(cc, line)
 		case "tools.list":
-			if len(line) > DefaultControlFrameBytes {
+			if len(line) > defaultControlFrameBytes {
 				_ = s.sendError(cc, env.ID, "frame_too_large", "tools.list frame exceeds 64 KiB limit")
 				return
 			}
@@ -439,7 +447,7 @@ func (s *Server) serveConn(parentCtx context.Context, cc *clientConn) {
 		case "tools.call":
 			s.handleToolsCall(connCtx, cc, line, &callWG)
 		case "tools.cancel":
-			if len(line) > DefaultControlFrameBytes {
+			if len(line) > defaultControlFrameBytes {
 				_ = s.sendError(cc, "", "frame_too_large", "tools.cancel frame exceeds 64 KiB limit")
 				return
 			}
@@ -451,17 +459,17 @@ func (s *Server) serveConn(parentCtx context.Context, cc *clientConn) {
 }
 
 func (s *Server) sendError(cc *clientConn, id, code, message string) error {
-	return s.writePeer(cc, ProtocolError{
-		V:       ProtocolVersion,
+	return s.writePeer(cc, protocolError{
+		V:       protocolVersion,
 		Type:    "error",
 		ID:      id,
 		Code:    code,
 		Message: message,
-	}, DefaultControlFrameBytes)
+	}, defaultControlFrameBytes)
 }
 
 func (s *Server) handleHello(cc *clientConn, line []byte, env envelope) bool {
-	var req HelloRequest
+	var req helloRequest
 	if err := decodeStrict(line, &req); err != nil {
 		_ = s.sendError(cc, env.ID, "invalid_request", err.Error())
 		return false
@@ -474,8 +482,8 @@ func (s *Server) handleHello(cc *clientConn, line []byte, env envelope) bool {
 		_ = s.sendError(cc, req.ID, "invalid_request", fmt.Sprintf("invalid harness %q", req.Client.Harness))
 		return false
 	}
-	if ProtocolVersion < req.MinV || ProtocolVersion > req.MaxV || req.V != ProtocolVersion {
-		_ = s.sendError(cc, req.ID, "unsupported_version", fmt.Sprintf("server supports protocol v%d; client requested [%d, %d]", ProtocolVersion, req.MinV, req.MaxV))
+	if protocolVersion < req.MinV || protocolVersion > req.MaxV || req.V != protocolVersion {
+		_ = s.sendError(cc, req.ID, "unsupported_version", fmt.Sprintf("server supports protocol v%d; client requested [%d, %d]", protocolVersion, req.MinV, req.MaxV))
 		return true
 	}
 	catalog := s.currentCatalog()
@@ -483,12 +491,12 @@ func (s *Server) handleHello(cc *clientConn, line []byte, env envelope) bool {
 	if instr == "" && catalog != nil {
 		instr = catalog.Instructions()
 	}
-	_ = s.writePeer(cc, HelloOK{
-		V:         ProtocolVersion,
+	_ = s.writePeer(cc, helloOK{
+		V:         protocolVersion,
 		Type:      "hello.ok",
 		ID:        req.ID,
-		SelectedV: ProtocolVersion,
-		Server: HelloServer{
+		SelectedV: protocolVersion,
+		Server: helloServer{
 			Name:         s.name,
 			Version:      s.version,
 			PID:          os.Getpid(),
@@ -496,16 +504,16 @@ func (s *Server) handleHello(cc *clientConn, line []byte, env envelope) bool {
 			Instructions: instr,
 		},
 		Capabilities: []string{"streaming", "cancel", "structured_content", "tools_changed"},
-		Limits: &HelloLimits{
+		Limits: &helloLimits{
 			MaxFrameBytes:    s.maxFrameBytes,
 			DefaultTimeoutMS: s.defaultTimeoutMS,
 		},
-	}, DefaultControlFrameBytes)
+	}, defaultControlFrameBytes)
 	return false
 }
 
 func (s *Server) handleHealthPing(cc *clientConn, line []byte) {
-	var req HealthPing
+	var req healthPing
 	if err := decodeStrict(line, &req); err != nil {
 		_ = s.sendError(cc, req.ID, "invalid_request", err.Error())
 		return
@@ -514,31 +522,31 @@ func (s *Server) handleHealthPing(cc *clientConn, line []byte) {
 		_ = s.sendError(cc, "", "invalid_request", "health.ping requires id")
 		return
 	}
-	_ = s.writePeer(cc, HealthOK{
-		V:        ProtocolVersion,
+	_ = s.writePeer(cc, healthOK{
+		V:        protocolVersion,
 		Type:     "health.ok",
 		ID:       req.ID,
 		OK:       true,
 		PID:      os.Getpid(),
 		UptimeMS: time.Since(s.startedAt).Milliseconds(),
-	}, DefaultControlFrameBytes)
+	}, defaultControlFrameBytes)
 }
 
 func (s *Server) sendClosing(cc *clientConn, id string) {
 	retryable := true
-	_ = s.writePeer(cc, ProtocolError{
-		V:         ProtocolVersion,
+	_ = s.writePeer(cc, protocolError{
+		V:         protocolVersion,
 		Type:      "error",
 		ID:        id,
 		Code:      "session_closing",
 		Message:   "daemon restarting for binary upgrade",
 		Retryable: &retryable,
-	}, DefaultControlFrameBytes)
+	}, defaultControlFrameBytes)
 	cc.closeIfDrained()
 }
 
 func (s *Server) handleToolsList(cc *clientConn, line []byte) {
-	var req ToolsListRequest
+	var req toolsListRequest
 	if err := decodeStrict(line, &req); err != nil {
 		_ = s.sendError(cc, req.ID, "invalid_request", err.Error())
 		return
@@ -570,7 +578,7 @@ func (s *Server) handleToolsList(cc *clientConn, line []byte) {
 		ns.Instructions = catalog.Instructions()
 	}
 	_ = s.writePeer(cc, ToolsListOK{
-		V:         ProtocolVersion,
+		V:         protocolVersion,
 		Type:      "tools.list.ok",
 		ID:        req.ID,
 		Namespace: ns,
@@ -579,7 +587,7 @@ func (s *Server) handleToolsList(cc *clientConn, line []byte) {
 }
 
 func (s *Server) handleToolsCancel(cc *clientConn, line []byte) {
-	var req ToolsCancel
+	var req toolsCancel
 	if err := decodeStrict(line, &req); err != nil {
 		_ = s.sendError(cc, "", "invalid_request", err.Error())
 		return
@@ -592,7 +600,7 @@ func (s *Server) handleToolsCancel(cc *clientConn, line []byte) {
 }
 
 func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line []byte, callWG *sync.WaitGroup) {
-	var req ToolsCallRequest
+	var req toolsCallRequest
 	if err := decodeStrict(line, &req); err != nil {
 		_ = s.sendError(cc, req.ID, "invalid_request", err.Error())
 		return
@@ -665,8 +673,8 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 					return
 				}
 				n := int(seq.Add(1))
-				_ = s.writePeer(cc, ToolsProgress{
-					V:        ProtocolVersion,
+				_ = s.writePeer(cc, toolsProgress{
+					V:        protocolVersion,
 					Type:     "tools.progress",
 					ID:       req.ID,
 					Seq:      n,
@@ -675,7 +683,7 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 					Total:    p.Total,
 					Content:  p.Content,
 					Details:  p.Details,
-				}, DefaultProgressFrameBytes)
+				}, defaultProgressFrameBytes)
 			})
 		}
 
@@ -695,8 +703,8 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 			return
 		}
 
-		result := ToolsResult{
-			V:         ProtocolVersion,
+		result := toolsResult{
+			V:         protocolVersion,
 			Type:      "tools.result",
 			ID:        req.ID,
 			IsError:   outcome.IsError,
@@ -748,6 +756,7 @@ func mapContextError(ctx context.Context, err error) *mcpserver.CallOutcome {
 	}
 }
 
+// ServeUDS starts a retained-pool tool server listening on the Unix socket configured by listenOpts.
 func ServeUDS(ctx context.Context, cfg mcpserver.Config, listenOpts ListenOptions) error {
 	pool := NewRetainedPool(defaultPoolCapacity)
 	defer pool.Close()
