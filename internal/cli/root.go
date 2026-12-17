@@ -43,7 +43,7 @@ func NewRootCmd() *cobra.Command {
 	// recovers them. Subcommands inherit this template via getUsageTemplateFunc.
 	root.SetUsageTemplate(root.UsageTemplate() + "{{constraints .}}")
 	root.AddCommand(newReindexCmd())
-	root.AddCommand(newInitCmd(), newSyncCmd(), newStatusCmd(), newReconcileCmd(), newBlameCmd(), newHistoryCmd(), newShowCmd(), newSearchCmd(), newRelevantCmd(), newCompactCmd(), newGCCmd(), newVizCmd(), newMCPCmd(), newVersionCmd(), newNoteCmd(), newDocCmd(), newLogCmd(), newPapercutCmd(), newTaskCmd(), newSprintCmd(), newProjectCmd(), newRunbookCmd(), newInvestigationCmd(), newPlanCmd(), newAnswerCmd(), newLedgerCmd(), newAttachmentCmd(), newLocalCmd(), newKGCmd(), newSkillsCmd(), newHooksCmd(), newWorkflowsCmd(), newServiceCmd(), newPackageCmd(), newStorageCmd())
+	root.AddCommand(newInitCmd(), newSyncCmd(), newStatusCmd(), newReconcileCmd(), newBlameCmd(), newHistoryCmd(), newShowCmd(), newSearchCmd(), newRelevantCmd(), newCompactCmd(), newGCCmd(), newVizCmd(), newMCPCmd(), newServeCmd(), newVersionCmd(), newNoteCmd(), newDocCmd(), newLogCmd(), newPapercutCmd(), newTaskCmd(), newSprintCmd(), newProjectCmd(), newRunbookCmd(), newInvestigationCmd(), newPlanCmd(), newAnswerCmd(), newLedgerCmd(), newAttachmentCmd(), newLocalCmd(), newKGCmd(), newSkillsCmd(), newHooksCmd(), newWorkflowsCmd(), newServiceCmd(), newPackageCmd(), newStorageCmd())
 	return root
 }
 

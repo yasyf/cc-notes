@@ -24,6 +24,7 @@ var excludedCommands = map[string]bool{
 	"package":   true, // installs or removes the macOS machine package
 	"service":   true, // installs or deactivates the macOS machine service
 	"mcp":       true, // the MCP server's own launch command
+	"serve":     true,
 	"viz":       true, // launches a local visualization web server
 	"kg":        true, // derived retrieval index with no agent-facing surface yet
 	"gc":        true, // destructive object-store maintenance
