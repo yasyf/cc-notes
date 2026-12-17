@@ -14,6 +14,8 @@ const defaultPoolCapacity = 32
 type poolEntry struct {
 	dir      string
 	retained *store.Retained
+	refs     int
+	evicted  bool
 }
 
 type RetainedPool struct {
@@ -35,27 +37,28 @@ func NewRetainedPool(capacity int) *RetainedPool {
 	}
 }
 
-func (p *RetainedPool) Get(ctx context.Context, dir string) *store.Retained {
+func (p *RetainedPool) Get(ctx context.Context, dir string) (*store.Retained, func()) {
 	if dir == "" {
-		return nil
+		return nil, nil
 	}
 	clean := filepath.Clean(dir)
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		return nil
+		return nil, nil
 	}
 	if elem, ok := p.byDir[clean]; ok {
 		p.order.MoveToFront(elem)
-		r := elem.Value.(*poolEntry).retained
+		entry := elem.Value.(*poolEntry)
+		entry.refs++
 		p.mu.Unlock()
-		return r
+		return entry.retained, p.releaser(entry)
 	}
 	p.mu.Unlock()
 
 	retained, err := store.Retain(ctx, clean)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
 	var evicted *store.Retained
@@ -63,30 +66,62 @@ func (p *RetainedPool) Get(ctx context.Context, dir string) *store.Retained {
 	if p.closed {
 		p.mu.Unlock()
 		_ = retained.Close()
-		return nil
+		return nil, nil
 	}
 	if elem, ok := p.byDir[clean]; ok {
 		p.order.MoveToFront(elem)
-		existing := elem.Value.(*poolEntry).retained
+		entry := elem.Value.(*poolEntry)
+		entry.refs++
 		p.mu.Unlock()
 		_ = retained.Close()
-		return existing
+		return entry.retained, p.releaser(entry)
 	}
-	elem := p.order.PushFront(&poolEntry{dir: clean, retained: retained})
+	entry := &poolEntry{dir: clean, retained: retained, refs: 1}
+	elem := p.order.PushFront(entry)
 	p.byDir[clean] = elem
 	if p.order.Len() > p.capacity {
-		back := p.order.Back()
-		p.order.Remove(back)
-		entry := back.Value.(*poolEntry)
-		delete(p.byDir, entry.dir)
-		evicted = entry.retained
+		victim := p.evictionCandidate()
+		p.order.Remove(victim)
+		ve := victim.Value.(*poolEntry)
+		delete(p.byDir, ve.dir)
+		ve.evicted = true
+		if ve.refs == 0 {
+			evicted = ve.retained
+		}
 	}
 	p.mu.Unlock()
 
 	if evicted != nil {
 		_ = evicted.Close()
 	}
-	return retained
+	return retained, p.releaser(entry)
+}
+
+func (p *RetainedPool) evictionCandidate() *list.Element {
+	for elem := p.order.Back(); elem != nil; elem = elem.Prev() {
+		if elem.Value.(*poolEntry).refs == 0 {
+			return elem
+		}
+	}
+	return p.order.Back()
+}
+
+func (p *RetainedPool) releaser(entry *poolEntry) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var closeTarget *store.Retained
+			p.mu.Lock()
+			entry.refs--
+			if entry.evicted && entry.refs == 0 {
+				closeTarget = entry.retained
+			}
+			p.mu.Unlock()
+			if closeTarget != nil {
+				_ = closeTarget.Close()
+			}
+		})
+	}
 }
 
 func (p *RetainedPool) Close() {
@@ -98,7 +133,11 @@ func (p *RetainedPool) Close() {
 	p.closed = true
 	toClose := make([]*store.Retained, 0, p.order.Len())
 	for elem := p.order.Front(); elem != nil; elem = elem.Next() {
-		toClose = append(toClose, elem.Value.(*poolEntry).retained)
+		entry := elem.Value.(*poolEntry)
+		entry.evicted = true
+		if entry.refs == 0 {
+			toClose = append(toClose, entry.retained)
+		}
 	}
 	p.order.Init()
 	clear(p.byDir)

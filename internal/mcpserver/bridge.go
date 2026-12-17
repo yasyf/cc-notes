@@ -48,7 +48,7 @@ type bridge struct {
 	hint    func(error) string
 
 	retained    *store.Retained
-	retainedFor func(context.Context, string) *store.Retained
+	retainedFor func(context.Context, string) (*store.Retained, func())
 	successor   func() string
 }
 
@@ -100,7 +100,8 @@ func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, 
 	}
 	if b.retainedFor != nil {
 		if targetDir := effectiveRepoDir(ctx, repo); targetDir != "" {
-			if r := b.retainedFor(ctx, targetDir); r != nil {
+			if r, release := b.retainedFor(ctx, targetDir); r != nil {
+				defer release()
 				ctx = store.WithRetained(ctx, r)
 			}
 		}

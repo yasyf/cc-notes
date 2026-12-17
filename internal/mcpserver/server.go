@@ -28,9 +28,9 @@ type Config struct {
 	// Store, when set, is the retained store every tool call runs against;
 	// unset, each call opens the repository itself. The caller closes a supplied
 	// retained owner after the server finishes.
-	Store *store.Retained
-	RetainedFor func(context.Context, string) *store.Retained
-	Successor func() string
+	Store       *store.Retained
+	RetainedFor func(context.Context, string) (*store.Retained, func())
+	Successor   func() string
 }
 
 func New(cfg Config) *mcp.Server {
