@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
+	"time"
 )
 
 var errFrameTooLarge = errors.New("frame exceeds maximum byte limit")
@@ -76,7 +78,7 @@ func decodeStrict(data []byte, dst any) error {
 	return nil
 }
 
-func writeFrame(w io.Writer, mu *sync.Mutex, v any, maxBytes int) error {
+func writeFrame(conn net.Conn, mu *sync.Mutex, v any, maxBytes int, timeout time.Duration) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -87,6 +89,12 @@ func writeFrame(w io.Writer, mu *sync.Mutex, v any, maxBytes int) error {
 	data = append(data, '\n')
 	mu.Lock()
 	defer mu.Unlock()
-	_, err = w.Write(data)
+	if timeout > 0 {
+		if err := conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+			return err
+		}
+		defer func() { _ = conn.SetWriteDeadline(time.Time{}) }()
+	}
+	_, err = conn.Write(data)
 	return err
 }

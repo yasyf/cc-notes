@@ -916,3 +916,371 @@ func TestSessionPrecedenceOverDaemonEnv(t *testing.T) {
 		t.Fatalf("note session with call env = %q, want %q", got, "env-sess")
 	}
 }
+
+func TestDefaultTimeoutAppliedWhenDeadlineOmittedOrZero(t *testing.T) {
+	if toolserver.DefaultTimeoutMS != 120_000 {
+		t.Fatalf("DefaultTimeoutMS = %d, want 120000", toolserver.DefaultTimeoutMS)
+	}
+
+	_, defaultSock := startTestServer(t, mcpserver.Config{}, 0)
+	dc := dialTestClient(t, defaultSock)
+	dc.send(map[string]any{
+		"v": 1, "type": "hello", "id": "h-timeout",
+		"min_v": 1, "max_v": 1,
+		"client": map[string]any{"name": "test", "version": "1", "pid": os.Getpid()},
+	})
+	hello := dc.recvMap()
+	limits := hello["limits"].(map[string]any)
+	if limits["default_timeout_ms"] != float64(120_000) {
+		t.Fatalf("hello.ok default_timeout_ms = %v, want 120000", limits["default_timeout_ms"])
+	}
+
+	newRoot := func() *cobra.Command {
+		root := cli.NewRootCmd()
+		for _, sub := range root.Commands() {
+			if sub.Name() == "status" {
+				sub.RunE = func(cmd *cobra.Command, _ []string) error {
+					<-cmd.Context().Done()
+					return cmd.Context().Err()
+				}
+			}
+		}
+		return root
+	}
+	cat := mcpserver.NewCatalog(mcpserver.Config{
+		Version: "0.0.0-test",
+		NewRoot: newRoot,
+		Label:   cli.Label,
+		Message: cli.Message,
+		Hint:    cli.Hint,
+	})
+	srv := toolserver.New(toolserver.Options{
+		Name:             "cc-notes",
+		Version:          "0.0.0-test",
+		Catalog:          cat,
+		DefaultTimeoutMS: 120,
+	})
+	sockDir := shortTempDir(t)
+	ln, err := toolserver.Listen(toolserver.ListenOptions{
+		Name:       "cc-notes",
+		Version:    "0.0.0-test",
+		SocketPath: filepath.Join(sockDir, "cc-notes.sock"),
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+		<-done
+	})
+
+	c := dialTestClient(t, ln.SocketPath)
+	for _, tc := range []struct {
+		id      string
+		context map[string]any
+	}{
+		{
+			id:      "omitted-deadline",
+			context: map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir()},
+		},
+		{
+			id:      "zero-deadline",
+			context: map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir(), "deadline_unix_ms": 0},
+		},
+	} {
+		c.send(map[string]any{
+			"v": 1, "type": "tools.call", "id": tc.id,
+			"name":      "status",
+			"arguments": map[string]any{},
+			"context":   tc.context,
+		})
+		res := c.recvMap()
+		if res["type"] != "tools.result" || res["id"] != tc.id || res["is_error"] != true {
+			t.Fatalf("%s: expected timeout tools.result, got %#v", tc.id, res)
+		}
+		errObj := res["error"].(map[string]any)
+		if errObj["code"] != "timeout" || errObj["retryable"] != true {
+			t.Fatalf("%s: expected retryable timeout error, got %#v", tc.id, errObj)
+		}
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "neg-deadline",
+		"name":      "status",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir(), "deadline_unix_ms": -5},
+	})
+	negRes := c.recvMap()
+	if negRes["type"] != "error" || negRes["code"] != "invalid_request" {
+		t.Fatalf("negative deadline response = %#v, want invalid_request", negRes)
+	}
+}
+
+func TestCancelMidHandlerOverridesSuccessResult(t *testing.T) {
+	started := make(chan struct{}, 1)
+	newRoot := func() *cobra.Command {
+		root := cli.NewRootCmd()
+		for _, sub := range root.Commands() {
+			if sub.Name() == "status" {
+				sub.RunE = func(cmd *cobra.Command, _ []string) error {
+					started <- struct{}{}
+					<-cmd.Context().Done()
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), `{"ok":true}`)
+					return nil
+				}
+			}
+		}
+		return root
+	}
+	_, sock := startTestServer(t, mcpserver.Config{NewRoot: newRoot}, 0)
+	c := dialTestClient(t, sock)
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "cancel-swallow",
+		"name":      "status",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir()},
+	})
+	<-started
+	c.send(map[string]any{"v": 1, "type": "tools.cancel", "target_id": "cancel-swallow", "reason": "mid_handler_abort"})
+	res := c.recvMap()
+	if res["type"] != "tools.result" || res["id"] != "cancel-swallow" || res["is_error"] != true {
+		t.Fatalf("expected is_error:true after cancel, got %#v", res)
+	}
+	errObj := res["error"].(map[string]any)
+	if errObj["code"] != "cancelled" || !strings.Contains(errObj["message"].(string), "mid_handler_abort") {
+		t.Fatalf("unexpected cancel error: %#v", errObj)
+	}
+}
+
+type stallWriteConn struct {
+	net.Conn
+	mu       sync.Mutex
+	armed    bool
+	deadline time.Time
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func newStallWriteConn(c net.Conn) *stallWriteConn {
+	return &stallWriteConn{Conn: c, closed: make(chan struct{})}
+}
+
+func (c *stallWriteConn) arm() {
+	c.mu.Lock()
+	c.armed = true
+	c.mu.Unlock()
+}
+
+func (c *stallWriteConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	armed := c.armed
+	deadline := c.deadline
+	c.mu.Unlock()
+	if !armed {
+		return c.Conn.Write(p)
+	}
+	if deadline.IsZero() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	case <-timer.C:
+		return 0, os.ErrDeadlineExceeded
+	}
+}
+
+func (c *stallWriteConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type interceptFirstListener struct {
+	net.Listener
+	mu    sync.Mutex
+	first chan *stallWriteConn
+}
+
+func (l *interceptFirstListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	ch := l.first
+	l.first = nil
+	l.mu.Unlock()
+	if ch != nil {
+		wrapped := newStallWriteConn(conn)
+		ch <- wrapped
+		return wrapped, nil
+	}
+	return conn, nil
+}
+
+func TestStalledPeerWriteDeadlineClosesStalledAndUnblocksHealthy(t *testing.T) {
+	cat := mcpserver.NewCatalog(mcpserver.Config{
+		Version: "0.0.0-test",
+		NewRoot: cli.NewRootCmd,
+		Label:   cli.Label,
+		Message: cli.Message,
+		Hint:    cli.Hint,
+	})
+	srv := toolserver.New(toolserver.Options{
+		Name:         "cc-notes",
+		Version:      "0.0.0-test",
+		Catalog:      cat,
+		WriteTimeout: 150 * time.Millisecond,
+	})
+	sockDir := shortTempDir(t)
+	baseLn, err := toolserver.Listen(toolserver.ListenOptions{
+		Name:       "cc-notes",
+		Version:    "0.0.0-test",
+		SocketPath: filepath.Join(sockDir, "cc-notes.sock"),
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	firstConnCh := make(chan *stallWriteConn, 1)
+	ln := &interceptFirstListener{Listener: baseLn, first: firstConnCh}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = baseLn.Close()
+		<-done
+	})
+
+	stalledClient := dialTestClient(t, baseLn.SocketPath)
+	stalledServerConn := <-firstConnCh
+	stalledClient.send(map[string]any{"v": 1, "type": "health.ping", "id": "p-stall"})
+	_ = stalledClient.recvMap()
+
+	healthyClient := dialTestClient(t, baseLn.SocketPath)
+	healthyClient.send(map[string]any{"v": 1, "type": "health.ping", "id": "p-ok"})
+	_ = healthyClient.recvMap()
+
+	stalledServerConn.arm()
+
+	broadcastDone := make(chan struct{})
+	go func() {
+		srv.NotifyToolsChanged("reload")
+		close(broadcastDone)
+	}()
+
+	got := healthyClient.recvMap()
+	if got["type"] != "tools.changed" || got["reason"] != "reload" {
+		t.Fatalf("healthy peer got %#v, want tools.changed", got)
+	}
+
+	select {
+	case <-broadcastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("NotifyToolsChanged wedged on stalled peer")
+	}
+
+	select {
+	case <-stalledServerConn.closed:
+	case <-time.After(time.Second):
+		t.Fatal("stalled peer connection was not closed after write deadline")
+	}
+
+	healthyClient.send(map[string]any{"v": 1, "type": "health.ping", "id": "p-after"})
+	if after := healthyClient.recvMap(); after["type"] != "health.ok" || after["id"] != "p-after" {
+		t.Fatalf("healthy peer after broadcast got %#v", after)
+	}
+}
+
+func TestListenRefusesNonSocketAndOnlyUnlinksStaleSocket(t *testing.T) {
+	dir := shortTempDir(t)
+
+	regPath := filepath.Join(dir, "regular.sock")
+	if err := os.WriteFile(regPath, []byte("do-not-delete"), 0o600); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+	if _, err := toolserver.Listen(toolserver.ListenOptions{SocketPath: regPath}); err == nil {
+		t.Fatal("Listen succeeded on a regular file, want error")
+	}
+	content, err := os.ReadFile(regPath)
+	if err != nil || string(content) != "do-not-delete" {
+		t.Fatalf("regular file was modified or removed: content=%q err=%v", content, err)
+	}
+
+	targetPath := filepath.Join(dir, "target.txt")
+	if err := os.WriteFile(targetPath, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write target: %v", err)
+	}
+	linkPath := filepath.Join(dir, "link.sock")
+	if err := os.Symlink(targetPath, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := toolserver.Listen(toolserver.ListenOptions{SocketPath: linkPath}); err == nil {
+		t.Fatal("Listen succeeded on a symlink, want error")
+	}
+	if info, err := os.Lstat(linkPath); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was removed or altered: info=%v err=%v", info, err)
+	}
+
+	dirPath := filepath.Join(dir, "subdir.sock")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := toolserver.Listen(toolserver.ListenOptions{SocketPath: dirPath}); err == nil {
+		t.Fatal("Listen succeeded on a directory, want error")
+	}
+	if info, err := os.Lstat(dirPath); err != nil || !info.IsDir() {
+		t.Fatalf("directory was removed: info=%v err=%v", info, err)
+	}
+
+	stalePath := filepath.Join(dir, "stale.sock")
+	staleLn, err := net.Listen("unix", stalePath)
+	if err != nil {
+		t.Fatalf("create stale socket: %v", err)
+	}
+	staleUnix := staleLn.(*net.UnixListener)
+	staleUnix.SetUnlinkOnClose(false)
+	_ = staleUnix.Close()
+
+	if os.Geteuid() != 0 {
+		noPermPath := filepath.Join(dir, "noperm.sock")
+		noPermLn, err := net.Listen("unix", noPermPath)
+		if err != nil {
+			t.Fatalf("create noperm socket: %v", err)
+		}
+		noPermUnix := noPermLn.(*net.UnixListener)
+		noPermUnix.SetUnlinkOnClose(false)
+		_ = noPermUnix.Close()
+		if err := os.Chmod(noPermPath, 0o000); err != nil {
+			t.Fatalf("chmod noperm: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noPermPath, 0o600) })
+		if _, err := toolserver.Listen(toolserver.ListenOptions{SocketPath: noPermPath}); err == nil {
+			t.Fatal("Listen succeeded on EACCES socket, want error")
+		}
+		if _, err := os.Lstat(noPermPath); err != nil {
+			t.Fatalf("EACCES socket was unlinked: %v", err)
+		}
+	}
+
+	recovered, err := toolserver.Listen(toolserver.ListenOptions{SocketPath: stalePath})
+	if err != nil {
+		t.Fatalf("Listen did not recover confirmed stale socket: %v", err)
+	}
+	_ = recovered.Close()
+}

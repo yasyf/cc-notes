@@ -13,7 +13,7 @@ const (
 	DefaultMaxFrameBytes      = 32 << 20
 	DefaultControlFrameBytes  = 64 << 10
 	DefaultProgressFrameBytes = 1 << 20
-	DefaultTimeoutMS          = 60_000
+	DefaultTimeoutMS          = 120_000
 	MaxSunPathBytes           = 103
 )
 

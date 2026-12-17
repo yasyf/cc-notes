@@ -17,6 +17,8 @@ import (
 	"github.com/yasyf/cc-notes/internal/store"
 )
 
+const DefaultWriteTimeout = 5 * time.Second
+
 type Options struct {
 	Name             string
 	Version          string
@@ -25,6 +27,7 @@ type Options struct {
 	Catalog          *mcpserver.Catalog
 	MaxFrameBytes    int
 	DefaultTimeoutMS int
+	WriteTimeout     time.Duration
 	Successor        func() string
 }
 
@@ -35,6 +38,7 @@ type Server struct {
 	defaultExposure  string
 	maxFrameBytes    int
 	defaultTimeoutMS int
+	writeTimeout     time.Duration
 	startedAt        time.Time
 	successor        func() string
 
@@ -94,6 +98,10 @@ func New(opts Options) *Server {
 	if timeoutMS < 1 {
 		timeoutMS = DefaultTimeoutMS
 	}
+	writeTimeout := opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = DefaultWriteTimeout
+	}
 	return &Server{
 		name:             name,
 		version:          version,
@@ -101,6 +109,7 @@ func New(opts Options) *Server {
 		defaultExposure:  exposure,
 		maxFrameBytes:    maxFrame,
 		defaultTimeoutMS: timeoutMS,
+		writeTimeout:     writeTimeout,
 		startedAt:        time.Now(),
 		successor:        opts.Successor,
 		catalog:          opts.Catalog,
@@ -121,6 +130,15 @@ func (s *Server) SetCatalog(catalog *mcpserver.Catalog, reason string) {
 	s.NotifyToolsChanged(reason)
 }
 
+func (s *Server) writePeer(cc *clientConn, v any, maxBytes int) error {
+	err := writeFrame(cc.netConn, &cc.writeMu, v, maxBytes, s.writeTimeout)
+	if err != nil && !errors.Is(err, errFrameTooLarge) {
+		s.removeConn(cc)
+		_ = cc.netConn.Close()
+	}
+	return err
+}
+
 func (s *Server) NotifyToolsChanged(reason string) {
 	msg := ToolsChanged{
 		V:      ProtocolVersion,
@@ -133,9 +151,15 @@ func (s *Server) NotifyToolsChanged(reason string) {
 		targets = append(targets, cc)
 	}
 	s.connsMu.Unlock()
+	var wg sync.WaitGroup
 	for _, cc := range targets {
-		_ = writeFrame(cc.netConn, &cc.writeMu, msg, DefaultControlFrameBytes)
+		wg.Add(1)
+		go func(peer *clientConn) {
+			defer wg.Done()
+			_ = s.writePeer(peer, msg, DefaultControlFrameBytes)
+		}(cc)
 	}
+	wg.Wait()
 }
 
 func (s *Server) checkSuccessorUpgrade() {
@@ -323,7 +347,7 @@ func (s *Server) serveConn(parentCtx context.Context, cc *clientConn) {
 }
 
 func (s *Server) sendError(cc *clientConn, id, code, message string) error {
-	return writeFrame(cc.netConn, &cc.writeMu, ProtocolError{
+	return s.writePeer(cc, ProtocolError{
 		V:       ProtocolVersion,
 		Type:    "error",
 		ID:      id,
@@ -355,7 +379,7 @@ func (s *Server) handleHello(cc *clientConn, line []byte, env envelope) bool {
 	if instr == "" && catalog != nil {
 		instr = catalog.Instructions()
 	}
-	_ = writeFrame(cc.netConn, &cc.writeMu, HelloOK{
+	_ = s.writePeer(cc, HelloOK{
 		V:         ProtocolVersion,
 		Type:      "hello.ok",
 		ID:        req.ID,
@@ -386,7 +410,7 @@ func (s *Server) handleHealthPing(cc *clientConn, line []byte) {
 		_ = s.sendError(cc, "", "invalid_request", "health.ping requires id")
 		return
 	}
-	_ = writeFrame(cc.netConn, &cc.writeMu, HealthOK{
+	_ = s.writePeer(cc, HealthOK{
 		V:        ProtocolVersion,
 		Type:     "health.ok",
 		ID:       req.ID,
@@ -424,7 +448,7 @@ func (s *Server) handleToolsList(cc *clientConn, line []byte) {
 	if ns.Instructions == "" {
 		ns.Instructions = catalog.Instructions()
 	}
-	_ = writeFrame(cc.netConn, &cc.writeMu, ToolsListOK{
+	_ = s.writePeer(cc, ToolsListOK{
 		V:         ProtocolVersion,
 		Type:      "tools.list.ok",
 		ID:        req.ID,
@@ -471,15 +495,18 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 		return
 	}
 
-	callCtx, cancelCause := context.WithCancelCause(connCtx)
-	var deadlineCancel context.CancelFunc
-	if req.Context.DeadlineUnixMS > 0 {
-		callCtx, deadlineCancel = context.WithDeadline(callCtx, time.UnixMilli(req.Context.DeadlineUnixMS))
+	if req.Context.DeadlineUnixMS < 0 {
+		_ = s.sendError(cc, req.ID, "invalid_request", "deadline_unix_ms must be non-negative")
+		return
 	}
+	deadline := time.Now().Add(time.Duration(s.defaultTimeoutMS) * time.Millisecond)
+	if req.Context.DeadlineUnixMS > 0 {
+		deadline = time.UnixMilli(req.Context.DeadlineUnixMS)
+	}
+	callCtx, cancelCause := context.WithCancelCause(connCtx)
+	callCtx, deadlineCancel := context.WithDeadline(callCtx, deadline)
 	if !cc.registerInflight(req.ID, cancelCause) {
-		if deadlineCancel != nil {
-			deadlineCancel()
-		}
+		deadlineCancel()
 		cancelCause(nil)
 		_ = s.sendError(cc, req.ID, "invalid_request", fmt.Sprintf("duplicate in-flight request id %q", req.ID))
 		return
@@ -492,9 +519,7 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 		defer callWG.Done()
 		defer cc.finishInflight(req.ID)
 		defer func() {
-			if deadlineCancel != nil {
-				deadlineCancel()
-			}
+			deadlineCancel()
 			cancelCause(nil)
 		}()
 
@@ -512,7 +537,7 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 					return
 				}
 				n := int(seq.Add(1))
-				_ = writeFrame(cc.netConn, &cc.writeMu, ToolsProgress{
+				_ = s.writePeer(cc, ToolsProgress{
 					V:        ProtocolVersion,
 					Type:     "tools.progress",
 					ID:       req.ID,
@@ -532,6 +557,9 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 			outcome = mapContextError(callCtx, err)
 		} else {
 			outcome, _ = catalog.Call(runCtx, req.Name, trimmedArgs)
+			if err := callCtx.Err(); err != nil {
+				outcome = mapContextError(callCtx, err)
+			}
 		}
 		elapsedMS := float64(time.Since(start).Microseconds()) / 1000.0
 
@@ -556,7 +584,7 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 		if outcome.IsError {
 			result.Error = outcome.Error
 		}
-		if err := writeFrame(cc.netConn, &cc.writeMu, result, s.maxFrameBytes); errors.Is(err, errFrameTooLarge) {
+		if err := s.writePeer(cc, result, s.maxFrameBytes); errors.Is(err, errFrameTooLarge) {
 			_ = s.sendError(cc, req.ID, "frame_too_large", fmt.Sprintf("tools.result exceeds %d byte limit", s.maxFrameBytes))
 		}
 	}()
