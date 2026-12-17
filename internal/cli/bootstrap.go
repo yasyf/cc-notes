@@ -31,23 +31,34 @@ func namedRepo(cmd *cobra.Command) (repo, source string, err error) {
 	if repo != "" {
 		return repo, "--repo", nil
 	}
-	return os.Getenv(repoEnv), "$" + repoEnv, nil
+	val, _ := store.LookupEnv(cmd.Context(), repoEnv)
+	return val, "$" + repoEnv, nil
 }
 
-// repoDir resolves the directory a command operates on: the --repo flag value
-// when set, else $CCN_REPO, otherwise the working directory. A set-but-missing
-// repository is a usage error rather than passing a nonexistent start path to
-// git rev-parse for repository discovery.
+func resolveWorkdirPath(ctx context.Context, path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	if wd, ok := store.Workdir(ctx); ok {
+		return filepath.Join(wd, path)
+	}
+	return path
+}
+
 func repoDir(cmd *cobra.Command) (string, error) {
 	repo, source, err := namedRepo(cmd)
 	if err != nil {
 		return "", err
 	}
 	if repo != "" {
+		repo = resolveWorkdirPath(cmd.Context(), repo)
 		if !dirExists(repo) {
 			return "", &UsageError{Err: fmt.Errorf("%s %s: not a directory", source, repo)}
 		}
 		return repo, nil
+	}
+	if dir, ok := store.Workdir(cmd.Context()); ok {
+		return dir, nil
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -123,7 +134,7 @@ func retainedStore(cmd *cobra.Command) (*store.Store, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if repo != "" {
+	if repo != "" && resolveWorkdirPath(cmd.Context(), repo) != r.Dir() {
 		return nil, false, nil
 	}
 	s, err := r.Store(cmd.Context())

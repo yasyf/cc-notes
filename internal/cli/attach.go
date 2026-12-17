@@ -25,12 +25,13 @@ func attachOps(ctx context.Context, cmd *cobra.Command, s *store.Store, paths []
 	seen := make(map[string]bool, len(paths))
 	ops := make([]model.Op, 0, len(paths))
 	for _, path := range paths {
-		name := filepath.Base(path)
+		resolved := resolveWorkdirPath(ctx, path)
+		name := filepath.Base(resolved)
 		if seen[name] {
 			return nil, &UsageError{Err: fmt.Errorf("--attach %s: duplicate attachment name %q in one invocation", path, name)}
 		}
 		seen[name] = true
-		att, guarded, err := s.AttachFile(ctx, path)
+		att, guarded, err := s.AttachFile(ctx, resolved)
 		if errors.Is(err, model.ErrInvalidValue) || errors.Is(err, os.ErrNotExist) {
 			return nil, &UsageError{Err: err}
 		}
@@ -78,12 +79,9 @@ func entityAttachments(ctx context.Context, c *notes.Client, atts []model.Attach
 	return out, nil
 }
 
-// readScript reads the validation script file at path and returns its
-// contents verbatim. The contents become a criterion's check command, run only
-// by task validate.
-func readScript(path string) (string, error) {
-	//nolint:gosec // G304: path is the operator-supplied validation-script file for this CLI; reading it is the intended behavior.
-	data, err := os.ReadFile(path)
+func readScript(ctx context.Context, path string) (string, error) {
+	resolved := resolveWorkdirPath(ctx, path)
+	data, err := os.ReadFile(resolved) //nolint:gosec
 	if err != nil {
 		return "", fmt.Errorf("read script %s: %w", path, err)
 	}

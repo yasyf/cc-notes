@@ -566,8 +566,7 @@ func readRowSpecs(cmd *cobra.Command, path string) ([]notes.RowSpec, error) {
 	if path == "-" {
 		data, err = io.ReadAll(cmd.InOrStdin())
 	} else {
-		//nolint:gosec // G304: path is the operator-supplied row file for this CLI; reading it is the intended behavior.
-		data, err = os.ReadFile(path)
+		data, err = os.ReadFile(resolveWorkdirPath(cmd.Context(), path)) //nolint:gosec
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read rows: %w", err)
