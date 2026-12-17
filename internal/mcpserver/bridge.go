@@ -99,15 +99,7 @@ func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, 
 		}
 	}
 	if b.retainedFor != nil {
-		targetDir := repo
-		if targetDir == "" {
-			targetDir, _ = store.Workdir(ctx)
-		} else if !filepath.IsAbs(targetDir) {
-			if wd, ok := store.Workdir(ctx); ok {
-				targetDir = filepath.Join(wd, targetDir)
-			}
-		}
-		if targetDir != "" {
+		if targetDir := effectiveRepoDir(ctx, repo); targetDir != "" {
 			if r := b.retainedFor(ctx, targetDir); r != nil {
 				ctx = store.WithRetained(ctx, r)
 			}
@@ -142,6 +134,25 @@ func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, 
 		}
 	}
 	return toolResult(out.String(), errBuf.String()), nil, nil
+}
+
+func effectiveRepoDir(ctx context.Context, repo string) string {
+	wd, hasWD := store.Workdir(ctx)
+	target := repo
+	if target == "" {
+		if hasWD {
+			target, _ = store.LookupCallEnv(ctx, "CCN_REPO")
+		} else {
+			target, _ = store.LookupEnv(ctx, "CCN_REPO")
+		}
+	}
+	if target == "" {
+		return wd
+	}
+	if !filepath.IsAbs(target) && hasWD {
+		return filepath.Join(wd, target)
+	}
+	return target
 }
 
 func runInstalled(ctx context.Context, installed string, argv []string) (*mcp.CallToolResult, any, error) {

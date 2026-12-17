@@ -50,11 +50,18 @@ func CallEnv(ctx context.Context) map[string]string {
 	return env
 }
 
-func LookupEnv(ctx context.Context, key string) (string, bool) {
+func LookupCallEnv(ctx context.Context, key string) (string, bool) {
 	if env, ok := ctx.Value(callEnvKey{}).(map[string]string); ok {
 		if value, exists := env[key]; exists {
 			return value, true
 		}
+	}
+	return "", false
+}
+
+func LookupEnv(ctx context.Context, key string) (string, bool) {
+	if value, ok := LookupCallEnv(ctx, key); ok {
+		return value, true
 	}
 	return os.LookupEnv(key)
 }

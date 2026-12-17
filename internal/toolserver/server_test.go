@@ -21,6 +21,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/cli"
 	"github.com/yasyf/cc-notes/internal/gittest"
 	"github.com/yasyf/cc-notes/internal/mcpserver"
+	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/internal/toolserver"
 )
 
@@ -727,5 +728,191 @@ func TestListenPermissionsStaleRecoveryAndPointer(t *testing.T) {
 	}
 	if ptr.V != 1 || ptr.Name != "cc-notes" || ptr.Socket != ptrLn.SocketPath || ptr.PID != os.Getpid() || ptr.Version != "1.2.3" {
 		t.Fatalf("unexpected pointer: %+v", ptr)
+	}
+}
+
+func TestCallEnvCCNRepoOverridesCWDAndRetainedPool(t *testing.T) {
+	repoA := initTestRepo(t, "Ada A", "ada@a.test")
+	repoB := initTestRepo(t, "Ben B", "ben@b.test")
+	t.Setenv("CCN_REPO", repoA)
+
+	_, sock := startTestServer(t, mcpserver.Config{}, 0)
+	c := dialTestClient(t, sock)
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "ccn-repo-abs",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "Abs CCN_REPO note", "body": "should land in B"},
+		"context": map[string]any{
+			"harness":    "pi",
+			"session_id": "sess-1",
+			"cwd":        repoA,
+			"env":        map[string]string{"CCN_REPO": repoB},
+		},
+	})
+	if res := c.recvMap(); res["is_error"] != false {
+		t.Fatalf("note_add with abs CCN_REPO failed: %#v", res)
+	}
+
+	relB, err := filepath.Rel(repoA, repoB)
+	if err != nil {
+		t.Fatalf("rel path: %v", err)
+	}
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "ccn-repo-rel",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "Rel CCN_REPO note", "body": "also in B"},
+		"context": map[string]any{
+			"harness":    "pi",
+			"session_id": "sess-1",
+			"cwd":        repoA,
+			"env":        map[string]string{"CCN_REPO": relB},
+		},
+	})
+	if res := c.recvMap(); res["is_error"] != false {
+		t.Fatalf("note_add with rel CCN_REPO failed: %#v", res)
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "cwd-ignores-daemon-ccn-repo",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "CWD B note", "body": "daemon CCN_REPO must not hijack"},
+		"context": map[string]any{
+			"harness":    "pi",
+			"session_id": "sess-1",
+			"cwd":        repoB,
+		},
+	})
+	if res := c.recvMap(); res["is_error"] != false {
+		t.Fatalf("note_add with cwd=B failed: %#v", res)
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "list-a",
+		"name":      "note_list",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoA},
+	})
+	listA := c.recvMap()
+	if itemsA := listA["structured_content"].([]any); len(itemsA) != 0 {
+		t.Fatalf("repoA note_list = %#v, want 0 items", itemsA)
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "list-b",
+		"name":      "note_list",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoB},
+	})
+	listB := c.recvMap()
+	if itemsB := listB["structured_content"].([]any); len(itemsB) != 3 {
+		t.Fatalf("repoB note_list len = %d (%#v), want 3", len(itemsB), itemsB)
+	}
+
+	retainedA, err := store.Retain(t.Context(), repoA)
+	if err != nil {
+		t.Fatalf("retain repoA: %v", err)
+	}
+	defer func() { _ = retainedA.Close() }()
+
+	cat := mcpserver.NewCatalog(mcpserver.Config{
+		Version: "0.0.0-test",
+		NewRoot: cli.NewRootCmd,
+		Label:   cli.Label,
+		Message: cli.Message,
+		Hint:    cli.Hint,
+		Store:   retainedA,
+	})
+	ctx := store.WithWorkdir(t.Context(), repoA)
+	ctx = store.WithCallEnv(ctx, map[string]string{"CCN_REPO": repoB})
+	outcome, found := cat.Call(ctx, "note_add", []byte(`{"title":"Fixed retained bypass","body":"must land in B"}`))
+	if !found || outcome.IsError {
+		t.Fatalf("catalog call with fixed retainedA + CCN_REPO=B failed: found=%v outcome=%+v", found, outcome)
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "list-a-after",
+		"name":      "note_list",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoA},
+	})
+	if itemsA := c.recvMap()["structured_content"].([]any); len(itemsA) != 0 {
+		t.Fatalf("repoA note_list after fixed retained call = %#v, want 0", itemsA)
+	}
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "list-b-after",
+		"name":      "note_list",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoB},
+	})
+	if itemsB := c.recvMap()["structured_content"].([]any); len(itemsB) != 4 {
+		t.Fatalf("repoB note_list after fixed retained call len = %d, want 4", len(itemsB))
+	}
+}
+
+func TestSessionPrecedenceOverDaemonEnv(t *testing.T) {
+	repo := initTestRepo(t, "Ada", "ada@example.test")
+	t.Setenv("CC_NOTES_SESSION_ID", "daemon-sess")
+
+	_, sock := startTestServer(t, mcpserver.Config{}, 0)
+	c := dialTestClient(t, sock)
+
+	historySession := func(noteID string) string {
+		t.Helper()
+		c.send(map[string]any{
+			"v": 1, "type": "tools.call", "id": "hist-" + noteID,
+			"name":      "history",
+			"arguments": map[string]any{"id": noteID},
+			"context":   map[string]any{"harness": "pi", "session_id": "reader-sess", "cwd": repo},
+		})
+		res := c.recvMap()
+		if res["is_error"] != false {
+			t.Fatalf("history %s failed: %#v", noteID, res)
+		}
+		entries := res["structured_content"].([]any)
+		if len(entries) == 0 {
+			t.Fatalf("history %s empty", noteID)
+		}
+		sess, _ := entries[0].(map[string]any)["session"].(string)
+		return sess
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "sess-from-context",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "From context.session_id", "body": "body"},
+		"context": map[string]any{
+			"harness":    "pi",
+			"session_id": "call-sess",
+			"cwd":        repo,
+		},
+	})
+	res1 := c.recvMap()
+	if res1["is_error"] != false {
+		t.Fatalf("note_add failed: %#v", res1)
+	}
+	id1 := res1["structured_content"].(map[string]any)["id"].(string)
+	if got := historySession(id1); got != "call-sess" {
+		t.Fatalf("note session = %q, want %q", got, "call-sess")
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "sess-from-call-env",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "From context.env", "body": "body"},
+		"context": map[string]any{
+			"harness":    "pi",
+			"session_id": "call-sess",
+			"cwd":        repo,
+			"env":        map[string]string{"CC_NOTES_SESSION_ID": "env-sess"},
+		},
+	})
+	res2 := c.recvMap()
+	if res2["is_error"] != false {
+		t.Fatalf("note_add with call env failed: %#v", res2)
+	}
+	id2 := res2["structured_content"].(map[string]any)["id"].(string)
+	if got := historySession(id2); got != "env-sess" {
+		t.Fatalf("note session with call env = %q, want %q", got, "env-sess")
 	}
 }

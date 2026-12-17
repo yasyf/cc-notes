@@ -31,7 +31,12 @@ func namedRepo(cmd *cobra.Command) (repo, source string, err error) {
 	if repo != "" {
 		return repo, "--repo", nil
 	}
-	val, _ := store.LookupEnv(cmd.Context(), repoEnv)
+	ctx := cmd.Context()
+	if _, scoped := store.Workdir(ctx); scoped {
+		val, _ := store.LookupCallEnv(ctx, repoEnv)
+		return val, "$" + repoEnv, nil
+	}
+	val, _ := store.LookupEnv(ctx, repoEnv)
 	return val, "$" + repoEnv, nil
 }
 
@@ -130,15 +135,39 @@ func retainedStore(cmd *cobra.Command) (*store.Store, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	repo, err := cmd.Flags().GetString("repo")
+	target, err := effectiveRetainedTarget(cmd)
 	if err != nil {
 		return nil, false, err
 	}
-	if repo != "" && resolveWorkdirPath(cmd.Context(), repo) != r.Dir() {
+	if target != "" && !sameDirPath(target, r.Dir()) {
 		return nil, false, nil
 	}
 	s, err := r.Store(cmd.Context())
 	return s, true, err
+}
+
+func effectiveRetainedTarget(cmd *cobra.Command) (string, error) {
+	repo, _, err := namedRepo(cmd)
+	if err != nil {
+		return "", err
+	}
+	if repo != "" {
+		return resolveWorkdirPath(cmd.Context(), repo), nil
+	}
+	if wd, ok := store.Workdir(cmd.Context()); ok {
+		return wd, nil
+	}
+	return "", nil
+}
+
+func sameDirPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ia, errA := os.Stat(ca)
+	ib, errB := os.Stat(cb)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
 // resolveBranch returns value verbatim when provided — the flag was explicitly

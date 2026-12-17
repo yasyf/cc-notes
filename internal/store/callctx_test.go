@@ -1,0 +1,30 @@
+package store_test
+
+import (
+	"testing"
+
+	"github.com/yasyf/cc-notes/internal/store"
+)
+
+func TestSessionPrecedence(t *testing.T) {
+	t.Setenv("CC_NOTES_SESSION_ID", "daemon-sess")
+
+	if got := store.Session(t.Context()); got != "daemon-sess" {
+		t.Fatalf("Session(process env only) = %q, want %q", got, "daemon-sess")
+	}
+
+	ctxWithSession := store.WithSession(t.Context(), "call-sess")
+	if got := store.Session(ctxWithSession); got != "call-sess" {
+		t.Fatalf("Session(context.session_id over daemon env) = %q, want %q", got, "call-sess")
+	}
+
+	ctxWithEnv := store.WithCallEnv(ctxWithSession, map[string]string{"CC_NOTES_SESSION_ID": "explicit-env-sess"})
+	if got := store.Session(ctxWithEnv); got != "explicit-env-sess" {
+		t.Fatalf("Session(explicit call env over context.session_id) = %q, want %q", got, "explicit-env-sess")
+	}
+
+	ctxWithEmptyEnv := store.WithCallEnv(ctxWithSession, map[string]string{"CC_NOTES_SESSION_ID": ""})
+	if got := store.Session(ctxWithEmptyEnv); got != "" {
+		t.Fatalf("Session(explicit empty call env) = %q, want empty", got)
+	}
+}

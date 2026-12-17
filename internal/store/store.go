@@ -357,10 +357,13 @@ func (s *Store) actor(ctx context.Context) (name, email string, err error) {
 }
 
 func Session(ctx context.Context) string {
-	if value, ok := LookupEnv(ctx, sessionEnv); ok {
+	if value, ok := LookupCallEnv(ctx, sessionEnv); ok {
 		return value
 	}
 	if value, ok := SessionOverride(ctx); ok {
+		return value
+	}
+	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
 	if value, ok := LookupEnv(ctx, grokSessionEnv); ok && value != "" {
