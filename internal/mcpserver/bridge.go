@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -158,36 +157,10 @@ func effectiveRepoDir(ctx context.Context, repo string) string {
 
 func runInstalled(ctx context.Context, installed string, argv []string) (*mcp.CallToolResult, any, error) {
 	cmd := exec.CommandContext(ctx, installed, argv...) //nolint:gosec
-	if wd, ok := store.Workdir(ctx); ok {
-		cmd.Dir = wd
-	}
-	callEnv := store.CallEnv(ctx)
-	sessionID, hasSession := store.SessionOverride(ctx)
-	if len(callEnv) > 0 || hasSession {
-		env := append([]string(nil), os.Environ()...)
-		if hasSession {
-			if _, overridden := callEnv["CC_NOTES_SESSION"]; !overridden {
-				env = append(env, "CC_NOTES_SESSION="+sessionID)
-			}
-		}
-		for k, v := range callEnv {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
 	var out, errBuf bytes.Buffer
-	var errWriter io.Writer = &errBuf
-	var progressWriter *lineProgressWriter
-	if fn, ok := progressFrom(ctx); ok {
-		progressWriter = &lineProgressWriter{buf: &errBuf, emit: fn}
-		errWriter = progressWriter
-	}
-	cmd.Stdout, cmd.Stderr = &out, errWriter
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
 	var exit *exec.ExitError
 	err := cmd.Run()
-	if progressWriter != nil {
-		progressWriter.Flush()
-	}
 	switch {
 	case errors.As(err, &exit):
 		return nil, nil, errors.New(strings.TrimSpace(errBuf.String()))

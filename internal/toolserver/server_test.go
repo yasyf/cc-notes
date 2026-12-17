@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1283,4 +1284,138 @@ func TestListenRefusesNonSocketAndOnlyUnlinksStaleSocket(t *testing.T) {
 		t.Fatalf("Listen did not recover confirmed stale socket: %v", err)
 	}
 	_ = recovered.Close()
+}
+
+func TestUpgradeDrainsInFlightRejectsNewCallsAndExits(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var upgraded atomic.Bool
+
+	newRoot := func() *cobra.Command {
+		root := cli.NewRootCmd()
+		for _, sub := range root.Commands() {
+			if sub.Name() == "status" {
+				sub.RunE = func(cmd *cobra.Command, _ []string) error {
+					started <- struct{}{}
+					<-release
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), `{"ok":true}`)
+					return nil
+				}
+			}
+		}
+		return root
+	}
+	successor := func() string {
+		if upgraded.Load() {
+			return "/upgraded/cc-notes"
+		}
+		return ""
+	}
+	cat := mcpserver.NewCatalog(mcpserver.Config{
+		Version:   "0.0.0-test",
+		NewRoot:   newRoot,
+		Label:     cli.Label,
+		Message:   cli.Message,
+		Hint:      cli.Hint,
+		Successor: successor,
+	})
+	srv := toolserver.New(toolserver.Options{
+		Name:                 "cc-notes",
+		Version:              "0.0.0-test",
+		Catalog:              cat,
+		Successor:            successor,
+		UpgradeCheckInterval: 20 * time.Millisecond,
+	})
+	sockDir := shortTempDir(t)
+	ln, err := toolserver.Listen(toolserver.ListenOptions{
+		Name:       "cc-notes",
+		Version:    "0.0.0-test",
+		SocketPath: filepath.Join(sockDir, "cc-notes.sock"),
+	})
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		_ = ln.Close()
+	})
+
+	busyClient := dialTestClient(t, ln.SocketPath)
+	busyClient.send(map[string]any{"v": 1, "type": "health.ping", "id": "p-busy"})
+	_ = busyClient.recvMap()
+
+	idleClient := dialTestClient(t, ln.SocketPath)
+	idleClient.send(map[string]any{"v": 1, "type": "health.ping", "id": "p-idle"})
+	_ = idleClient.recvMap()
+
+	busyClient.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "inflight-1",
+		"name":      "status",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir()},
+	})
+	<-started
+
+	upgraded.Store(true)
+
+	if err := idleClient.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idleClient.reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected idle peer to receive EOF on upgrade drain, got %v", err)
+	}
+
+	if conn, err := net.DialTimeout("unix", ln.SocketPath, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatal("expected listener to stop accepting new connections during upgrade drain")
+	}
+
+	busyClient.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "rejected-call",
+		"name":      "status",
+		"arguments": map[string]any{},
+		"context":   map[string]any{"harness": "pi", "session_id": "s1", "cwd": t.TempDir()},
+	})
+	rejCall := busyClient.recvMap()
+	if rejCall["type"] != "error" || rejCall["id"] != "rejected-call" || rejCall["code"] != "session_closing" || rejCall["retryable"] != true {
+		t.Fatalf("rejected call frame = %#v, want retryable session_closing", rejCall)
+	}
+
+	busyClient.send(map[string]any{"v": 1, "type": "tools.list", "id": "rejected-list"})
+	rejList := busyClient.recvMap()
+	if rejList["type"] != "error" || rejList["id"] != "rejected-list" || rejList["code"] != "session_closing" || rejList["retryable"] != true {
+		t.Fatalf("rejected list frame = %#v, want retryable session_closing", rejList)
+	}
+
+	select {
+	case err := <-serveDone:
+		t.Fatalf("Serve exited before in-flight call drained: %v", err)
+	default:
+	}
+
+	close(release)
+
+	res := busyClient.recvMap()
+	if res["type"] != "tools.result" || res["id"] != "inflight-1" || res["is_error"] != false {
+		t.Fatalf("in-flight result = %#v, want success tools.result", res)
+	}
+
+	if err := busyClient.conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := busyClient.reader.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected busy peer to receive EOF after in-flight call drained, got %v", err)
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned error after drain: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit after draining in-flight calls")
+	}
 }

@@ -17,37 +17,43 @@ import (
 	"github.com/yasyf/cc-notes/internal/store"
 )
 
-const DefaultWriteTimeout = 5 * time.Second
+const (
+	DefaultWriteTimeout         = 5 * time.Second
+	DefaultUpgradeCheckInterval = 5 * time.Second
+)
 
 type Options struct {
-	Name             string
-	Version          string
-	Namespace        ToolNamespace
-	DefaultExposure  string
-	Catalog          *mcpserver.Catalog
-	MaxFrameBytes    int
-	DefaultTimeoutMS int
-	WriteTimeout     time.Duration
-	Successor        func() string
+	Name                 string
+	Version              string
+	Namespace            ToolNamespace
+	DefaultExposure      string
+	Catalog              *mcpserver.Catalog
+	MaxFrameBytes        int
+	DefaultTimeoutMS     int
+	WriteTimeout         time.Duration
+	UpgradeCheckInterval time.Duration
+	Successor            func() string
 }
 
 type Server struct {
-	name             string
-	version          string
-	namespace        ToolNamespace
-	defaultExposure  string
-	maxFrameBytes    int
-	defaultTimeoutMS int
-	writeTimeout     time.Duration
-	startedAt        time.Time
-	successor        func() string
+	name                 string
+	version              string
+	namespace            ToolNamespace
+	defaultExposure      string
+	maxFrameBytes        int
+	defaultTimeoutMS     int
+	writeTimeout         time.Duration
+	upgradeCheckInterval time.Duration
+	startedAt            time.Time
+	successor            func() string
 
-	catalogMu     sync.RWMutex
-	catalog       *mcpserver.Catalog
-	lastSuccessor string
+	catalogMu sync.RWMutex
+	catalog   *mcpserver.Catalog
 
-	connsMu sync.Mutex
-	conns   map[*clientConn]struct{}
+	connsMu  sync.Mutex
+	conns    map[*clientConn]struct{}
+	listener net.Listener
+	draining bool
 }
 
 type clientConn struct {
@@ -56,6 +62,7 @@ type clientConn struct {
 
 	inflightMu sync.Mutex
 	inflight   map[string]context.CancelCauseFunc
+	draining   bool
 	closed     bool
 }
 
@@ -102,18 +109,23 @@ func New(opts Options) *Server {
 	if writeTimeout <= 0 {
 		writeTimeout = DefaultWriteTimeout
 	}
+	upgradeInterval := opts.UpgradeCheckInterval
+	if upgradeInterval <= 0 {
+		upgradeInterval = DefaultUpgradeCheckInterval
+	}
 	return &Server{
-		name:             name,
-		version:          version,
-		namespace:        ns,
-		defaultExposure:  exposure,
-		maxFrameBytes:    maxFrame,
-		defaultTimeoutMS: timeoutMS,
-		writeTimeout:     writeTimeout,
-		startedAt:        time.Now(),
-		successor:        opts.Successor,
-		catalog:          opts.Catalog,
-		conns:            map[*clientConn]struct{}{},
+		name:                 name,
+		version:              version,
+		namespace:            ns,
+		defaultExposure:      exposure,
+		maxFrameBytes:        maxFrame,
+		defaultTimeoutMS:     timeoutMS,
+		writeTimeout:         writeTimeout,
+		upgradeCheckInterval: upgradeInterval,
+		startedAt:            time.Now(),
+		successor:            opts.Successor,
+		catalog:              opts.Catalog,
+		conns:                map[*clientConn]struct{}{},
 	}
 }
 
@@ -162,26 +174,63 @@ func (s *Server) NotifyToolsChanged(reason string) {
 	wg.Wait()
 }
 
-func (s *Server) checkSuccessorUpgrade() {
-	if s.successor == nil {
+func (s *Server) isDraining() bool {
+	s.connsMu.Lock()
+	draining := s.draining
+	s.connsMu.Unlock()
+	return draining
+}
+
+func (s *Server) beginDrain(exclude *clientConn) {
+	s.connsMu.Lock()
+	if s.draining {
+		s.connsMu.Unlock()
 		return
 	}
-	installed := s.successor()
-	if installed == "" {
-		return
+	s.draining = true
+	ln := s.listener
+	targets := make([]*clientConn, 0, len(s.conns))
+	for cc := range s.conns {
+		targets = append(targets, cc)
 	}
-	s.catalogMu.Lock()
-	changed := installed != s.lastSuccessor
-	if changed {
-		s.lastSuccessor = installed
+	s.connsMu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
 	}
-	s.catalogMu.Unlock()
-	if changed {
-		s.NotifyToolsChanged("binary_upgraded")
+	for _, cc := range targets {
+		cc.markDraining(cc != exclude)
 	}
 }
 
+func (s *Server) checkUpgrade(exclude *clientConn) bool {
+	if s.isDraining() {
+		return true
+	}
+	if s.successor == nil || s.successor() == "" {
+		return false
+	}
+	s.beginDrain(exclude)
+	return true
+}
+
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	s.connsMu.Lock()
+	s.listener = ln
+	alreadyDraining := s.draining
+	s.connsMu.Unlock()
+	if alreadyDraining {
+		_ = ln.Close()
+		return nil
+	}
+	defer func() {
+		s.connsMu.Lock()
+		if s.listener == ln {
+			s.listener = nil
+		}
+		s.connsMu.Unlock()
+	}()
+
 	var wg sync.WaitGroup
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = ln.Close()
@@ -189,11 +238,36 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	})
 	defer stopClose()
 
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	var watchWG sync.WaitGroup
+	if s.successor != nil {
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			ticker := time.NewTicker(s.upgradeCheckInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+					if s.checkUpgrade(nil) {
+						return
+					}
+				}
+			}
+		}()
+	}
+	defer func() {
+		cancelWatch()
+		watchWG.Wait()
+	}()
+
 	for {
 		netConn, err := ln.Accept()
 		if err != nil {
 			wg.Wait()
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if ctx.Err() != nil || s.isDraining() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return err
@@ -202,7 +276,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			netConn:  netConn,
 			inflight: map[string]context.CancelCauseFunc{},
 		}
-		s.addConn(cc)
+		if !s.addConn(cc) {
+			_ = netConn.Close()
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -211,10 +288,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 }
 
-func (s *Server) addConn(cc *clientConn) {
+func (s *Server) addConn(cc *clientConn) bool {
 	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.draining {
+		return false
+	}
 	s.conns[cc] = struct{}{}
-	s.connsMu.Unlock()
+	return true
 }
 
 func (s *Server) removeConn(cc *clientConn) {
@@ -235,6 +316,25 @@ func (s *Server) closeAllConns() {
 	}
 }
 
+func (cc *clientConn) markDraining(closeIfIdle bool) {
+	cc.inflightMu.Lock()
+	cc.draining = true
+	idle := len(cc.inflight) == 0
+	cc.inflightMu.Unlock()
+	if closeIfIdle && idle {
+		_ = cc.netConn.Close()
+	}
+}
+
+func (cc *clientConn) closeIfDrained() {
+	cc.inflightMu.Lock()
+	shouldClose := cc.draining && len(cc.inflight) == 0
+	cc.inflightMu.Unlock()
+	if shouldClose {
+		_ = cc.netConn.Close()
+	}
+}
+
 func (cc *clientConn) cancelAll() {
 	cc.inflightMu.Lock()
 	cc.closed = true
@@ -249,23 +349,27 @@ func (cc *clientConn) cancelAll() {
 	}
 }
 
-func (cc *clientConn) registerInflight(id string, cancel context.CancelCauseFunc) bool {
+func (cc *clientConn) registerInflight(id string, cancel context.CancelCauseFunc) (admitted, draining bool) {
 	cc.inflightMu.Lock()
 	defer cc.inflightMu.Unlock()
-	if cc.closed {
-		return false
+	if cc.closed || cc.draining {
+		return false, cc.draining
 	}
 	if _, exists := cc.inflight[id]; exists {
-		return false
+		return false, false
 	}
 	cc.inflight[id] = cancel
-	return true
+	return true, false
 }
 
 func (cc *clientConn) finishInflight(id string) {
 	cc.inflightMu.Lock()
 	delete(cc.inflight, id)
+	shouldClose := cc.draining && len(cc.inflight) == 0
 	cc.inflightMu.Unlock()
+	if shouldClose {
+		_ = cc.netConn.Close()
+	}
 }
 
 func (cc *clientConn) cancelInflight(id, reason string) {
@@ -420,6 +524,19 @@ func (s *Server) handleHealthPing(cc *clientConn, line []byte) {
 	}, DefaultControlFrameBytes)
 }
 
+func (s *Server) sendClosing(cc *clientConn, id string) {
+	retryable := true
+	_ = s.writePeer(cc, ProtocolError{
+		V:         ProtocolVersion,
+		Type:      "error",
+		ID:        id,
+		Code:      "session_closing",
+		Message:   "daemon restarting for binary upgrade",
+		Retryable: &retryable,
+	}, DefaultControlFrameBytes)
+	cc.closeIfDrained()
+}
+
 func (s *Server) handleToolsList(cc *clientConn, line []byte) {
 	var req ToolsListRequest
 	if err := decodeStrict(line, &req); err != nil {
@@ -428,6 +545,10 @@ func (s *Server) handleToolsList(cc *clientConn, line []byte) {
 	}
 	if req.ID == "" {
 		_ = s.sendError(cc, "", "invalid_request", "tools.list requires id")
+		return
+	}
+	if s.checkUpgrade(cc) {
+		s.sendClosing(cc, req.ID)
 		return
 	}
 	catalog := s.currentCatalog()
@@ -480,6 +601,10 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 		_ = s.sendError(cc, req.ID, "invalid_request", "tools.call requires id and name")
 		return
 	}
+	if s.checkUpgrade(cc) {
+		s.sendClosing(cc, req.ID)
+		return
+	}
 	trimmedArgs := bytes.TrimSpace(req.Arguments)
 	if len(trimmedArgs) == 0 || trimmedArgs[0] != '{' {
 		_ = s.sendError(cc, req.ID, "invalid_request", "tools.call requires arguments object")
@@ -505,9 +630,14 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 	}
 	callCtx, cancelCause := context.WithCancelCause(connCtx)
 	callCtx, deadlineCancel := context.WithDeadline(callCtx, deadline)
-	if !cc.registerInflight(req.ID, cancelCause) {
+	admitted, draining := cc.registerInflight(req.ID, cancelCause)
+	if !admitted {
 		deadlineCancel()
 		cancelCause(nil)
+		if draining {
+			s.sendClosing(cc, req.ID)
+			return
+		}
 		_ = s.sendError(cc, req.ID, "invalid_request", fmt.Sprintf("duplicate in-flight request id %q", req.ID))
 		return
 	}
@@ -522,8 +652,6 @@ func (s *Server) handleToolsCall(connCtx context.Context, cc *clientConn, line [
 			deadlineCancel()
 			cancelCause(nil)
 		}()
-
-		s.checkSuccessorUpgrade()
 
 		runCtx := store.WithWorkdir(callCtx, req.Context.CWD)
 		runCtx = store.WithSession(runCtx, req.Context.SessionID)
@@ -625,10 +753,12 @@ func ServeUDS(ctx context.Context, cfg mcpserver.Config, listenOpts ListenOption
 	defer pool.Close()
 
 	cfg.RetainedFor = pool.Get
-	if cfg.Successor == nil {
+	successor := cfg.Successor
+	cfg.Successor = nil
+	if successor == nil {
 		if self, err := os.Executable(); err == nil {
 			if succ, err := mcpserver.Successor(self, os.Args[0]); err == nil {
-				cfg.Successor = succ
+				successor = succ
 			}
 		}
 	}
@@ -657,7 +787,7 @@ func ServeUDS(ctx context.Context, cfg mcpserver.Config, listenOpts ListenOption
 		},
 		DefaultExposure: "deferred",
 		Catalog:         catalog,
-		Successor:       cfg.Successor,
+		Successor:       successor,
 	})
 	return srv.Serve(ctx, ln)
 }

@@ -101,7 +101,6 @@ func NewCatalog(cfg Config) *Catalog {
 		hint:        cfg.Hint,
 		retained:    cfg.Store,
 		retainedFor: cfg.RetainedFor,
-		successor:   cfg.Successor,
 	}
 	c := &Catalog{
 		byName:       map[string]int{},

@@ -45,11 +45,6 @@ func WithCallEnv(ctx context.Context, env map[string]string) context.Context {
 	return context.WithValue(ctx, callEnvKey{}, copied)
 }
 
-func CallEnv(ctx context.Context) map[string]string {
-	env, _ := ctx.Value(callEnvKey{}).(map[string]string)
-	return env
-}
-
 func LookupCallEnv(ctx context.Context, key string) (string, bool) {
 	if env, ok := ctx.Value(callEnvKey{}).(map[string]string); ok {
 		if value, exists := env[key]; exists {
