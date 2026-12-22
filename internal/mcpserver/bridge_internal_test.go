@@ -83,6 +83,48 @@ func TestSuccessorNamesTheBinaryAnUpgradeInstalled(t *testing.T) {
 	}
 }
 
+func TestSuccessorDetectsHomebrewSymlinkUpgrade(t *testing.T) {
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	install := func(version string) string {
+		cellar := filepath.Join(root, "Cellar", "cc-notes", version, "bin", "cc-notes")
+		if err := os.MkdirAll(filepath.Dir(cellar), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		//nolint:gosec // G306: the fixture stands in for an installed executable.
+		if err := os.WriteFile(cellar, []byte("#!/bin/sh\necho "+version+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		next := filepath.Join(binDir, "cc-notes.next")
+		if err := os.Symlink(filepath.Join("..", "Cellar", "cc-notes", version, "bin", "cc-notes"), next); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(binDir, "cc-notes")
+		if err := os.Rename(next, link); err != nil {
+			t.Fatal(err)
+		}
+		return link
+	}
+	link := install("1.0.0")
+	next, err := successor(link, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != "" {
+		t.Fatalf("successor before the upgrade = %q, want none", got)
+	}
+	install("2.0.0")
+	if err := os.RemoveAll(filepath.Join(root, "Cellar", "cc-notes", "1.0.0")); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != link {
+		t.Fatalf("successor after the upgrade = %q, want %q", got, link)
+	}
+}
+
 func TestBridgeRunsEveryCallWithTheUpgradedBinary(t *testing.T) {
 	dir := t.TempDir()
 	installed := filepath.Join(dir, "cc-notes")

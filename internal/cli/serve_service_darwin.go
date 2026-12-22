@@ -18,10 +18,6 @@ func serveServiceAgent() (launchd.Agent, error) {
 	if err != nil {
 		return launchd.Agent{}, fmt.Errorf("cc-notes service: resolve executable: %w", err)
 	}
-	program, err := filepath.EvalSymlinks(executable)
-	if err != nil {
-		return launchd.Agent{}, fmt.Errorf("cc-notes service: resolve executable links: %w", err)
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return launchd.Agent{}, fmt.Errorf("cc-notes service: resolve home directory: %w", err)
@@ -31,7 +27,7 @@ func serveServiceAgent() (launchd.Agent, error) {
 		return launchd.Agent{}, fmt.Errorf("cc-notes service: resolve cc-notes home: %w", err)
 	}
 	return toolserver.ServiceAgent(
-		program,
+		executable,
 		toolserver.DefaultSocketPath(home),
 		filepath.Join(root, "serve.log"),
 	)
