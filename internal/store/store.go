@@ -41,13 +41,14 @@ import (
 const actorEnv = "CC_NOTES_ACTOR"
 
 // sessionEnv overrides the agent session id stamped on each write; when unset,
-// grokSessionEnv, claudeSessionEnv, and cursorAgentSocketEnv (or
+// grokSessionEnv, piSessionEnv, claudeSessionEnv, and cursorAgentSocketEnv (or
 // defaultCursorAgentSocket on disk when cursorAgentSocketEnv is unset) are
 // checked in order. sessionEnv set but empty suppresses stamping;
 // cursorAgentSocketEnv set but empty suppresses the default socket fallback.
 const (
 	sessionEnv           = "CC_NOTES_SESSION_ID"
 	grokSessionEnv       = "GROK_SESSION_ID"
+	piSessionEnv         = "PI_SESSION_ID"
 	claudeSessionEnv     = "CLAUDE_CODE_SESSION_ID"
 	cursorAgentSocketEnv = "CURSOR_AGENT_SOCKET"
 	cursorAgentIDPath    = "/v1/meta-data/agent/id"
@@ -181,7 +182,7 @@ type policyMemo struct {
 // write: the CC_NOTES_ACTOR environment variable ("Name <email>") when set —
 // a malformed value is an error, never a fallback — otherwise git's author
 // identity for the repository. Each write also stamps the agent session id
-// from CC_NOTES_SESSION_ID, falling back to GROK_SESSION_ID,
+// from CC_NOTES_SESSION_ID, falling back to GROK_SESSION_ID, PI_SESSION_ID,
 // CLAUDE_CODE_SESSION_ID, and CURSOR_AGENT_SOCKET (or /run/cursor/api.sock
 // when present on Cursor Cloud VMs), omitted when none resolves.
 func Open(dir string) (*Store, error) {
@@ -368,6 +369,9 @@ func Session(ctx context.Context) string {
 		return value
 	}
 	if value, ok := LookupEnv(ctx, grokSessionEnv); ok && value != "" {
+		return value
+	}
+	if value, ok := LookupEnv(ctx, piSessionEnv); ok && value != "" {
 		return value
 	}
 	if value, ok := LookupEnv(ctx, claudeSessionEnv); ok && value != "" {

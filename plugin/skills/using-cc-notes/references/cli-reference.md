@@ -748,7 +748,7 @@ README's MCP-server section); run it by hand only to drive cc-notes from another
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--dir <path>` | `--repo`, else `$CCN_REPO`, else `$CC_NOTES_PROJECT_DIR`, else `$CURSOR_PROJECT_DIR`, else `$CLAUDE_PROJECT_DIR`, else cwd | Repository the server operates on |
+| `--dir <path>` | `--repo`, else `$CCN_REPO`, else `$CC_NOTES_PROJECT_DIR`, else `$CURSOR_PROJECT_DIR`, else `$PI_PROJECT_DIR`, else `$CLAUDE_PROJECT_DIR`, else cwd | Repository the server operates on |
 
 Every tool also takes an optional `repo` property, the tool form of `--repo`. A server whose
 directory is not inside a repository, as when Claude Code starts a session in `$HOME`, still
@@ -2705,7 +2705,7 @@ $ cc-notes ledger row set 4f1c9ad --key 21052 --field hold_reason="waiting on #2
 
 `row set --session` takes no ID: it writes to this agent session's commitments ledger, the active
 ledger labelled `session:<id>` for the session id writes stamp (`CC_NOTES_SESSION_ID`, else
-`GROK_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`), created as a local ledger on first use. Record a
+`GROK_SESSION_ID`, else `PI_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`), created as a local ledger on first use. Record a
 row whenever you promise something or delegate work; the compaction restore shows every row whose
 `status` is not `done` or `dropped`, and a done row's `answers` field names the answer ids it
 settles, which then stop restoring too. Close a row only on an observation that proves its `done`
