@@ -11544,6 +11544,8 @@ def test_pi_native_relay_and_daemon_tools(monkeypatch, tmp_path) -> None:
         ]
         for tool_name, tool_input in relay_cases:
             evt = _pi_event("tool_call", {"toolName": tool_name, "input": tool_input}, session_dir=tmp_path / tool_name, cwd=tmp_path)
+            if tool_name.startswith("mcp__ccu__"):
+                check(f"pi relay ({tool_name}): matches CcuMcpRelay", CcuMcpRelay().check(evt))
             monkeypatch.setattr(evt.ctx, "call_cli", lambda *_a, **_kw: SLOWER_RULING)
             monkeypatch.setattr(
                 evt.ctx,
@@ -11561,6 +11563,20 @@ def test_pi_native_relay_and_daemon_tools(monkeypatch, tmp_path) -> None:
         readonly_ccu = _pi_event("tool_call", {"toolName": "mcp__ccu__show", "input": {}}, session_dir=tmp_path / "ccu-show", cwd=tmp_path)
         check("pi relay: read-only mcp__ccu__show does not match CcuMcpRelay", not CcuMcpRelay().check(readonly_ccu))
 
+    claude_overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "claude", "HOOKS_CCN_REPOS": ""},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="claude-sess-relay",
+    )
+    with reqenv.use_request(claude_overrides):
+        for tool_name, tool_input in relay_cases:
+            if not tool_name.startswith("mcp__ccu__"):
+                continue
+            claude_evt = mock_tool_event(tool=tool_name, event=Event.PreToolUse, tool_input=tool_input)
+            check(f"claude relay ({tool_name}): does not match CcuMcpRelay", not CcuMcpRelay().check(claude_evt))
+
+    with reqenv.use_request(overrides):
         touch_dir = tmp_path / "pi-touch"
         touch_evt = _pi_event(
             "tool_result",

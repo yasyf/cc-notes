@@ -363,7 +363,7 @@ def ccu_mcp_verb(tool_name: str | None) -> str | None:
 
 class CcuMcpRelay(CustomCondition):
     def check(self, evt: BaseHookEvent) -> bool:
-        return ccu_mcp_verb(evt.tool_name) is not None
+        return reqenv.provider() == "pi" and ccu_mcp_verb(evt.tool_name) is not None
 
 
 def ccu_mcp_relayed_text(verb: str, raw: Mapping[str, Any]) -> str:
@@ -555,6 +555,27 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
             commands={"cc-notes answer match": SLOWER_RULING},
             decide=SLOWER_CLOSE,
         ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="mcp__ccu__steer",
+            tool_input={"job": "drive-a", "text": "S3 Express is out because it is slower"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
+        Input(
+            tool="mcp__ccu__ask",
+            tool_input={"job": "drive-a", "words": "Keep the slower option?"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
+        Input(
+            tool="mcp__ccu__task",
+            tool_input={"job": "drive-a", "brief": "Drop the slower S3 Express"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
         Input(
             tool="AskUserQuestion",
             tool_input={"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}, {"label": "Drop it"}]}]},
