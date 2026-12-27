@@ -4,7 +4,7 @@ import contextvars
 import json
 import os
 import shlex
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -12,6 +12,7 @@ from typing import Any
 from captain_hook import (
     Allow,
     BaseHookEvent,
+    CustomCondition,
     Event,
     FileFixture,
     FromSubagent,
@@ -47,6 +48,7 @@ RELAY_HEADER_LEAD = (
 RELAY_HEADER = f"{RELAY_HEADER_LEAD} `cc-notes answer show <id>` reads one:"
 RELAY_PICK_QUESTION = PROMPT_ANSWER_INSTRUCTIONS
 CCU_RELAY_VERBS = frozenset({"steer", "ask", "decide", "task"})
+CCU_MCP_SERVERS = frozenset({"ccu", "plugin_ccu_ccu", "user-ccu"})
 REDIRECT_OPS = frozenset({"<", ">", ">>", "<<<", "&>"})
 HEREDOC_OPS = frozenset({"<<", "<<-"})
 STOP_OPS = frozenset({";", "&&", "||", "|", "|&", "&", "\n"})
@@ -337,16 +339,60 @@ def ccu_relayed_text(evt: BaseHookEvent, call: Call) -> str:
         return said
 
 
+def ccu_mcp_verb(tool_name: str | None) -> str | None:
+    if not tool_name:
+        return None
+    if tool_name.startswith("mcp__"):
+        match tool_name.split("__", 2):
+            case ["mcp", server, tool] if server in CCU_MCP_SERVERS and tool in CCU_RELAY_VERBS:
+                return tool
+            case _:
+                return None
+    if tool_name.startswith("MCP:"):
+        rest = tool_name[4:]
+        for sep in (":", "/"):
+            if sep in rest:
+                server, tool = rest.split(sep, 1)
+                return tool if server in CCU_MCP_SERVERS and tool in CCU_RELAY_VERBS else None
+        return None
+    if tool_name.startswith("user-ccu-"):
+        tool = tool_name[len("user-ccu-") :]
+        return tool if tool in CCU_RELAY_VERBS else None
+    return None
+
+
+class CcuMcpRelay(CustomCondition):
+    def check(self, evt: BaseHookEvent) -> bool:
+        return reqenv.provider() == "pi" and ccu_mcp_verb(evt.tool_name) is not None
+
+
+def ccu_mcp_relayed_text(verb: str, raw: Mapping[str, Any]) -> str:
+    match verb:
+        case "steer":
+            keys: tuple[str, ...] = ("text", "brief")
+        case "ask":
+            keys = ("words", "deliverable")
+        case "task":
+            keys = ("brief", "advances", "pick")
+        case "decide":
+            return " ".join(doc_strings(raw))
+        case _:
+            return ""
+    return "\n".join(value for key in keys if isinstance(value := raw.get(key), str) and value.strip())
+
+
 def relayed_text(evt: BaseHookEvent) -> str:
     match evt.tool_name:
         case "SendMessage":
             message = evt.input.raw.get("message")
             return message if isinstance(message, str) else ""
-        case "AskUserQuestion":
+        case "AskUserQuestion" | "AskQuestion":
             return "\n".join(
-                " ".join([q.get("question", ""), *(o.get("label", "") for o in q.get("options", []))])
+                " ".join([q.get("question") or q.get("prompt") or "", *(o.get("label", "") for o in q.get("options", []))])
                 for q in evt.input.raw.get("questions", [])
             )
+    if (verb := ccu_mcp_verb(evt.tool_name)) is not None:
+        return ccu_mcp_relayed_text(verb, evt.input.raw)
     if call := next((c for c in evt.command.calls("ccu") if c.args and c.args[0] in CCU_RELAY_VERBS), None):
         return ccu_relayed_text(evt, call)
     call = evt.command.call("cc-present")
@@ -387,7 +433,8 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
     only_if=[
         Or(
             Tool("SendMessage"),
-            Tool("AskUserQuestion"),
+            Tool("AskUserQuestion", "AskQuestion"),
+            CcuMcpRelay(),
             Runs("ccu", "steer"),
             Runs("ccu", "ask"),
             Runs("ccu", "decide"),
@@ -487,6 +534,69 @@ def match_answers(evt: BaseHookEvent, text: str, repos: tuple[str, ...]) -> list
             decide=NONE_CLOSE,
         ): Allow(),
         Input(command="ccu status drive-a", env=INLINE_REPO_ENV, commands={"cc-notes answer match": SLOWER_RULING}): Allow(),
+        Input(
+            tool="mcp__ccu__steer",
+            tool_input={"job": "drive-a", "text": "S3 Express is out because it is slower"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="mcp__ccu__ask",
+            tool_input={"job": "drive-a", "words": "Keep the slower option?"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="mcp__ccu__task",
+            tool_input={"job": "drive-a", "brief": "Drop the slower S3 Express"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="mcp__ccu__steer",
+            tool_input={"job": "drive-a", "text": "S3 Express is out because it is slower"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
+        Input(
+            tool="mcp__ccu__ask",
+            tool_input={"job": "drive-a", "words": "Keep the slower option?"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
+        Input(
+            tool="mcp__ccu__task",
+            tool_input={"job": "drive-a", "brief": "Drop the slower S3 Express"},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "claude"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Allow(),
+        Input(
+            tool="AskUserQuestion",
+            tool_input={"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}, {"label": "Drop it"}]}]},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="AskQuestion",
+            tool_input={"questions": [{"id": "q1", "prompt": "Keep the slower option?", "options": [{"id": "a", "label": "Keep it"}]}]},
+            env=INLINE_REPO_ENV,
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
+        Input(
+            tool="SendMessage",
+            tool_input={"to": "replica-premise", "message": "He ruled the slower option out."},
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes answer match": SLOWER_RULING},
+            decide=SLOWER_CLOSE,
+        ): Warn(pattern=SLOWER_FIRES),
     },
 )
 def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:

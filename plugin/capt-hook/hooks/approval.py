@@ -128,6 +128,9 @@ approve(
         Input(tool="mcp__cc-notes__plan_add", tool_input={"title": "t", "body_file": "/etc/passwd"}): Ask(),
         Input(tool="mcp__cc-notes__plan_add", tool_input={"title": "t", "body": "the plan"}): Allow(explicit=True),
         Input(tool="mcp__cc-notes__note_add", tool_input={"title": "t", "attach": []}): Allow(explicit=True),
+        Input(tool="mcp__cc-notes__status", tool_input={}, env={"CAPT_HOOK_PROVIDER": "pi"}): Allow(explicit=True),
+        Input(tool="mcp__cc-notes__note_add", tool_input={"title": "t", "body": "b"}, env={"CAPT_HOOK_PROVIDER": "pi"}): Allow(explicit=True),
+        Input(tool="mcp__cc-notes__task_validate", tool_input={"id": "a1b2", "yes": True}, env={"CAPT_HOOK_PROVIDER": "pi"}): Ask(),
     },
 )
 
@@ -138,6 +141,7 @@ approve(
     skip_if=[McpTool()],
     tests={
         Input(command="cc-notes status"): Allow(explicit=True),
+        Input(command="cc-notes status", env={"CAPT_HOOK_PROVIDER": "pi"}): Allow(explicit=True),
         Input(command="ccn status"): Allow(explicit=True),
         Input(command='cc-notes task add "fix the flaky test" --criterion "suite green"'): Allow(explicit=True),
         Input(command="cc-notes sync --remote origin"): Allow(explicit=True),

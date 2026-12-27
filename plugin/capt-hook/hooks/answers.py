@@ -560,6 +560,19 @@ def record_captured_answers(evt: PostToolUseEvent) -> None:
                 "git rev-parse": "",
             },
         ): Allow(),
+        Input(
+            tool="AskUserQuestion",
+            tool_input={"questions": [{"question": "Which cache backend?", "header": "Cache", "multiSelect": False, "options": [{"label": "Redis"}, {"label": "Memcached"}]}]},
+            output='{"answers": {"Which cache backend?": "Redis"}}',
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            decide={"durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer list": "[]",
+                "cc-notes answer add --json --label from:owner --label source:askuserquestion --label scope:durable --label header:Cache --retrieval-text": '{"id":"ans0001aaaa"}',
+                "git rev-parse": "",
+            },
+        ): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
@@ -1006,6 +1019,10 @@ def _typed_chat_orders(evt: BaseHookEvent, events: Sequence[Any]) -> list[Staged
         kept: list[StagedChatOrder] = []
         for idx, (item, match) in enumerate(zip(state.pending, rows, strict=True)):
             if item.verified:
+                if not item.replied_to and not item.prompt_id:
+                    item.replied_to = assistant_before_owner_message(
+                        events, item.text, at=datetime.fromisoformat(item.at), fallback_to_latest=True
+                    )
                 kept.append(item)
                 typed.append(item)
             elif match is None:
@@ -1159,12 +1176,26 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
     with evt.ctx.s[ChatOrderState].mutate() as state:
         first = not state.seen_prompt
         state.seen_prompt = True
-        if not (prompt_id := evt._raw.get("prompt_id")):
-            return
+        prompt_id = evt._raw.get("prompt_id")
+        harness = evt.harness_origin
+        verified_composer = (
+            not prompt_id
+            and harness is not None
+            and harness.via == "payload"
+            and harness.kind == "composer"
+        )
         if not (owner := owner_prompt_for_event(evt, first=first, read_transcript=False)) or SECRET_RE.search(owner.text):
             return
+        verified_slack = not prompt_id and harness is not None and harness.via == "payload" and owner.origin == "slack_dm"
+        if not prompt_id and not verified_composer and not verified_slack:
+            return
         state.pending.append(
-            StagedChatOrder(text=owner.text, at=datetime.now(UTC).isoformat(), prompt_id=prompt_id)
+            StagedChatOrder(
+                text=owner.text,
+                at=datetime.now(UTC).isoformat(),
+                prompt_id=prompt_id or "",
+                verified=verified_composer or verified_slack,
+            )
         )
 
 
@@ -2021,6 +2052,19 @@ def _populate_retrieval_text(evt: PostToolUseEvent, repo_args: list[str]) -> Non
                     {"id": "ans0010aaaa", "title": "Which cache backend?", "body": "Redis"}
                 ),
                 "cc-notes answer edit ans0010aaaa --json --retrieval-text": '{"id":"ans0010aaaa"}',
+            },
+        ): Allow(),
+        Input(
+            tool="mcp__cc-notes__answer_add",
+            tool_input={"title": "Which cache backend?", "body": "Redis", "labels": ["scope:durable"]},
+            output='{"id":"ans0011aaaa"}',
+            env=INLINE_REPO_ENV | {"CAPT_HOOK_PROVIDER": "pi"},
+            llm={"retrieval_text": "Cache backend choice: use Redis."},
+            commands={
+                "cc-notes answer show ans0011aaaa --json": json.dumps(
+                    {"id": "ans0011aaaa", "title": "Which cache backend?", "body": "Redis"}
+                ),
+                "cc-notes answer edit ans0011aaaa --json --retrieval-text": '{"id":"ans0011aaaa"}',
             },
         ): Allow(),
         Input(

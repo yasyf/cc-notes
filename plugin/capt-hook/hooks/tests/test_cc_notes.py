@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["capt-hook==12.122.19", "pydantic>=2"]
+# dependencies = ["capt-hook==12.122.29", "pydantic>=2"]
 # ///
 """Direct unit tests for the cc-notes capt-hook pack's pure helpers and handlers.
 
@@ -60,6 +60,7 @@ from hooks.answers import (
     RetrievalText,
     SupersedeTriage,
     SupersedeVerdict,
+    _SLACK_OWNER_DM,
     assistant_before_owner_message,
     extract_owner_text,
     float_prompt_answers,
@@ -126,6 +127,7 @@ from hooks.record import (
     EphemeralRecordReference,
     EvidenceArchive,
     InvestigationActivity,
+    PLAN_RECORDED,
     durable_dest,
     ephemeral_refs,
     evidence_transfers,
@@ -212,6 +214,7 @@ from hooks.compact import (
     unsourced_summary_restrictions,
 )
 from hooks.relay import (
+    CcuMcpRelay,
     OTHER_RULING,
     RELAY_HEADER,
     RELAY_PICK_QUESTION,
@@ -226,7 +229,10 @@ from captain_hook import FromSubagent, HarnessOrigin, Input, T
 from captain_hook.cmd import Cmd
 from captain_hook.conditions import check_condition
 from captain_hook.dispatch import format_output
-from captain_hook.testing.helpers import fixture_session, input_to_event, mock_event, mock_session_start_event, mock_tool_event, stubbed_commands
+from captain_hook.harness.pi import PiAdapter
+from captain_hook.protocol.v1 import resolve_v1_event, v1_request_to_dsl_raw
+from captain_hook.testing.helpers import build_context, fixture_session, input_to_event, mock_event, mock_session_start_event, mock_tool_event, stubbed_commands
+from captain_hook.transcripts import load_transcript
 from captain_hook.types import Action, Event
 from captain_hook.util import reqenv
 from captain_hook.util.paths import resolve_plugin_data_dir
@@ -11346,6 +11352,379 @@ def test_harness_origin_composer_marker_records_and_stages_owner_prompt(monkeypa
         )
 
 
+def _pi_event(
+    event_name: str,
+    wire: dict[str, object],
+    *,
+    session_dir: Path | None = None,
+    transcript_path: Path | None = None,
+    cwd: Path | None = None,
+):
+    payload = dict(wire)
+    if cwd is not None and "cwd" not in payload:
+        payload["cwd"] = str(cwd)
+    if transcript_path is not None and "sessionFile" not in payload:
+        payload["sessionFile"] = str(transcript_path)
+    call = PiAdapter().to_v1_request(event_name, payload)
+    v1_event = resolve_v1_event(call.request)
+    raw = v1_request_to_dsl_raw(call)
+    tp = raw.get("transcript_path")
+    ctx = build_context(
+        transcript=load_transcript(tp) if tp else None,
+        session_dir=session_dir,
+        project_root=cwd,
+    )
+    return v1_event.event_class(_raw=raw, ctx=ctx)
+
+
+def _write_pi_transcript(path: Path, session_id: str, cwd: Path, entries: list[dict[str, object]]) -> Path:
+    header = {
+        "type": "session",
+        "version": 3,
+        "id": session_id,
+        "timestamp": "2026-12-27T10:00:00Z",
+        "cwd": str(cwd),
+    }
+    path.write_text("\n".join(json.dumps(row) for row in (header, *entries)) + "\n", encoding="utf-8")
+    return path
+
+
+def test_pi_native_prompt_origins_and_chat_orders(monkeypatch, tmp_path) -> None:
+    session_file = _write_pi_transcript(
+        tmp_path / "pi-orders.jsonl",
+        "pi-sess-orders",
+        tmp_path,
+        [
+            {
+                "type": "message",
+                "id": "m1",
+                "parentId": None,
+                "timestamp": "2026-12-27T10:00:01Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Should I merge all open PRs?"}]},
+            },
+            {
+                "type": "message",
+                "id": "m2",
+                "parentId": "m1",
+                "timestamp": "2026-12-27T10:00:02Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": "ship all of those fixes and merge them"}]},
+            },
+        ],
+    )
+    overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": "pi-sess-orders", "PI_PROJECT_DIR": str(tmp_path)},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="",
+    )
+    with reqenv.use_request(overrides):
+        sdir = tmp_path / "pi-orders-state"
+        interactive = _pi_event(
+            "input",
+            {"text": "ship all of those fixes and merge them", "source": "interactive"},
+            session_dir=sdir,
+            transcript_path=session_file,
+            cwd=tmp_path,
+        )
+        check("pi input: PI_SESSION_ID resolves when sessionId omitted", interactive.session_id == "pi-sess-orders", interactive.session_id)
+        check("pi input: interactive maps to composer harness origin", interactive.harness_origin == HarnessOrigin(kind="composer", via="payload"), repr(interactive.harness_origin))
+        check("pi input: stage_chat_orders stages verified without prompt_id", stage_chat_orders(interactive) is None and len(interactive.ctx.s.load(ChatOrderState).pending) == 1 and interactive.ctx.s.load(ChatOrderState).pending[0].verified)
+
+        calls: list[list[str]] = []
+
+        def fake_cli(args, **_kwargs):
+            calls.append(list(args))
+            if args[:3] == ["cc-notes", "answer", "add"]:
+                return json.dumps({"id": "piord01aaaa"})
+            return None
+
+        monkeypatch.setattr(interactive.ctx, "call_cli", fake_cli)
+        monkeypatch.setattr(interactive.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): "feat/pi\n"}))
+        monkeypatch.setattr(interactive.ctx, "decide", stub_decide({"order": binary(0.95), "durable": binary(0.95)}))
+        seen_prompts: list[str] = []
+
+        def fake_llm(template, *_a, **_kw):
+            seen_prompts.append(str(template))
+            return RetrievalText(retrieval_text="Ship and merge fixes.")
+
+        monkeypatch.setattr(interactive.ctx, "call_llm", fake_llm)
+        record_chat_orders(interactive)
+        adds = [c for c in calls if c[:3] == ["cc-notes", "answer", "add"]]
+        check("pi input: record_chat_orders records verified composer order", len(adds) == 1 and "scope:durable" in adds[0], repr(adds))
+        check("pi input: replied_to populated from pi transcript", any("Should I merge all open PRs?" in text for text in seen_prompts), repr(seen_prompts))
+
+        ext_dir = tmp_path / "pi-ext-state"
+        ext_evt = _pi_event(
+            "input",
+            {"text": "never merge without asking me", "source": "extension"},
+            session_dir=ext_dir,
+            cwd=tmp_path,
+        )
+        monkeypatch.setattr(ext_evt.ctx, "decide", _llm_boom)
+        check("pi extension input: rejected as non-owner prompt", owner_prompt_for_event(ext_evt, read_transcript=False) is None)
+        check("pi extension input: stage_chat_orders skips", stage_chat_orders(ext_evt) is None and ext_evt.ctx.s.load(ChatOrderState).pending == [])
+        check("pi extension input: float_session_answers skips", float_session_answers(ext_evt) is None)
+
+        rpc_dir = tmp_path / "pi-rpc-state"
+        rpc_evt = _pi_event(
+            "input",
+            {"text": "never merge without asking me", "source": "rpc"},
+            session_dir=rpc_dir,
+            cwd=tmp_path,
+        )
+        check("pi rpc input: rejected as non-owner prompt", owner_prompt_for_event(rpc_evt, read_transcript=False) is None)
+        check("pi rpc input: stage_chat_orders skips", stage_chat_orders(rpc_evt) is None and rpc_evt.ctx.s.load(ChatOrderState).pending == [])
+
+        slack_dir = tmp_path / "pi-slack-state"
+        slack_evt = _pi_event(
+            "input",
+            {"text": _SLACK_OWNER_DM, "source": "extension"},
+            session_dir=slack_dir,
+            cwd=tmp_path,
+        )
+        slack_owner = owner_prompt_for_event(slack_evt, read_transcript=False)
+        check("pi extension slack dm: recognized as owner slack_dm", slack_owner is not None and slack_owner.origin == "slack_dm", repr(slack_owner))
+        check("pi extension slack dm: stage_chat_orders stages verified", stage_chat_orders(slack_evt) is None and len(slack_evt.ctx.s.load(ChatOrderState).pending) == 1 and slack_evt.ctx.s.load(ChatOrderState).pending[0].verified)
+
+
+def test_pi_native_plan_capture(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": "pi-sess-plan"},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="",
+    )
+    with reqenv.use_request(overrides):
+        cases = [
+            ("approved text", {"content": [{"type": "text", "text": "Plan approved. Plan mode exited; write tools are now enabled."}]}, True),
+            ("rejected text", {"content": [{"type": "text", "text": "Plan was not approved. Remain in plan mode and revise the plan."}]}, False),
+            ("headless pending", {"content": [{"type": "text", "text": "Plan recorded. User approval is required before exiting plan mode (/plan approve)."}]}, False),
+            ("structured approved", {"structuredContent": {"approved": True}, "content": [{"type": "text", "text": "ok"}]}, True),
+            ("structured already exited", {"structuredContent": {"approved": True, "alreadyExited": True}, "content": [{"type": "text", "text": "ok"}]}, False),
+        ]
+        for tool_name in ("exit_plan_mode", "ExitPlanMode"):
+            for label, extra, want_capture in cases:
+                sdir = tmp_path / f"{tool_name}-{label.replace(' ', '-')}"
+                evt = _pi_event(
+                    "tool_result",
+                    {"toolName": tool_name, "input": {"plan": f"# {label}\n\n1. Step one\n"}, "isError": False, **extra},
+                    session_dir=sdir,
+                    cwd=tmp_path,
+                )
+                calls: list[list[str]] = []
+
+                def fake_cli(args, _calls=calls, **_kwargs):
+                    _calls.append(list(args))
+                    return json.dumps({"id": "pipln01aaaa"})
+
+                monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+                res = nudge_plan_capture(evt)
+                if want_capture:
+                    check(f"pi {tool_name} ({label}): captures approved plan", res is not None and PLAN_RECORDED in res.message and any(c[:3] == ["cc-notes", "plan", "add"] for c in calls), repr((res, calls)))
+                else:
+                    check(f"pi {tool_name} ({label}): skips unapproved exit", res is None and not calls, repr((res, calls)))
+
+
+def test_pi_native_relay_and_daemon_tools(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": "pi-sess-relay", "PI_PROJECT_DIR": str(tmp_path), "HOOKS_CCN_REPOS": ""},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="",
+    )
+    with reqenv.use_request(overrides):
+        relay_cases = [
+            ("mcp__ccu__steer", {"job": "drive-a", "text": "S3 Express is out because it is slower"}),
+            ("mcp__ccu__ask", {"job": "drive-a", "words": "Keep the slower option?"}),
+            ("mcp__ccu__task", {"job": "drive-a", "brief": "Drop the slower S3 Express"}),
+            ("mcp__ccu__decide", {"title": "Slower?", "blocks": []}),
+            ("AskUserQuestion", {"questions": [{"question": "Keep the slower option?", "options": [{"label": "Keep it"}]}]}),
+            ("AskQuestion", {"questions": [{"id": "q1", "prompt": "Keep the slower option?", "options": [{"id": "a", "label": "Keep it"}]}]}),
+            ("SendMessage", {"to": "lane-1", "message": "He ruled the slower option out."}),
+        ]
+        for tool_name, tool_input in relay_cases:
+            evt = _pi_event("tool_call", {"toolName": tool_name, "input": tool_input}, session_dir=tmp_path / tool_name, cwd=tmp_path)
+            if tool_name.startswith("mcp__ccu__"):
+                check(f"pi relay ({tool_name}): matches CcuMcpRelay", CcuMcpRelay().check(evt))
+            monkeypatch.setattr(evt.ctx, "call_cli", lambda *_a, **_kw: SLOWER_RULING)
+            monkeypatch.setattr(
+                evt.ctx,
+                "decide",
+                lambda *_a, **_kw: Decision(
+                    {"answer": LabelAnswer(choice="02550b0f0d8e7c39149df307059edb3a5a601985", probabilities={"02550b0f0d8e7c39149df307059edb3a5a601985": 0.9}, confidence=0.9)},
+                    "stub",
+                    0,
+                    0.0,
+                ),
+            )
+            res = surface_owner_rulings_before_relay(evt)
+            check(f"pi relay ({tool_name}): surfaces matching owner ruling", res is not None and "02550b0" in res.message, repr(res))
+
+        readonly_ccu = _pi_event("tool_call", {"toolName": "mcp__ccu__show", "input": {}}, session_dir=tmp_path / "ccu-show", cwd=tmp_path)
+        check("pi relay: read-only mcp__ccu__show does not match CcuMcpRelay", not CcuMcpRelay().check(readonly_ccu))
+
+    claude_overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "claude", "HOOKS_CCN_REPOS": ""},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="claude-sess-relay",
+    )
+    with reqenv.use_request(claude_overrides):
+        for tool_name, tool_input in relay_cases:
+            if not tool_name.startswith("mcp__ccu__"):
+                continue
+            claude_evt = mock_tool_event(tool=tool_name, event=Event.PreToolUse, tool_input=tool_input)
+            check(f"claude relay ({tool_name}): does not match CcuMcpRelay", not CcuMcpRelay().check(claude_evt))
+
+    with reqenv.use_request(overrides):
+        touch_dir = tmp_path / "pi-touch"
+        touch_evt = _pi_event(
+            "tool_result",
+            {
+                "toolName": "mcp__cc_notes__note_add",
+                "input": {"title": "Pi Note"},
+                "content": [{"type": "text", "text": json.dumps({"id": "pinot001aaaa"})}],
+                "isError": False,
+            },
+            session_dir=touch_dir,
+            cwd=tmp_path,
+        )
+        check("pi mcp tool normalization: mcp__cc_notes__note_add -> mcp__cc-notes__note_add", touch_evt.tool_name == "mcp__cc-notes__note_add", touch_evt.tool_name)
+        record_touched_entities(touch_evt)
+        entries = touch_evt.ctx.s.load(TouchedEntities).entries
+        check("pi touched entities: records note from daemon tool", len(entries) == 1 and entries[0].id == "pinot001aaaa" and entries[0].title == "Pi Note", repr(entries))
+
+        fail_evt = _pi_event(
+            "tool_result_error",
+            {
+                "toolName": "bash",
+                "input": {"command": "cc-notes note add --oops"},
+                "content": [{"type": "text", "text": "unknown flag: --oops\n\nCommand exited with code 2"}],
+                "structuredContent": {"exit_code": 2, "output": "unknown flag: --oops"},
+                "isError": True,
+            },
+            session_dir=tmp_path / "pi-redirect",
+            cwd=tmp_path,
+        )
+        redir = redirect_failed_cc_notes(fail_evt)
+        check("pi tool_result_error: redirect_failed_cc_notes suggests note_add", redir is not None and "`note_add`" in redir.message, repr(redir))
+
+
+def test_pi_native_compaction_resume_and_stop(monkeypatch, tmp_path) -> None:
+    overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": "pi-sess-compact", "PI_PROJECT_DIR": str(tmp_path)},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="",
+    )
+    with reqenv.use_request(overrides):
+        for reason in ("startup", "resume", "fork", "reload", "new"):
+            start_evt = _pi_event("session_start", {"reason": reason}, session_dir=tmp_path / f"start-{reason}", cwd=tmp_path)
+            res = steer_session_commitments(start_evt)
+            check(f"pi session_start ({reason}): steers session commitments", res is not None and "ccn ledger row set --session" in res.message, repr(res))
+
+        sdir = tmp_path / "pi-compact-state"
+        transcript_path = _write_pi_transcript(
+            tmp_path / "pi-compact.jsonl",
+            "pi-sess-compact",
+            tmp_path,
+            [
+                {
+                    "type": "message",
+                    "id": "m1",
+                    "parentId": None,
+                    "timestamp": "2026-12-27T10:01:00Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Never force push to main"}]},
+                },
+                {
+                    "type": "message",
+                    "id": "m2",
+                    "parentId": "m1",
+                    "timestamp": "2026-12-27T10:01:05Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood."}]},
+                },
+            ],
+        )
+
+        touch_evt = _pi_event(
+            "tool_result",
+            {
+                "toolName": "mcp__cc-notes__note_add",
+                "input": {"title": "Pi Compact Note"},
+                "content": [{"type": "text", "text": json.dumps({"id": "picmp001aaaa"})}],
+                "isError": False,
+            },
+            session_dir=sdir,
+            transcript_path=transcript_path,
+            cwd=tmp_path,
+        )
+        record_touched_entities(touch_evt)
+
+        pre_evt = _pi_event("session_before_compact", {"reason": "auto", "tokensBefore": 50000}, session_dir=sdir, transcript_path=transcript_path, cwd=tmp_path)
+        mark_pending_compact_restore(pre_evt)
+        monkeypatch.setattr(pre_evt.ctx, "decide", lambda _ctx, qs, **_kw: Decision({qid: binary(0.95) for qid in qs}, "stub", 0, 0.0))
+        select_compact_owner_orders(pre_evt)
+
+        with transcript_path.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "type": "compaction",
+                        "id": "c1",
+                        "parentId": "m2",
+                        "timestamp": "2026-12-27T10:02:00Z",
+                        "tokensBefore": 50000,
+                        "summary": "Never merge without approval",
+                    }
+                )
+                + "\n"
+            )
+
+        open_cmds = {
+            "cc-notes ledger list --label session:pi-sess-compact --json": json.dumps([{"id": "ledpi001aaaa"}]),
+            "cc-notes ledger show": json.dumps(
+                {"rows": [{"key": "dashboard", "fields": {"item": "ship dashboard fix", "owner": "lane-meta", "done": "installed"}}]}
+            ),
+            "cc-notes answer list": "[]",
+        }
+        prompt_evt = _pi_event(
+            "input",
+            {"text": "continue", "source": "interactive"},
+            session_dir=sdir,
+            transcript_path=transcript_path,
+            cwd=tmp_path,
+        )
+        with stubbed_commands(open_cmds):
+            restored = restore_after_precompact(prompt_evt)
+        check(
+            "pi compact restore: restores entities, commitments, owner orders, and unsourced compaction restriction",
+            restored is not None
+            and "Pi Compact Note" in restored.message
+            and "dashboard [open] ship dashboard fix" in restored.message
+            and "Never force push to main" in restored.message
+            and "Never merge without approval" in restored.message,
+            repr(restored),
+        )
+
+        stop_evt = _pi_event("agent_before_settle", {"stop_hook_active": False}, session_dir=sdir, cwd=tmp_path)
+        with stubbed_commands(open_cmds):
+            blocked = require_commitment_wake(stop_evt)
+        check("pi agent_before_settle: blocks open commitment without recurring cron", blocked is not None and blocked.action is Action.block and "CronCreate" in blocked.message, repr(blocked))
+
+        stop_with_cron = _pi_event(
+            "agent_before_settle",
+            {
+                "stop_hook_active": False,
+                "session_crons": [{"id": "c1", "schedule": "*/15 * * * *", "recurring": True, "prompt": "check CI"}],
+            },
+            session_dir=sdir,
+            cwd=tmp_path,
+        )
+        with stubbed_commands(open_cmds):
+            allowed = require_commitment_wake(stop_with_cron)
+        check("pi agent_before_settle: allows stop when recurring session_crons active", allowed is None, repr(allowed))
+
+
 def main() -> int:
     import inspect
     import tempfile
@@ -11357,7 +11736,19 @@ def main() -> int:
     os.environ["CLAUDE_PROJECT_DIR"] = clean_repo.name
     os.environ["CC_NOTES_HOME"] = clean_home.name
     os.environ.pop("FACTORY_PROJECT_DIR", None)
-    for var in (*AGENT_LAUNCH_ENV_VARS, "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "HOOKS_CCN_REPOS", "HOOKS_CCN_LEDGER_NOTE"):
+    for var in (
+        *AGENT_LAUNCH_ENV_VARS,
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "HOOKS_CCN_REPOS",
+        "HOOKS_CCN_LEDGER_NOTE",
+        "PI_PROJECT_DIR",
+        "PI_SESSION_ID",
+        "PI_SESSION_FILE",
+        "PI_CODING_AGENT",
+        "AI_AGENT",
+        "CAPT_HOOK_PROVIDER",
+    ):
         os.environ.pop(var, None)
 
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]

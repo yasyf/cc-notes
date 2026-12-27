@@ -1280,7 +1280,7 @@ command: cc-notes mcp
   short: Run the cc-notes MCP server over stdio
   hidden: false
   flags:
-    --dir shorthand=none type=string default="" usage="project directory (default: --repo, then $CCN_REPO, then $CC_NOTES_PROJECT_DIR, then $CURSOR_PROJECT_DIR, then $CLAUDE_PROJECT_DIR, then cwd)"
+    --dir shorthand=none type=string default="" usage="project directory (default: --repo, then $CCN_REPO, then $CC_NOTES_PROJECT_DIR, then $CURSOR_PROJECT_DIR, then $CLAUDE_PROJECT_DIR, then $PI_PROJECT_DIR, then cwd)"
   inherited:
     --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
 

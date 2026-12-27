@@ -613,6 +613,8 @@ def owner_prompt_origin(
     harness: HarnessOrigin | None = None,
 ) -> str | None:
     origin = prompt_origin(source, first=first, has_root=has_root, harness=harness)
+    if harness is not None and harness.via == "payload" and harness.kind in ("extension", "rpc") and origin != "slack_dm":
+        return None
     return origin if origin in OWNER_PROMPT_ORIGINS else None
 
 
