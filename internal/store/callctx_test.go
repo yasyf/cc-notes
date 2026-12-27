@@ -43,4 +43,12 @@ func TestSessionCallEnvPi(t *testing.T) {
 	if got := store.Session(ctxWithSession); got != "call-sess" {
 		t.Fatalf("Session(context.session_id over PI_SESSION_ID) = %q, want %q", got, "call-sess")
 	}
+
+	ctxWithClaudeAndPi := store.WithCallEnv(t.Context(), map[string]string{
+		"CLAUDE_CODE_SESSION_ID": "claude-env-sess",
+		"PI_SESSION_ID":          "pi-env-sess",
+	})
+	if got := store.Session(ctxWithClaudeAndPi); got != "claude-env-sess" {
+		t.Fatalf("Session(CLAUDE_CODE_SESSION_ID over PI_SESSION_ID in call env) = %q, want %q", got, "claude-env-sess")
+	}
 }

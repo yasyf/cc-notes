@@ -29,8 +29,8 @@ func TestResolveWorkdirPrecedence(t *testing.T) {
 				"CCN_REPO":             "/ccn",
 				"CC_NOTES_PROJECT_DIR": "/ccnotes",
 				"CURSOR_PROJECT_DIR":   "/cursor",
-				"PI_PROJECT_DIR":       "/pi",
 				"CLAUDE_PROJECT_DIR":   "/claude",
+				"PI_PROJECT_DIR":       "/pi",
 			},
 			want: "/explicit",
 		},
@@ -40,44 +40,44 @@ func TestResolveWorkdirPrecedence(t *testing.T) {
 				"CCN_REPO":             "/ccn",
 				"CC_NOTES_PROJECT_DIR": "/ccnotes",
 				"CURSOR_PROJECT_DIR":   "/cursor",
-				"PI_PROJECT_DIR":       "/pi",
 				"CLAUDE_PROJECT_DIR":   "/claude",
+				"PI_PROJECT_DIR":       "/pi",
 			},
 			want: "/ccn",
 		},
 		{
-			name: "CC_NOTES_PROJECT_DIR wins over Cursor, Pi and Claude",
+			name: "CC_NOTES_PROJECT_DIR wins over Cursor, Claude and Pi",
 			env: map[string]string{
 				"CC_NOTES_PROJECT_DIR": "/ccnotes",
 				"CURSOR_PROJECT_DIR":   "/cursor",
-				"PI_PROJECT_DIR":       "/pi",
 				"CLAUDE_PROJECT_DIR":   "/claude",
+				"PI_PROJECT_DIR":       "/pi",
 			},
 			want: "/ccnotes",
 		},
 		{
-			name: "CURSOR_PROJECT_DIR wins over Pi and Claude",
+			name: "CURSOR_PROJECT_DIR wins over Claude and Pi",
 			env: map[string]string{
 				"CURSOR_PROJECT_DIR": "/cursor",
-				"PI_PROJECT_DIR":     "/pi",
 				"CLAUDE_PROJECT_DIR": "/claude",
+				"PI_PROJECT_DIR":     "/pi",
 			},
 			want: "/cursor",
 		},
 		{
-			name: "PI_PROJECT_DIR wins over Claude",
+			name: "CLAUDE_PROJECT_DIR wins over Pi",
 			env: map[string]string{
+				"CLAUDE_PROJECT_DIR": "/claude",
 				"PI_PROJECT_DIR":     "/pi",
-				"CLAUDE_PROJECT_DIR": "/claude",
-			},
-			want: "/pi",
-		},
-		{
-			name: "CLAUDE_PROJECT_DIR fallback",
-			env: map[string]string{
-				"CLAUDE_PROJECT_DIR": "/claude",
 			},
 			want: "/claude",
+		},
+		{
+			name: "PI_PROJECT_DIR fallback",
+			env: map[string]string{
+				"PI_PROJECT_DIR": "/pi",
+			},
+			want: "/pi",
 		},
 		{
 			name: "cwd fallback when none set",

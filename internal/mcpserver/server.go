@@ -139,13 +139,13 @@ func liveMarkerDir(ctx context.Context, retained *store.Retained) (string, error
 }
 
 // resolveWorkdir picks the project directory: the --dir flag, then $CCN_REPO,
-// $CC_NOTES_PROJECT_DIR, $CURSOR_PROJECT_DIR, $PI_PROJECT_DIR,
-// $CLAUDE_PROJECT_DIR, and finally the current working directory.
+// $CC_NOTES_PROJECT_DIR, $CURSOR_PROJECT_DIR, $CLAUDE_PROJECT_DIR,
+// $PI_PROJECT_DIR, and finally the current working directory.
 func resolveWorkdir(dir string) (string, error) {
 	if dir != "" {
 		return dir, nil
 	}
-	for _, key := range []string{"CCN_REPO", "CC_NOTES_PROJECT_DIR", "CURSOR_PROJECT_DIR", "PI_PROJECT_DIR", "CLAUDE_PROJECT_DIR"} {
+	for _, key := range []string{"CCN_REPO", "CC_NOTES_PROJECT_DIR", "CURSOR_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "PI_PROJECT_DIR"} {
 		if env := os.Getenv(key); env != "" {
 			return env, nil
 		}
