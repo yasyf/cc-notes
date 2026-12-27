@@ -8,6 +8,7 @@ from captain_hook import (
     Input,
     PostToolUseFailureEvent,
     Tool,
+    Warn,
     on,
 )
 
@@ -57,6 +58,11 @@ def redirect_target(evt: PostToolUseFailureEvent) -> str | None:
         Input(command="cc-notes note show abc", error="Exit code 1\nnote not found"): Allow(),
         Input(command="cc-notes gc", error="Exit code 2\nunknown flag: --oops"): Allow(),
         Input(command="cc-notes status | cat", error="Exit code 2\nunknown flag"): Allow(),
+        Input(
+            command="cc-notes note add --oops",
+            error="Exit code 2\nunknown flag: --oops",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+        ): Warn(pattern="note_add"),
     },
 )
 def redirect_failed_cc_notes(evt: PostToolUseFailureEvent) -> HookResult | None:

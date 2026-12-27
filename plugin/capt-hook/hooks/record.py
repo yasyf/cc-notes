@@ -489,17 +489,49 @@ PLAN_RECORDED = "Plan recorded as a cc-notes plan."
 PLAN_REVISED = "Plan revision written to its cc-notes plan in place."
 
 
+def plan_approved(evt: PostToolUseEvent) -> bool:
+    if evt.tool_name != "exit_plan_mode":
+        return True
+    response = evt.tool_response
+    if isinstance(response, dict):
+        return response.get("approved") is True and not response.get("alreadyExited")
+    if isinstance(response, str):
+        return response.startswith("Plan approved.")
+    return False
+
+
 @on(
     Event.PostToolUse,
-    only_if=[Tool("ExitPlanMode"), CcNotesAvailable()],
+    only_if=[Tool("ExitPlanMode", "exit_plan_mode"), CcNotesAvailable()],
     max_fires=None,
     tests={
         Input(tool="ExitPlanMode"): Allow(),
+        Input(
+            tool="exit_plan_mode",
+            tool_input={"plan": "# Rollout\n\n1. Ship it\n"},
+            output="Plan approved. Plan mode exited; write tools are now enabled.",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes plan add": '{"id":"pln0001aaaa"}'},
+        ): Warn(pattern=PLAN_RECORDED),
+        Input(
+            tool="exit_plan_mode",
+            tool_input={"plan": "# Rollout\n\n1. Ship it\n"},
+            output="Plan was not approved. Remain in plan mode and revise the plan.",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes plan add": '{"id":"pln0001aaaa"}'},
+        ): Allow(),
+        Input(
+            tool="exit_plan_mode",
+            tool_input={"plan": "# Rollout\n\n1. Ship it\n"},
+            output="Plan recorded. User approval is required before exiting plan mode (/plan approve).",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes plan add": '{"id":"pln0001aaaa"}'},
+        ): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
     },
 )
 def nudge_plan_capture(evt: PostToolUseEvent) -> HookResult | None:
-    if not (text := plan_text(evt)):
+    if not plan_approved(evt) or not (text := plan_text(evt)):
         return None
     digest = hashlib.sha256(text.encode()).hexdigest()[:16]
     if not evt.ctx.s.once(f"{plan_key(evt)}:{digest}", scope="plan"):

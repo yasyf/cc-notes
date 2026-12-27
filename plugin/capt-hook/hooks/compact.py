@@ -245,6 +245,7 @@ class CcNotesEntityCall(CustomCondition):
     only_if=[CcNotesEntityCall()],
     tests={
         Input(tool="mcp__plugin_cc-notes_cc-notes__note_add", tool_input={"title": "x"}): Allow(),
+        Input(tool="mcp__cc-notes__note_add", tool_input={"title": "x"}, output='{"id":"not0001aaaa"}', env={"CAPT_HOOK_PROVIDER": "pi"}): Allow(),
         Input(tool="MCP:cc-notes:note_add", tool_input={"title": "x"}): Allow(),
         Input(tool="Edit", file="m.py"): Allow(),
         Input(command="cc-notes note list"): Allow(),
@@ -553,6 +554,13 @@ def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> 
     Event.PreCompact,
     tests={
         Input(): Warn(
+            pattern=(
+                r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
+                r"Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`\. "
+                r'Never write "standing constraints", "all in force" or "verbatim from prior summary"\.'
+            )
+        ),
+        Input(env={"CAPT_HOOK_PROVIDER": "pi"}): Warn(
             pattern=(
                 r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
                 r"Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`\. "
@@ -1159,6 +1167,7 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
     only_if=[PendingRestoreWork()],
     tests={
         Input(prompt="continue", state=[PendingCompactRestore(parts={"main": ["second part"]})]): Warn(pattern=r"^second part$"),
+        Input(prompt="continue", env={"CAPT_HOOK_PROVIDER": "pi"}, state=[PendingCompactRestore(parts={"main": ["second part"]})]): Warn(pattern=r"^second part$"),
         Input(prompt="continue", decide={"error": AssertionError("UserPromptSubmit restore must not decide")}): Allow(),
         Input(
             prompt="continue",
@@ -1232,6 +1241,12 @@ def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
     Event.SessionStart,
     tests={
         Input(source="startup"): Warn(pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"),
+        Input(source="startup", env={"CAPT_HOOK_PROVIDER": "pi"}): Warn(
+            pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"
+        ),
+        Input(source="resume", env={"CAPT_HOOK_PROVIDER": "pi"}): Warn(
+            pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"
+        ),
         Input(source="startup", env={"HOOKS_CCN_LEDGER_NOTE": "off"}): Allow(),
         Input(source="startup", env={"HOOKS_CCN_LEDGER_NOTE": "on"}): Warn(
             pattern=r"Record a commitment: ccn ledger row set --session --key <slug>"
@@ -1305,6 +1320,15 @@ _ONESHOT_CRON = [{"id": "c2", "schedule": "0 12 * * *", "recurring": False, "pro
             env={"CLAUDE_CODE_DISABLE_CRON": "0"},
             commands=_OPEN_COMMITMENT_COMMANDS,
         ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
+        Input(
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Block(pattern=r"(?s)CronCreate.*status=owner.*dashboard \[open\] ship dashboard fix"),
+        Input(
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            session_crons=_RECURRING_CRON,
+            commands=_OPEN_COMMITMENT_COMMANDS,
+        ): Allow(),
     },
 )
 def require_commitment_wake(evt: StopEvent) -> HookResult | None:
