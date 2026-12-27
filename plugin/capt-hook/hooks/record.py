@@ -23,6 +23,7 @@ from captain_hook import (
     on,
 )
 from captain_hook.cmd import Call
+from captain_hook.util import reqenv
 from cc_transcript.command import Word
 from pydantic import BaseModel, Field
 from spawnllm import Binary, BinaryAnswer, Label, LabelAnswer
@@ -490,7 +491,7 @@ PLAN_REVISED = "Plan revision written to its cc-notes plan in place."
 
 
 def plan_approved(evt: PostToolUseEvent) -> bool:
-    if evt.tool_name != "exit_plan_mode":
+    if reqenv.provider() != "pi":
         return True
     response = evt.tool_response
     if isinstance(response, dict):
@@ -506,6 +507,20 @@ def plan_approved(evt: PostToolUseEvent) -> bool:
     max_fires=None,
     tests={
         Input(tool="ExitPlanMode"): Allow(),
+        Input(
+            tool="ExitPlanMode",
+            tool_input={"plan": "# Rollout\n\n1. Ship it\n"},
+            output="Plan approved. Plan mode exited; write tools are now enabled.",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes plan add": '{"id":"pln0001aaaa"}'},
+        ): Warn(pattern=PLAN_RECORDED),
+        Input(
+            tool="ExitPlanMode",
+            tool_input={"plan": "# Rollout\n\n1. Ship it\n"},
+            output="Plan was not approved. Remain in plan mode and revise the plan.",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            commands={"cc-notes plan add": '{"id":"pln0001aaaa"}'},
+        ): Allow(),
         Input(
             tool="exit_plan_mode",
             tool_input={"plan": "# Rollout\n\n1. Ship it\n"},

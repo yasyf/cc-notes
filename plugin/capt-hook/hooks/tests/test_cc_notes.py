@@ -11502,26 +11502,27 @@ def test_pi_native_plan_capture(monkeypatch, tmp_path) -> None:
             ("structured approved", {"structuredContent": {"approved": True}, "content": [{"type": "text", "text": "ok"}]}, True),
             ("structured already exited", {"structuredContent": {"approved": True, "alreadyExited": True}, "content": [{"type": "text", "text": "ok"}]}, False),
         ]
-        for label, extra, want_capture in cases:
-            sdir = tmp_path / label.replace(" ", "-")
-            evt = _pi_event(
-                "tool_result",
-                {"toolName": "exit_plan_mode", "input": {"plan": f"# {label}\n\n1. Step one\n"}, "isError": False, **extra},
-                session_dir=sdir,
-                cwd=tmp_path,
-            )
-            calls: list[list[str]] = []
+        for tool_name in ("exit_plan_mode", "ExitPlanMode"):
+            for label, extra, want_capture in cases:
+                sdir = tmp_path / f"{tool_name}-{label.replace(' ', '-')}"
+                evt = _pi_event(
+                    "tool_result",
+                    {"toolName": tool_name, "input": {"plan": f"# {label}\n\n1. Step one\n"}, "isError": False, **extra},
+                    session_dir=sdir,
+                    cwd=tmp_path,
+                )
+                calls: list[list[str]] = []
 
-            def fake_cli(args, _calls=calls, **_kwargs):
-                _calls.append(list(args))
-                return json.dumps({"id": "pipln01aaaa"})
+                def fake_cli(args, _calls=calls, **_kwargs):
+                    _calls.append(list(args))
+                    return json.dumps({"id": "pipln01aaaa"})
 
-            monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
-            res = nudge_plan_capture(evt)
-            if want_capture:
-                check(f"pi exit_plan_mode ({label}): captures approved plan", res is not None and PLAN_RECORDED in res.message and any(c[:3] == ["cc-notes", "plan", "add"] for c in calls), repr((res, calls)))
-            else:
-                check(f"pi exit_plan_mode ({label}): skips unapproved exit", res is None and not calls, repr((res, calls)))
+                monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+                res = nudge_plan_capture(evt)
+                if want_capture:
+                    check(f"pi {tool_name} ({label}): captures approved plan", res is not None and PLAN_RECORDED in res.message and any(c[:3] == ["cc-notes", "plan", "add"] for c in calls), repr((res, calls)))
+                else:
+                    check(f"pi {tool_name} ({label}): skips unapproved exit", res is None and not calls, repr((res, calls)))
 
 
 def test_pi_native_relay_and_daemon_tools(monkeypatch, tmp_path) -> None:
