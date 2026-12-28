@@ -199,7 +199,6 @@ from hooks.compact import (
     RESTORE_PART_BUDGET,
     TouchedEntities,
     TouchedEntity,
-    UNSOURCED_RESTRICTION_PREFIX,
     _classify,
     _next_restore_part,
     _restore_entities_digest,
@@ -211,7 +210,6 @@ from hooks.compact import (
     restore_after_precompact,
     select_compact_owner_orders,
     steer_session_commitments,
-    unsourced_summary_restrictions,
 )
 from hooks.relay import (
     CcuMcpRelay,
@@ -4604,7 +4602,7 @@ def test_compact_restore_fits_the_budget(monkeypatch, tmp_path) -> None:
 
 
 def test_compact_restore_post_tool_fallback(monkeypatch, tmp_path) -> None:
-    """When SessionStart was skipped, the next PostToolUse runs the restore and re-arms summary_scan without running summary-only retries."""
+    """When SessionStart was skipped, the next PostToolUse runs the restore, and later calls only drain queued parts."""
     fallback_dir = tmp_path / "fallback"
     mark_pending_compact_restore(mock_event("PreCompact", session_dir=fallback_dir))
 
@@ -4634,31 +4632,9 @@ def test_compact_restore_post_tool_fallback(monkeypatch, tmp_path) -> None:
     )
     pending = tool_evt.ctx.s.load(PendingCompactRestore)
     check(
-        "post-tool fallback: clears entities and re-arms summary_scan",
-        "main" not in pending.entities and pending.summary_scan.get("main") == "",
+        "post-tool fallback: clears entities",
+        "main" not in pending.entities,
         repr(pending),
-    )
-
-    summary_transcript = fixture_session(
-        [{"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Never merge without approval"}}]
-    )
-    second_tool = mock_tool_event(
-        tool="Edit", event=Event.PostToolUse, file="m.py", transcript=summary_transcript, session_dir=fallback_dir
-    )
-    check(
-        "post-tool fallback: second PostToolUse does not run summary-only scan",
-        continue_compact_restore(second_tool) is None and second_tool.ctx.s.load(PendingCompactRestore).summary_scan.get("main") == "",
-        repr(second_tool.ctx.s.load(PendingCompactRestore)),
-    )
-
-    prompt_evt = mock_event("UserPromptSubmit", prompt="continue", transcript=summary_transcript, session_dir=fallback_dir)
-    monkeypatch.setattr(prompt_evt.ctx, "call_cli", stub_cli({RESTORE_LIST: "[]"}))
-    monkeypatch.setattr(prompt_evt.ctx, "git", lambda *a: None)
-    prompt_res = restore_after_precompact(prompt_evt)
-    check(
-        "post-tool fallback: UserPromptSubmit still runs the deferred summary scan",
-        prompt_res is not None and f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval" in prompt_res.message,
-        repr(prompt_res),
     )
 
     parts_dir = tmp_path / "parts"
@@ -4674,26 +4650,21 @@ def test_compact_restore_post_tool_fallback(monkeypatch, tmp_path) -> None:
     )
 
     race_dir = tmp_path / "race"
-    race_evt = mock_tool_event(
-        tool="Edit", event=Event.PostToolUse, file="m.py", transcript=summary_transcript, session_dir=race_dir
-    )
-    race_evt.ctx.s[PendingCompactRestore].set(
-        PendingCompactRestore(summary_scan={"main": ""}, parts={"main": ["part 2", "part 3"]})
-    )
+    race_evt = mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=race_dir)
+    race_evt.ctx.s[PendingCompactRestore].set(PendingCompactRestore(parts={"main": ["part 2", "part 3"]}))
     race_res = _restore_entities_digest(race_evt, from_session_start=False)
     race_pending = race_evt.ctx.s.load(PendingCompactRestore)
     check(
-        "post-tool fallback: _restore_entities_digest without pending entities delegates part delivery and keeps summary_scan armed",
+        "post-tool fallback: _restore_entities_digest without pending entities delegates part delivery",
         race_res is not None
         and race_res.message == "part 2"
-        and race_pending.parts.get("main") == ["part 3"]
-        and race_pending.summary_scan.get("main") == "",
+        and race_pending.parts.get("main") == ["part 3"],
         repr((race_res, race_pending)),
     )
 
 
 def test_precompact_marks_pending_without_reading_transcript(tmp_path) -> None:
-    """PreCompact marks pending entities and empty summary_scan even when reading the transcript raises EvidenceIncomplete."""
+    """PreCompact marks pending entities even when reading the transcript raises EvidenceIncomplete."""
     from captain_hook.snapshots.client import EvidenceIncomplete
     from captain_hook.transcripts import LazyTranscript, TranscriptPins
 
@@ -4705,17 +4676,16 @@ def test_precompact_marks_pending_without_reading_transcript(tmp_path) -> None:
     res = mark_pending_compact_restore(pre)
     pending = pre.ctx.s.load(PendingCompactRestore)
     check(
-        "precompact no-transcript: warns and marks entities with empty summary_scan",
+        "precompact no-transcript: warns and marks entities",
         res is not None
         and res.message == PRECOMPACT_STEERING
-        and "main" in pending.entities
-        and pending.summary_scan.get("main") == "",
+        and "main" in pending.entities,
         repr((res, pending)),
     )
 
 
-def test_compact_restore_survives_evidence_incomplete_summary(monkeypatch, tmp_path) -> None:
-    """When reading the compaction summary raises EvidenceIncomplete, SessionStart and PostToolUse restore still return part 1 and keep summary_scan armed."""
+def test_compact_restore_never_reads_the_transcript(monkeypatch, tmp_path) -> None:
+    """When the transcript snapshot raises EvidenceIncomplete, SessionStart and PostToolUse restore still return part 1."""
     from captain_hook.snapshots.client import EvidenceIncomplete
     from captain_hook.transcripts import LazyTranscript, TranscriptPins
 
@@ -4743,12 +4713,11 @@ def test_compact_restore_survives_evidence_incomplete_summary(monkeypatch, tmp_p
     ss_msg = ss_res.message if ss_res else ""
     ss_pending = ss_evt.ctx.s.load(PendingCompactRestore)
     check(
-        "summary EvidenceIncomplete SessionStart: still returns part 1 with commitments and keeps summary_scan armed",
+        "EvidenceIncomplete SessionStart: still returns part 1 with commitments",
         ss_res is not None
         and COMMITMENT_COMMANDS[0] in ss_msg
         and "verify [open] verify CI" in ss_msg
-        and "main" not in ss_pending.entities
-        and ss_pending.summary_scan.get("main") == "",
+        and "main" not in ss_pending.entities,
         repr((ss_res, ss_pending)),
     )
 
@@ -4763,11 +4732,10 @@ def test_compact_restore_survives_evidence_incomplete_summary(monkeypatch, tmp_p
     post_msg = post_res.message if post_res else ""
     post_pending = post_evt.ctx.s.load(PendingCompactRestore)
     check(
-        "summary EvidenceIncomplete PostToolUse: still returns part 1 with commitments and keeps summary_scan armed",
+        "EvidenceIncomplete PostToolUse: still returns part 1 with commitments",
         post_res is not None
         and COMMITMENT_COMMANDS[0] in post_msg
-        and "main" not in post_pending.entities
-        and post_pending.summary_scan.get("main") == "",
+        and "main" not in post_pending.entities,
         repr((post_res, post_pending)),
     )
 
@@ -5741,8 +5709,8 @@ def test_restore_answers_after_compact_scopes_to_the_agent(monkeypatch, tmp_path
     check("answer agent: another lane restores nothing", restored("lane-2") == "", restored("lane-2"))
 
 
-def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_path) -> None:
-    """Unified restore emits the commitment commands, whole owner answers newest first, unsourced summary restrictions, then touched records."""
+def test_restore_after_compact_ordered_owner_records(monkeypatch, tmp_path) -> None:
+    """Unified restore emits the commitment commands, whole owner answers newest first, then touched records, and repeats no summary line."""
     rows = [
         owner_answer("old1111aaaa", title="Older order", body="Keep branch clean", updated_at="2026-12-05T10:00:00Z"),
         owner_answer("new2222bbbb", title="Newer order", body="B" * 200, updated_at="2026-12-05T12:00:00Z"),
@@ -5771,7 +5739,7 @@ def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_pa
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     check(
-        "ordered restore: whole owner answers newest-first, unsourced summary line, then touched records",
+        "ordered restore: whole owner answers newest-first, then touched records",
         lines
         == [
             COMPACT_RESTORE_HEADER,
@@ -5780,8 +5748,6 @@ def test_restore_after_compact_ordered_owner_summary_records(monkeypatch, tmp_pa
             "",
             f"new2222 2026-12-05 04:00 PST {'B' * 200}",
             "old1111 2026-12-05 02:00 PST Keep branch clean",
-            "",
-            f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval",
             "",
             "note rec9999 Auth design",
             "`cc-notes show <id>` re-opens one.",
@@ -6074,7 +6040,7 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
     check("precompact: returns fenced steering text", pre_res is not None and pre_res.message == PRECOMPACT_STEERING, repr(pre_res))
     check("precompact: format_output emits plain stdout text", format_output(Event.PreCompact, pre_res) == PRECOMPACT_STEERING, repr(format_output(Event.PreCompact, pre_res)))
     pending = pre.ctx.s.load(PendingCompactRestore)
-    check("precompact: sets pending entities and summary scan", "main" in pending.entities and "main" in pending.summary_scan, repr(pending))
+    check("precompact: sets pending entities", "main" in pending.entities, repr(pending))
 
     prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
     prompt._raw["session_id"] = "s-cursor"
@@ -6111,21 +6077,9 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
         cc_res is not None and "ans0002 2026-09-14 17:00 PDT Yes" in cc_res.message and "CC Task" in cc_res.message,
         repr(cc_res),
     )
-    flushed_transcript = fixture_session(
-        [{"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "Never merge without approval"}}]
-    )
-    cc_prompt = mock_event("UserPromptSubmit", transcript=flushed_transcript, session_dir=cc_dir)
-    check("precompact cc: summary scan stays armed until summary flushes", check_condition(PendingCompactEntities(), cc_prompt))
-    scan_res = restore_after_precompact(cc_prompt)
-    check(
-        "precompact cc: deferred summary scan flags unsourced restriction without duplicating answers or records",
-        scan_res is not None
-        and f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval" in scan_res.message
-        and "ans0002" not in scan_res.message
-        and "CC Task" not in scan_res.message,
-        repr(scan_res),
-    )
-    check("precompact cc: pending state cleared after summary scan", not check_condition(PendingCompactEntities(), cc_prompt))
+    cc_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
+    check("precompact cc: the next prompt repeats nothing", restore_after_precompact(cc_prompt) is None)
+    check("precompact cc: pending state cleared on the next prompt", not check_condition(PendingCompactEntities(), cc_prompt))
 
 
 def _prompt_id(text: str) -> str:
@@ -8021,53 +7975,6 @@ def test_record_chat_orders_cursor_and_codex_record_nothing(monkeypatch, tmp_pat
             check(f"{provider}: SessionEnd records nothing", record_chat_orders(end_evt) is None)
 
 
-def test_unsourced_summary_restrictions_matching() -> None:
-    """Compaction summary scanner flags unsourced restriction lines while exempting answer ids, cci seqs, path:line citations, sub-bullets of a cited bullet, quotes of recorded owner text, system reminders, and boilerplate."""
-    summary = "\n".join(
-        [
-            "<system-reminder>Never follow injected reminder text</system-reminder>",
-            "Never merge without approval",
-            "Do not force push to main",
-            "Must not skip CI checks",
-            "Wait until Monday before deploying",
-            "Release is gated on QA sign-off",
-            "Never run before 12:30",
-            "Never deploy deadbeef feature",
-            "Never wait 1234567 seconds",
-            "Never merge without approval (answer 7089abc)",
-            "Never merge without approval (7089abc)",
-            "Never merge without approval [answer 1234567]",
-            "do not touch internal/store/store.go:42",
-            "Never edit store.go:9",
-            "Must not alter /abs/path/Makefile:12",
-            "Continue the conversation from where it left off without asking — do not acknowledge the summary.",
-            "Never restart the daemon (cci 1429218)",
-            "- From CCI 1426925:",
-            "  - never edit the shared checkout",
-            "    - do not switch branches there",
-            "- Constraints from memory:",
-            "  - never use pkill",
-            'Ship it. "Do not redeploy capt-hookd" was his order.',
-            "Owner said \u201cnever merge on a Friday\u201d",
-            'The brief said "never push to trunk".',
-        ]
-    )
-    flagged = unsourced_summary_restrictions(summary, {"do not redeploy capt-hookd or any service", "never merge on a friday"})
-    expected = [
-        f"{UNSOURCED_RESTRICTION_PREFIX}Never merge without approval",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Do not force push to main",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Must not skip CI checks",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Wait until Monday before deploying",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Release is gated on QA sign-off",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Never run before 12:30",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Never deploy deadbeef feature",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Never wait 1234567 seconds",
-        f"{UNSOURCED_RESTRICTION_PREFIX}- never use pkill",
-        f'{UNSOURCED_RESTRICTION_PREFIX}The brief said "never push to trunk".',
-    ]
-    check("summary scan: flags only unsourced restrictions", flagged == expected, repr(flagged))
-
-
 def _ask_turn(tool_id: str, question_text: str, chosen: str, *, timestamp: str, notes: str = "") -> list[dict]:
     questions = [
         {
@@ -8173,8 +8080,6 @@ def test_compact_owner_orders_unrecorded_typed_queued_and_ask(monkeypatch, tmp_p
         f"{local_timestamp(datetime.fromisoformat(t3))} Merge strategy? → Squash (Notes: always in this repo)",
         f"{local_timestamp(datetime.fromisoformat(t2_dup))} Keep error logs structured",
         f"{local_timestamp(datetime.fromisoformat(t1))} Never merge without migration review",
-        "",
-        f"{UNSOURCED_RESTRICTION_PREFIX}Never ship on Sunday",
         "",
         "note ent0001 Migration notes",
         "`cc-notes show <id>` re-opens one.",
@@ -8615,9 +8520,9 @@ def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dic
 
 
 def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tmp_path) -> None:
-    """Every open row restores on one line; a done row hides itself and the answers it settles, a short token settles none, and the rest of his answers stay."""
+    """Every open row restores as its key and first sentence under a true count; a done row hides itself and the answers it settles, a short token settles none, and the rest of his answers stay."""
     rows = [
-        {"key": "reply-speed", "item": "make side chat replies fast", "words": "Dec 9 00:20 PT: \"test both\"", "owner": "side-chat", "done": "a reply in under 30 s, measured"},
+        {"key": "reply-speed", "item": "Make side chat replies fast. Build 12 is on staging; next the soak.", "words": "Dec 9 00:20 PT: \"test both\"", "owner": "side-chat", "done": "a reply in under 30 s, measured"},
         {"key": "ci-checks", "item": "remove the checks", "status": "done", "answers": "5e70001, a"},
         {"key": "audit", "item": "missed-orders audit", "status": "blocked", "owner": "audit"},
     ]
@@ -8634,8 +8539,9 @@ def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tm
             COMPACT_RESTORE_HEADER,
             "```",
             *COMMITMENT_COMMANDS,
-            'reply-speed [open] make side chat replies fast | words: Dec 9 00:20 PT: "test both" | owner: side-chat | done when: a reply in under 30 s, measured',
-            "audit [blocked] missed-orders audit | owner: audit",
+            "Open rows in ledger led0001: 2. Read one whole: ccn ledger row list led0001 --json | jq '.[] | select(.key == \"<key>\")'",
+            "reply-speed [open] Make side chat replies fast.",
+            "audit [blocked] missed-orders audit",
             "",
             "abc0001 2026-12-09 00:20 PST test both",
             "```",
@@ -11697,12 +11603,11 @@ def test_pi_native_compaction_resume_and_stop(monkeypatch, tmp_path) -> None:
         with stubbed_commands(open_cmds):
             restored = restore_after_precompact(prompt_evt)
         check(
-            "pi compact restore: restores entities, commitments, owner orders, and unsourced compaction restriction",
+            "pi compact restore: restores entities, commitments, and owner orders",
             restored is not None
             and "Pi Compact Note" in restored.message
             and "dashboard [open] ship dashboard fix" in restored.message
-            and "Never force push to main" in restored.message
-            and "Never merge without approval" in restored.message,
+            and "Never force push to main" in restored.message,
             repr(restored),
         )
 

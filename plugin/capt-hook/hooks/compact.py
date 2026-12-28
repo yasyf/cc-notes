@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
-from itertools import takewhile
+from itertools import groupby, takewhile
+from operator import itemgetter
 from typing import Any, NamedTuple
 
 from captain_hook import (
@@ -28,7 +29,6 @@ from captain_hook import (
     on,
 )
 from captain_hook.cmd import Call
-from captain_hook.snapshots.client import EvidenceIncomplete
 from captain_hook.util import reqenv
 from cc_transcript.models import AssistantEvent, ToolResultBlock, ToolUseBlock, UserEvent
 from pydantic import BaseModel, Field
@@ -272,7 +272,7 @@ COMMITMENT_COMMANDS = (
     f"Close one once its check passes: {COMMITMENT_CLOSE}",
     f"Mark one waiting on the owner: {COMMITMENT_OWNER}",
 )
-COMMITMENT_STEERING = "When you promise something or delegate work, record it in one call, and close it once its check passes. Every open row comes back after a compaction."
+COMMITMENT_STEERING = "When you promise something or delegate work, record it in one call, and close it once its check passes. Every open row comes back after a compaction as its key and the first sentence of its `item`."
 COMPACT_RESTORE_HEADER = (
     "Context was compacted; honor these open commitments, session answers and records, "
     "and verify unsourced summary restrictions against the records."
@@ -288,8 +288,6 @@ WAKE_BLOCK = (
     "close finished rows with `status=done` or `status=dropped`, "
     "or mark rows waiting on the owner with `status=owner`."
 )
-COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done when: "))
-UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
 PRECOMPACT_STEERING = (
     "```\n"
     "After this compaction a hook brings back every open session commitment and recorded owner answer, "
@@ -300,21 +298,6 @@ PRECOMPACT_STEERING = (
     "Drop finished work, even when the previous summary carries it. "
     'Never write "standing constraints", "all in force" or "verbatim from prior summary".\n'
     "```"
-)
-
-SUMMARY_SYSTEM_REMINDER_RE = re.compile(r"<system-reminder\b[^>]*>.*?</system-reminder\b[^>]*>", re.DOTALL | re.IGNORECASE)
-SUMMARY_BOILERPLATE_RE = re.compile(
-    r"^(?:Please\s+)?continue the conversation from where (?:it|we) left (?:it )?off\b",
-    re.IGNORECASE,
-)
-RESTRICTION_RE = re.compile(r"\b(?:never|do\s+not|must\s+not|until|gated)\b", re.IGNORECASE)
-ANSWER_ID_RE = re.compile(
-    r"(?i:\banswer\s+[0-9a-f]{7,40}\b)|(?<![0-9a-fA-Z_/-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}(?![0-9a-fA-Z_/-])"
-)
-CCI_SEQ_RE = re.compile(r"\bcci\s+\d+\b", re.IGNORECASE)
-QUOTED_RE = re.compile(r'"([^"]+)"|\u201c([^\u201d]+)\u201d')
-PATH_LINE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.:/-])/?(?:(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9_]*):[1-9]\d*\b"
 )
 
 
@@ -339,7 +322,6 @@ class OwnerOrderRestore(BaseModel):
 
 class PendingCompactRestore(BaseModel):
     entities: list[str] = Field(default_factory=list)
-    summary_scan: dict[str, str] = Field(default_factory=dict)
     owner_orders: dict[str, OwnerOrderRestore] = Field(default_factory=dict)
     parts: dict[str, list[str]] = Field(default_factory=dict)
 
@@ -362,7 +344,7 @@ class PendingCompactEntities(CustomCondition):
         agent = agent_key(evt)
         pending = evt.ctx.s.load(PendingCompactRestore)
         orders = pending.owner_orders.get(agent)
-        return agent in pending.entities or agent in pending.summary_scan or (orders is not None and orders.pending)
+        return agent in pending.entities or (orders is not None and orders.pending)
 
 
 class PendingRestoreParts(CustomCondition):
@@ -375,13 +357,6 @@ class PendingRestoreWork(CustomCondition):
 
     def check(self, evt: BaseHookEvent) -> bool:
         return PendingCompactEntities().check(evt) or PendingRestoreParts().check(evt)
-
-
-def _latest_compact_summary(evt: BaseHookEvent) -> UserEvent | None:
-    for event in reversed(evt.ctx.t.events):
-        if isinstance(event, UserEvent) and event.meta.is_compact_summary:
-            return event
-    return None
 
 
 def _format_ask_pick(
@@ -576,7 +551,6 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         if agent not in pending.entities:
             pending.entities.append(agent)
-        pending.summary_scan[agent] = ""
         if not evt.is_subagent:
             current = pending.owner_orders.get(agent)
             gen = (current.generation + 1) if current is not None else 1
@@ -833,7 +807,7 @@ def _session_commitments(evt: BaseHookEvent) -> list[dict[str, str]] | None:
     for ledger in json.loads(listed):
         if (shown := run_cc_notes(evt, "ledger", "show", ledger["id"], "--json")) is None:
             return None
-        rows.extend({**row["fields"], "key": row["key"]} for row in json.loads(shown)["rows"])
+        rows.extend({**row["fields"], "key": row["key"], "ledger": ledger["id"]} for row in json.loads(shown)["rows"])
     return rows
 
 
@@ -851,10 +825,18 @@ def _cron_unavailable(evt: StopEvent) -> bool:
     )
 
 
-def _commitment_line(row: Mapping[str, str]) -> str:
-    head = f"{row['key']} [{row.get('status') or 'open'}] {row.get('item', '')}".rstrip()
-    parts = [head, *(f"{label}{row[name]}" for name, label in COMMITMENT_FIELDS if row.get(name))]
-    return " ".join(" | ".join(parts).split())
+def _open_row_lines(rows: Sequence[Mapping[str, str]]) -> list[str]:
+    lines: list[str] = []
+    for ledger, group in groupby(rows, key=itemgetter("ledger")):
+        held = list(group)
+        lines.append(
+            f"Open rows in ledger {short_id(ledger)}: {len(held)}. "
+            f"Read one whole: ccn ledger row list {short_id(ledger)} --json | jq '.[] | select(.key == \"<key>\")'"
+        )
+        for row in held:
+            summary = re.split(r"(?<=[.!?])\s|\n", row.get("item", "").strip(), maxsplit=1)[0]
+            lines.append(f"{row['key']} [{row.get('status') or 'open'}] {summary}".rstrip())
+    return lines
 
 
 def _closed_answer_ids(rows: Sequence[Mapping[str, str]]) -> list[str]:
@@ -864,7 +846,7 @@ def _closed_answer_ids(rows: Sequence[Mapping[str, str]]) -> list[str]:
 def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> list[str]:
     if rows is None:
         return [f"Session commitments could not be read; run `cc-notes ledger list --label session:{evt.session_id}` and show each."]
-    return [_commitment_line(row) for row in rows if not _is_closed(row)]
+    return _open_row_lines([row for row in rows if not _is_closed(row)])
 
 
 def _owner_answer_line(answer: dict[str, Any]) -> str:
@@ -915,37 +897,6 @@ def _owner_order_lines(picks: Sequence[PickedOwnerOrder], recorded_norms: set[st
     return lines
 
 
-def _cites_source(line: str, owner_norms: Collection[str]) -> bool:
-    if ANSWER_ID_RE.search(line) or CCI_SEQ_RE.search(line) or PATH_LINE_RE.search(line):
-        return True
-    for match in QUOTED_RE.finditer(line):
-        quoted = normalize_owner_text(match.group(1) or match.group(2))
-        if quoted and any(quoted in norm for norm in owner_norms):
-            return True
-    return False
-
-
-def unsourced_summary_restrictions(summary_text: str, owner_norms: Collection[str]) -> list[str]:
-    cleaned = SUMMARY_SYSTEM_REMINDER_RE.sub("", summary_text)
-    seen: set[str] = set()
-    flagged: list[str] = []
-    parents: list[tuple[int, bool]] = []
-    for raw in cleaned.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        while parents and parents[-1][0] >= indent:
-            parents.pop()
-        sourced = (bool(parents) and parents[-1][1]) or _cites_source(line, owner_norms)
-        parents.append((indent, sourced))
-        if sourced or line in seen or SUMMARY_BOILERPLATE_RE.match(line) or not RESTRICTION_RE.search(line):
-            continue
-        seen.add(line)
-        flagged.append(f"{UNSOURCED_RESTRICTION_PREFIX}{line}")
-    return flagged
-
-
 def _digest_line(entry: TouchedEntity) -> str:
     return f"{entry.kind} {short_id(entry.id)} {entry.title}".rstrip()
 
@@ -965,22 +916,12 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     agent = agent_key(evt)
     from_post_tool = isinstance(evt, PostToolUseEvent)
     defer_retry = from_session_start or from_post_tool
-    try:
-        summary = _latest_compact_summary(evt)
-    except EvidenceIncomplete:
-        summary = None
-    summary_uuid = str(summary.meta.uuid) if summary is not None else ""
-    has_new_summary = False
     picked_orders: list[PickedOwnerOrder] = []
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         was_pending_entities = agent in pending.entities
         if not (from_post_tool and not was_pending_entities):
             if was_pending_entities:
                 pending.entities.remove(agent)
-            prior_uuid = pending.summary_scan.pop(agent, None)
-            has_new_summary = bool(summary_uuid) and (prior_uuid is None or summary_uuid != prior_uuid)
-            if defer_retry and not has_new_summary:
-                pending.summary_scan[agent] = prior_uuid if prior_uuid is not None else ""
             order_slot = pending.owner_orders.get(agent)
             if order_slot is not None:
                 if order_slot.done:
@@ -992,8 +933,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
     if from_post_tool and not was_pending_entities:
         return _next_restore_part(evt)
     include_full = from_session_start or was_pending_entities
-    scan_summary = has_new_summary and summary is not None
-    recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders or scan_summary) else []
+    recorded_owners = _recorded_owner_answers(evt, agent) if (include_full or picked_orders) else []
     recorded_norms = _recorded_answer_norms(recorded_owners)
     sections: list[list[str]] = []
     if include_full and not evt.is_subagent:
@@ -1005,9 +945,6 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         sections.append([_owner_answer_line(a) for a in recorded_owners])
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
         sections.append(order_lines)
-    owner_norms = recorded_norms | {normalize_owner_text(p.text) for p in picked_orders}
-    if scan_summary and summary is not None and (flagged := unsourced_summary_restrictions(summary.text, owner_norms)):
-        sections.append(flagged)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
         sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
@@ -1091,7 +1028,7 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
                 "cc-notes ledger show": json.dumps(
                     {
                         "rows": [
-                            {"key": "ship", "fields": {"item": "ship the fix", "words": "Dec 5 10:00 UTC: ship it", "owner": "lane-a", "done": "PR merged"}},
+                            {"key": "ship", "fields": {"item": "Ship the fix. CI is green; the lander has it.", "words": "Dec 5 10:00 UTC: ship it", "owner": "lane-a", "done": "PR merged"}},
                             {"key": "clean", "fields": {"item": "clean branch", "status": "done", "answers": "0dd1111"}},
                         ]
                     }
@@ -1134,30 +1071,15 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
                 r"(?s)Record a commitment: ccn ledger row set --session .*\n"
                 r"Close one once its check passes: .*\n"
                 r"Mark one waiting on the owner: ccn ledger row set --session --key <slug> --field status=owner\n"
-                r"ship \[open\] ship the fix \| words: Dec 5 10:00 UTC: ship it \| owner: lane-a \| done when: PR merged\n\n"
+                r"Open rows in ledger led7777: 1\. Read one whole: ccn ledger row list led7777 --json \| jq '\.\[\] \| select\(\.key == \"<key>\"\)'\n"
+                r"ship \[open\] Ship the fix\.\n\n"
                 r"new2222 2026-12-05 04:00 PST "
                 + "A" * 200
                 + r"\n\n"
                 r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} \S+ Never force push to main\n\n"
-                r"Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: Never merge without approval\n\n"
                 r"note rec9999 Auth design"
             )
         ),
-        Input(
-            source="compact",
-            decide={"error": AssertionError("SessionStart restore must not decide")},
-            transcript=[
-                {
-                    "type": "user",
-                    "isCompactSummary": True,
-                    "message": {
-                        "role": "user",
-                        "content": "Never merge without approval (answer 7089abc)\ndo not touch internal/store/store.go:42",
-                    },
-                }
-            ],
-            commands={"cc-notes ledger list": "[]"},
-        ): Allow(),
     },
 )
 def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
@@ -1171,18 +1093,6 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
         Input(prompt="continue", state=[PendingCompactRestore(parts={"main": ["second part"]})]): Warn(pattern=r"^second part$"),
         Input(prompt="continue", env={"CAPT_HOOK_PROVIDER": "pi"}, state=[PendingCompactRestore(parts={"main": ["second part"]})]): Warn(pattern=r"^second part$"),
         Input(prompt="continue", decide={"error": AssertionError("UserPromptSubmit restore must not decide")}): Allow(),
-        Input(
-            prompt="continue",
-            decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
-            state=[PendingCompactRestore(summary_scan={"main": ""})],
-            transcript=[
-                {
-                    "type": "user",
-                    "isCompactSummary": True,
-                    "message": {"role": "user", "content": "Never merge without approval"},
-                }
-            ],
-        ): Warn(pattern=r"Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: Never merge without approval"),
         Input(
             prompt="continue",
             decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
@@ -1219,18 +1129,6 @@ def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
             state=[PendingCompactRestore(entities=["main"])],
             commands={"cc-notes ledger list": "[]"},
         ): Warn(pattern=r"Record a commitment: ccn ledger row set --session "),
-        Input(
-            tool="Edit",
-            file="m.py",
-            state=[PendingCompactRestore(summary_scan={"main": ""})],
-            transcript=[
-                {
-                    "type": "user",
-                    "isCompactSummary": True,
-                    "message": {"role": "user", "content": "Never merge without approval"},
-                }
-            ],
-        ): Allow(),
     },
 )
 def continue_compact_restore(evt: PostToolUseEvent) -> HookResult | None:
@@ -1345,5 +1243,5 @@ def require_commitment_wake(evt: StopEvent) -> HookResult | None:
         return None
     if not (open_rows := [row for row in rows if _needs_wake(row)]):
         return None
-    body = _fence([COMMITMENT_CLOSE, COMMITMENT_OWNER, *(_commitment_line(row) for row in open_rows)])
+    body = _fence([COMMITMENT_CLOSE, COMMITMENT_OWNER, *_open_row_lines(open_rows)])
     return evt.block(f"{WAKE_BLOCK}\n{body}")
