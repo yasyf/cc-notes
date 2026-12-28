@@ -26,6 +26,8 @@ const (
 	cochangeWindow = 1000
 )
 
+// pathHistory is one path's history volume: the commits that touched it, and
+// the lines it gained and lost across them.
 type pathHistory struct {
 	revisions []int
 	churn     int64
