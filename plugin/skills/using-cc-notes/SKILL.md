@@ -20,18 +20,13 @@ or reaches another agent; keep in-session steps in native todos. Writes sign as
 
 ## MCP tools and CLI
 
-Prefer the `cc-notes` MCP server for the 18 high-frequency tools (`status`,
-`relevant`, `search`, `show`, `note_add`, `task_add`, `log_add`, `log_append`,
-`plan_add`, `plan_comment`, `answer_add`, `answer_list`, `answer_show`,
-`answer_search`, `ledger_show`, `ledger_row_list`, `ledger_row_set`, `papercut`
-— prefixed `mcp__plugin_cc-notes_cc-notes__` in Claude Code,
-`MCP:cc-notes:` / `user-cc-notes-` in Cursor). Use the `ccn` / `cc-notes` CLI
-(`ccn --help`) for every other operation (docs, investigations, runbooks,
-sprints, projects, edits, lifecycle transitions, sync, and reconcile). Each MCP
-tool drives the CLI in-process and returns the command's `--json`:
+Prefer the `cc-notes` MCP server (`mcp__plugin_cc-notes_cc-notes__` in Claude
+Code, `MCP:cc-notes:` / `user-cc-notes-` in Cursor) for its 18 high-frequency
+tools; use the `ccn` CLI (`ccn --help`) for everything else. Each MCP tool
+drives the CLI in-process and returns `--json`:
 
-- [references/mcp-tools.md](references/mcp-tools.md) covers summaries versus
-  full records, anchor and label properties, and CLI-only commands.
+- [references/mcp-tools.md](references/mcp-tools.md) lists the tools, summaries
+  versus full records, properties, and CLI-only commands.
 
 ## Common commands
 

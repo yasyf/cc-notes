@@ -22,7 +22,7 @@ cc-notes/
 │   ├── render/       #   pure formatting helpers shared across output surfaces — timestamps, id/sha lists, canonical empties
 │   ├── viz/          #   branch/entity visualization — swimlane graph + lifecycle events, commit DAG API, loopback HTTP server, SSE ref-watcher
 │   ├── cli/          #   cobra command tree: domain nouns plus init, sync, explicit machine service lifecycle, viz, mcp
-│   ├── mcpserver/    #   stdio MCP server — focused 18-tool high-frequency set driving the cobra tree in-process (full surface on the ccn CLI)
+│   ├── mcpserver/    #   stdio MCP server — one noun_verb tool per agent-facing command, driving the cobra tree in-process; parity-tested both directions
 │   ├── fusefs/       #   product source authority, mutation policy, and signed-helper runtime integration
 │   ├── helperclient/ #   fixed signed-app identity and already-installed provisioning client
 │   ├── helperdeployment/ # daemonkit deployment hooks, exact service plan, readiness, install/deactivate boundary

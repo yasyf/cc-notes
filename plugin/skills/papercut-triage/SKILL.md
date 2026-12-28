@@ -41,8 +41,8 @@ an unrelated submit abort is a member of both clusters. Everything else gets
 exactly one, so the counts stay a partition of the journal and step 5 can test
 them.
 
-**3. Refresh the ledger.** Find it with `cc-notes ledger list --label papercut --label triage --json`.
-Create it once, with `cc-notes ledger add`, only when that returns nothing:
+**3. Refresh the ledger.** Find it: `cc-notes ledger list --label papercut --label triage --json`.
+Create it once with `ledger add` if none exists:
 
 ```sh
 cc-notes ledger add "papercut triage" --label papercut --label triage \
