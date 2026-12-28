@@ -379,9 +379,10 @@ func TestListToolsInventory(t *testing.T) {
 		t.Errorf("tools/list payload = %d bytes, want <= %d", len(wire), maxToolListBytes)
 	}
 
-	cat := mcpserver.NewCatalog(mcpserver.Config{})
-	if !strings.Contains(cat.Instructions(), "ccn --help") {
-		t.Errorf("server instructions omit ccn --help: %q", cat.Instructions())
+	const maxInstructionsBytes = 600
+	instr := cs.InitializeResult().Instructions
+	if len(instr) > maxInstructionsBytes || !strings.Contains(instr, "ccn --help") || !strings.Contains(instr, "using-cc-notes") {
+		t.Errorf("server instructions = %d bytes, want <= %d containing ccn --help and using-cc-notes: %q", len(instr), maxInstructionsBytes, instr)
 	}
 }
 
