@@ -123,8 +123,8 @@ func (c *Client) relevantInputs(ctx context.Context, p string, filter RelevantFi
 		vars:      make(map[string]string),
 		tips:      make(map[string]model.SHA),
 		deps:      relevantDeps{Config: deps.Config},
-		values:     make(map[string]model.SHA),
-		noCache:    relevantRouted(),
+		values:    make(map[string]model.SHA),
+		noCache:   relevantRouted(),
 	}
 	in.gitHistory = in.noCache
 	in.findRoots()
@@ -1019,7 +1019,7 @@ func (in *relevantInputs) watchBranch(ctx context.Context) error {
 		in.watchRef("refs/remotes/origin/HEAD", 0)
 	}
 	branch := model.Branch(in.filter.Branch)
-	if branch == "" {
+	if branch == "" && !in.noCache {
 		if target := in.symrefs["HEAD"]; target != "" && in.symrefs[target] == "" {
 			if short, ok := strings.CutPrefix(target, "refs/heads/"); ok && short != "" && short != ".invalid" {
 				branch = model.Branch(short)
@@ -1046,13 +1046,23 @@ func (in *relevantInputs) watchBase(ctx context.Context) error {
 		in.watchRef("refs/remotes/origin/HEAD", 0)
 		in.baseTarget = in.symrefs["refs/remotes/origin/HEAD"]
 		if short, ok := strings.CutPrefix(in.baseTarget, "refs/remotes/"); ok {
+			unambiguous := !in.noCache && in.symrefs[in.baseTarget] == ""
 			for _, candidate := range []string{"refs/" + short, "refs/tags/" + short, "refs/heads/" + short} {
 				in.watchDep(candidate, 0)
 				in.fixed = append(in.fixed, candidate)
+				if unambiguous {
+					if _, err := in.client.s.ContextRepo.Tip(ctx, candidate); !errors.Is(err, gitobj.ErrRefNotFound) {
+						unambiguous = false
+					} else if f, ok := in.refFile(candidate); ok {
+						if _, err := os.Lstat(f); err == nil {
+							unambiguous = false
+						}
+					}
+				}
 			}
-		}
-		if short, ok := strings.CutPrefix(in.baseTarget, "refs/remotes/origin/"); ok && short != "" && !strings.HasPrefix(short, "/") && in.symrefs[in.baseTarget] == "" {
-			baseRef = model.Branch(short)
+			if name, ok := strings.CutPrefix(short, "origin/"); unambiguous && ok && name != "" && !strings.HasPrefix(name, "/") {
+				baseRef = model.Branch(name)
+			}
 		}
 	}
 	if baseRef == "" {
