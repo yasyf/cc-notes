@@ -5,4 +5,4 @@ artifacts = [".claude/settings.json", ".gitignore", ".mcp.json", ".pre-commit-co
 
 [sources.cc-skills]
 spec = "github:yasyf/cc-skills@main"
-commit = "f132781ed171cbb647d0ab6a31f8c48fdf8a190a"
+commit = "56ea3da29385f7b94e156421a5e5edf8fb498932"
