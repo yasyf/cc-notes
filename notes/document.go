@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/yasyf/cc-notes/internal/answermatch"
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
@@ -633,21 +635,21 @@ func sortDocuments[T model.Snapshot](items []T) {
 // tier, then UpdatedAt descending, then id ascending. A note matches when its
 // title, a tag, or its body holds one of query's words.
 func (c *Client) SearchNotes(ctx context.Context, query string, f SearchFilter) ([]model.Note, error) {
-	notes, err := c.s.ListNotes(ctx, false, false)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(notes, query, f, noteRanker), nil
+	return searchKind(ctx, c.s, model.KindNote, query, f, noteRanker)
 }
 
 // SearchDocs ranks the live doc set against query, mirroring SearchNotes with
 // the When trigger read alongside the body.
 func (c *Client) SearchDocs(ctx context.Context, query string, f SearchFilter) ([]model.Doc, error) {
-	docs, err := c.s.ListDocs(ctx, false, false)
+	return searchKind(ctx, c.s, model.KindDoc, query, f, docRanker)
+}
+
+func searchKind[T model.Snapshot](ctx context.Context, s *store.Store, kind model.Kind, query string, f SearchFilter, r documentRanker[T]) ([]T, error) {
+	items, err := store.SearchCandidates[T](ctx, s, kind, searchTerms(query, f.Phrase))
 	if err != nil {
 		return nil, err
 	}
-	return rankDocuments(docs, query, f, docRanker), nil
+	return rankDocuments(items, query, f, r), nil
 }
 
 // documentRanker projects the fields a ranked search reads out of a note or doc
@@ -679,47 +681,43 @@ var docRanker = documentRanker[model.Doc]{
 // search uses, truncated to the filter's limit.
 func (c *Client) Search(ctx context.Context, query string, f SearchFilter) ([]model.Snapshot, error) {
 	words := searchTerms(query, f.Phrase)
-	notes, err := c.s.ListNotes(ctx, false, false)
-	if err != nil {
+	var perKind [8][]searchHit
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
+	run := func(slot int, fn func() ([]searchHit, error)) {
+		g.Go(func() error {
+			hits, err := fn()
+			if err != nil {
+				return err
+			}
+			perKind[slot] = hits
+			return nil
+		})
+	}
+	run(0, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindNote, words, f, noteRanker) })
+	run(1, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindDoc, words, f, docRanker) })
+	run(2, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindTask, words, f, taskRanker) })
+	run(3, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindLog, words, f, logRanker) })
+	run(4, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindRunbook, words, f, runbookRanker) })
+	run(5, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindInvestigation, words, f, investigationRanker) })
+	run(6, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindPlan, words, f, planRanker) })
+	run(7, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindAnswer, words, f, answerRanker) })
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	hits := scoreDocuments(nil, notes, words, f, noteRanker)
-	docs, err := c.s.ListDocs(ctx, false, false)
-	if err != nil {
-		return nil, err
+	var hits []searchHit
+	for _, part := range perKind {
+		hits = append(hits, part...)
 	}
-	hits = scoreDocuments(hits, docs, words, f, docRanker)
-	tasks, err := c.s.ListTasks(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, tasks, words, f, taskRanker)
-	logs, err := c.s.ListLogs(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, logs, words, f, logRanker)
-	runbooks, err := c.Runbooks(ctx, RunbookFilter{})
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, runbooks, words, f, runbookRanker)
-	invs, err := c.s.ListInvestigations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, invs, words, f, investigationRanker)
-	plans, err := c.s.ListPlans(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, plans, words, f, planRanker)
-	answers, err := c.s.ListAnswers(ctx, false, false)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, answers, words, f, answerRanker)
 	return orderHits(hits, f.Limit), nil
+}
+
+func scoreKind[T model.Snapshot](ctx context.Context, s *store.Store, kind model.Kind, words []string, f SearchFilter, r documentRanker[T]) ([]searchHit, error) {
+	items, err := store.SearchCandidates[T](ctx, s, kind, words)
+	if err != nil {
+		return nil, err
+	}
+	return scoreDocuments(nil, items, words, f, r), nil
 }
 
 // searchHit is one record a search keeps: how many of the query's words it

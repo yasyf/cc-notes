@@ -200,11 +200,7 @@ func filteredLogs(logs []model.Log, f LogFilter) []model.Log {
 // descending, then id ascending. A log matches when its title, a tag, or any
 // entry text holds one of query's words.
 func (c *Client) SearchLogs(ctx context.Context, query string, f SearchFilter) ([]model.Log, error) {
-	logs, err := c.s.ListLogs(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(logs, query, f, logRanker), nil
+	return searchKind(ctx, c.s, model.KindLog, query, f, logRanker)
 }
 
 var logRanker = documentRanker[model.Log]{

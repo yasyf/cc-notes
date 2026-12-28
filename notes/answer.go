@@ -205,11 +205,7 @@ func filteredAnswers(answers []model.Answer, f DocumentFilter) []model.Answer {
 // SearchAnswers ranks the live answer set against query, mirroring SearchNotes:
 // the question matches at the title tier and the answer at the body tier.
 func (c *Client) SearchAnswers(ctx context.Context, query string, f SearchFilter) ([]model.Answer, error) {
-	answers, err := c.s.SearchAnswerCandidates(ctx, searchTerms(query, f.Phrase))
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(answers, query, f, answerRanker), nil
+	return searchKind(ctx, c.s, model.KindAnswer, query, f, answerRanker)
 }
 
 var answerRanker = documentRanker[model.Answer]{
