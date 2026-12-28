@@ -10,16 +10,23 @@ import (
 )
 
 func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
+	return c.statusMetadataReport(ctx, rows, branch, now, ttl, false)
+}
+
+func (c *Client) statusMetadataReport(
+	ctx context.Context, rows []store.StatusRecord, branch model.Branch,
+	now time.Time, ttl time.Duration, tasksOnly bool,
+) (StatusReport, error) {
 	byKind := make(map[model.Kind][]store.StatusRecord, len(statusKinds))
 	for _, row := range rows {
-		if row.Deleted {
-			continue
+		if !row.Deleted {
+			byKind[row.Kind] = append(byKind[row.Kind], row)
 		}
-		byKind[row.Kind] = append(byKind[row.Kind], row)
 	}
+	taskRows := byKind[model.KindTask]
 	report := StatusReport{Branch: branch, Blocking: make(map[model.EntityID][]model.EntityID)}
-	states := make(map[model.EntityID]model.Status, len(byKind[model.KindTask]))
-	for _, row := range byKind[model.KindTask] {
+	states := make(map[model.EntityID]model.Status, len(taskRows))
+	for _, row := range taskRows {
 		states[row.ID] = row.TaskStatus
 		for _, dep := range row.BlockedBy {
 			report.Blocking[dep] = append(report.Blocking[dep], row.ID)
@@ -29,7 +36,7 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 		slices.Sort(report.Blocking[id])
 	}
 	var tasks, ready []model.Task
-	for _, row := range byKind[model.KindTask] {
+	for _, row := range taskRows {
 		if row.TaskStatus != model.StatusInProgress &&
 			(row.TaskStatus != model.StatusOpen || row.Branch != "" && (branch == "" || row.Branch != branch)) {
 			continue
@@ -47,6 +54,13 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 			}) {
 			ready = append(ready, task)
 		}
+	}
+	fillTaskBuckets(&report, tasks, ready, now, ttl)
+	if tasksOnly {
+		for _, row := range taskRows {
+			report.SkippedOps += row.SkippedOps
+		}
+		return c.finishStatus(ctx, report)
 	}
 	var runbooks []model.Runbook
 	for _, row := range byKind[model.KindRunbook] {
@@ -109,7 +123,10 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 		}
 	}
 	report.Runs = inFlightRuns(runbooks, now, ttl)
-	fillTaskBuckets(&report, tasks, ready, now, ttl)
+	return c.finishStatus(ctx, report)
+}
+
+func (c *Client) finishStatus(ctx context.Context, report StatusReport) (StatusReport, error) {
 	if err := ctx.Err(); err != nil {
 		return StatusReport{}, err
 	}

@@ -13,7 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
-	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -163,16 +163,30 @@ type relevantReachability struct {
 	in        *relevantInputs
 	loaded    bool
 	ancestors map[model.SHA]struct{}
+	memo      map[model.SHA]bool
 }
 
 func (r *relevantReachability) contains(ctx context.Context, sha model.SHA) (bool, error) {
+	if !r.in.gitHistory {
+		if ok, seen := r.memo[sha]; seen {
+			return ok, nil
+		}
+		ok, err := r.client.s.ContextRepo.IsAncestor(ctx, sha, r.in.head)
+		if err != nil && !errors.Is(err, gitobj.ErrCommitNotFound) {
+			return false, err
+		}
+		if r.memo == nil {
+			r.memo = make(map[model.SHA]bool)
+		}
+		r.memo[sha] = ok
+		return ok, nil
+	}
 	if !r.loaded {
 		ancestors, err := r.client.s.Git.AncestorSet(ctx, r.in.head)
 		if err != nil {
 			return false, err
 		}
-		r.ancestors = ancestors
-		r.loaded = true
+		r.ancestors, r.loaded = ancestors, true
 	}
 	_, ok := r.ancestors[sha]
 	return ok, nil
@@ -224,11 +238,10 @@ func (c *Client) Relevant(ctx context.Context, target string, filter RelevantFil
 func (c *Client) relevantScored(ctx context.Context, in *relevantInputs, filter RelevantFilter) ([]RelevantEntry, error) {
 	p := in.path
 	pinned := &Client{s: c.s.Pinned(in.tips)}
-	metadata, indexed, err := c.s.StatusMetadata(ctx, relevantKinds...)
+	metadata, indexed, err := c.s.AnchoredStatusMetadata(ctx, in.tips, relevantKinds...)
 	if err != nil {
 		return nil, err
 	}
-	indexed = indexed && capturedTips(metadata.Records, in.tips)
 	var candidates []RelevantEntry
 	if indexed {
 		candidates = relevantStubs(metadata.Records)
@@ -398,22 +411,6 @@ func relevantStubs(rows []store.StatusRecord) []RelevantEntry {
 	return stubs
 }
 
-// capturedTips reports whether rows describe exactly the entities, at exactly
-// the tips, that the relevance inputs captured: the index refreshes only from
-// a capture of its own, so a ref that moved between the two leaves the
-// snapshot listing to answer for the inputs' universe.
-func capturedTips(rows []store.StatusRecord, tips map[string]model.SHA) bool {
-	if len(rows) != len(tips) {
-		return false
-	}
-	for _, row := range rows {
-		if tips[refs.For(row.Kind, row.ID)] != row.Tip {
-			return false
-		}
-	}
-	return true
-}
-
 // loadRelevant replaces each scored stub with its entity folded at the
 // captured tip, keeping the score and reasons.
 func loadRelevant(ctx context.Context, s *store.Store, rows []store.StatusRecord, scored []RelevantEntry) ([]RelevantEntry, error) {
@@ -473,7 +470,7 @@ func (c *Client) relevantVerdicts(ctx context.Context, scored []RelevantEntry, i
 }
 
 func anchorsNear(anchors []model.Anchor, p string) bool {
-	return hasAnchorIn(anchors, model.AnchorPath, p) || deepestDirAnchor(anchors, p) != ""
+	return hasAnchor(anchors, model.AnchorPath, p) || deepestDirAnchor(anchors, p) != ""
 }
 
 func (c *Client) relevantPath(ctx context.Context, target string) (string, error) {
@@ -573,31 +570,11 @@ func (c *Client) entryVerdict(ctx context.Context, e RelevantEntry, in *relevant
 // (ids are unique across kinds), so the ranking is fully deterministic
 // regardless of the sort's stability.
 func compareScored(a, b RelevantEntry) int {
-	if c := cmp.Compare(b.Score, a.Score); c != 0 {
-		return c
-	}
-	if c := cmp.Compare(b.updatedAt(), a.updatedAt()); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.id(), b.id())
-}
-
-// resolveRelevantBranch returns the branch to weigh against: flag verbatim when
-// set (assumed already validated), otherwise the current branch, or "" on a
-// detached HEAD with no resolvable branch (branch signals are then skipped
-// rather than an error).
-func (c *Client) resolveRelevantBranch(ctx context.Context, flag string) (model.Branch, error) {
-	if flag != "" {
-		return model.Branch(flag), nil
-	}
-	branch, err := c.s.Git.CurrentBranch(ctx)
-	if errors.Is(err, ErrDetachedHead) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return branch, nil
+	return cmp.Or(
+		cmp.Compare(b.Score, a.Score),
+		cmp.Compare(b.updatedAt(), a.updatedAt()),
+		cmp.Compare(a.id(), b.id()),
+	)
 }
 
 // crossAuthorSet returns the set of paths in the range base..head touched by a
@@ -645,23 +622,6 @@ func hasOther(emails []string, me string) bool {
 	return false
 }
 
-// resolveRelevantBase returns the base reference for cross-author detection: the
-// flag verbatim when set, otherwise the remote default branch, falling back to
-// "main" when origin/HEAD is unset.
-func (c *Client) resolveRelevantBase(ctx context.Context, flag string) (model.Branch, error) {
-	if flag != "" {
-		return model.Branch(flag), nil
-	}
-	base, err := c.s.Git.DefaultBranch(ctx)
-	if errors.Is(err, gitcmd.ErrNoDefaultBranch) {
-		return "main", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return base, nil
-}
-
 // scoreAnchors sums every relevance signal the anchors match against the target
 // path p, the branch, and head, returning the summed score with reasons in fixed
 // priority order. Note and Doc share the same Anchors, so the weights and reason
@@ -677,7 +637,7 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 		reasons = append(reasons, reason)
 	}
 
-	if hasAnchorIn(anchors, model.AnchorPath, p) {
+	if hasAnchor(anchors, model.AnchorPath, p) {
 		add(scorePath, reasonPath)
 		nearPaths = append(nearPaths, p)
 	}
@@ -685,7 +645,7 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 		add(scoreDir, reasonDir)
 		nearPaths = append(nearPaths, d)
 	}
-	if branch != "" && hasAnchorIn(anchors, model.AnchorBranch, string(branch)) {
+	if branch != "" && hasAnchor(anchors, model.AnchorBranch, string(branch)) {
 		add(scoreBranch, reasonBranch)
 	}
 	if head != "" {
@@ -725,12 +685,6 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 	}
 	sortReasons(reasons)
 	return score, reasons, nil
-}
-
-// hasAnchorIn reports whether anchors contains an anchor of the given kind and
-// value.
-func hasAnchorIn(anchors []model.Anchor, kind model.AnchorKind, value string) bool {
-	return slices.Contains(anchors, model.Anchor{Kind: kind, Value: value})
 }
 
 // sortReasons orders the matched reasons into the fixed priority order.

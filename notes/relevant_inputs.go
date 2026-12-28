@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -75,6 +76,7 @@ type relevantInputs struct {
 	revalidate bool
 	untrusted  bool
 	noCache    bool
+	gitHistory bool
 
 	exe        string
 	git        string
@@ -124,6 +126,7 @@ func (c *Client) relevantInputs(ctx context.Context, p string, filter RelevantFi
 		values:    make(map[string]model.SHA),
 		noCache:   relevantRouted(),
 	}
+	in.gitHistory = in.noCache
 	in.findRoots()
 	in.watchRecords()
 	if err := in.watchExecutables(); err != nil {
@@ -415,17 +418,19 @@ func (in *relevantInputs) gitPath(ctx context.Context, path string) (string, boo
 	return joinPath(cwd, path), true
 }
 
-func (in *relevantInputs) watchBytes(label, path string) {
-	if in.watch(path).Missing {
+func (in *relevantInputs) watchBytes(label, path string) fileStamp {
+	s := in.watch(path)
+	if s.Missing {
 		in.record("%s %s %s", label, path, relevantMissing)
-		return
+		return s
 	}
 	data, err := os.ReadFile(path) //nolint:gosec // G304: a git-directory file this repository's git configuration names.
 	if err != nil {
 		in.untrusted = true
-		return
+		return s
 	}
 	in.record("%s %s %q", label, path, data)
+	return s
 }
 
 func (in *relevantInputs) watchRecords() {
@@ -701,33 +706,79 @@ func dwimCandidates(name string) []string {
 	return append(candidates, "refs/"+name, "refs/tags/"+name, "refs/heads/"+name, "refs/remotes/"+name, "refs/remotes/"+name+"/HEAD")
 }
 
+func (in *relevantInputs) prestampConfig() map[string]fileStamp {
+	pre := make(map[string]fileStamp, 8)
+	add := func(p string) {
+		if _, seen := pre[p]; p != "" && !seen {
+			pre[p] = stampOf(p)
+		}
+	}
+	add(joinPath(in.commonDir, "config"))
+	add(joinPath(in.gitDir, "config.worktree"))
+	if sys := os.Getenv("GIT_CONFIG_SYSTEM"); sys != "" {
+		add(sys)
+	} else {
+		add("/etc/gitconfig")
+		add(filepath.Join(filepath.Dir(filepath.Dir(in.git)), "etc", "gitconfig"))
+		if resolved, err := filepath.EvalSymlinks(in.git); err == nil {
+			add(filepath.Join(filepath.Dir(filepath.Dir(resolved)), "etc", "gitconfig"))
+		}
+	}
+	if global := os.Getenv("GIT_CONFIG_GLOBAL"); global != "" {
+		add(global)
+	} else {
+		if home := os.Getenv("HOME"); home != "" {
+			add(joinPath(home, ".gitconfig"))
+			add(joinPath(home, ".config/git/config"))
+		}
+		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+			add(joinPath(xdg, "git/config"))
+		}
+	}
+	return pre
+}
+
 func (in *relevantInputs) watchConfig(ctx context.Context) error {
 	git := in.client.s.Git
-	candidates := in.deps.Config
-	if len(candidates) == 0 {
-		entries, err := git.ConfigOrigins(ctx)
-		if err != nil {
-			return err
-		}
-		varList, err := git.VarList(ctx)
-		if err != nil {
-			return err
-		}
-		if candidates, _, err = in.configFiles(ctx, entries, varList); err != nil {
-			return err
+	var pre map[string]fileStamp
+	if len(in.deps.Config) == 0 {
+		pre = in.prestampConfig()
+	} else {
+		for _, file := range in.deps.Config {
+			in.watch(file)
 		}
 	}
-	for _, file := range candidates {
-		in.watch(file)
-	}
-	in.configSum = configSumWithoutBranches(joinPath(in.commonDir, "config"))
-	entries, err := git.ConfigOrigins(ctx)
-	if err != nil {
-		return err
-	}
-	varList, err := git.VarList(ctx)
-	if err != nil {
-		return err
+	var (
+		entries []gitcmd.ConfigEntry
+		varList string
+		files   []string
+		origins map[string]bool
+		err     error
+	)
+	for range 2 {
+		in.configSum = configSumWithoutBranches(joinPath(in.commonDir, "config"))
+		if entries, err = git.ConfigOrigins(ctx); err != nil {
+			return err
+		}
+		if varList, err = git.VarList(ctx); err != nil {
+			return err
+		}
+		if files, origins, err = in.configFiles(ctx, entries, varList); err != nil {
+			return err
+		}
+		if pre == nil {
+			break
+		}
+		if !slices.ContainsFunc(files, func(f string) bool { _, ok := pre[f]; return !ok }) {
+			for _, file := range files {
+				in.keep(pre[file])
+			}
+			break
+		}
+		for _, file := range files {
+			in.watch(file)
+		}
+		pre = nil
 	}
 	in.config = entries
 	for _, e := range entries {
@@ -746,10 +797,6 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 			in.vars[name] = value
 		}
 	}
-	files, origins, err := in.configFiles(ctx, entries, varList)
-	if err != nil {
-		return err
-	}
 	in.auditConfig(entries, files, origins, dump)
 	in.deps.Config = slices.Sorted(maps.Keys(in.configStamped()))
 	if _, in.me, err = git.AuthorIdent(ctx); err != nil {
@@ -759,12 +806,14 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 	if !in.explicitEmail() {
 		in.revalidate = true
 	}
-	staleAfter, err := in.client.NoteStaleAfter(ctx)
-	if err != nil {
-		return err
+	in.staleAfter = defaultNoteStaleAfter
+	_, envSet := os.LookupEnv(noteStaleAfterEnv)
+	if envSet || in.configured(strings.ToLower(noteStaleAfterConfig)) {
+		if in.staleAfter, err = in.client.NoteStaleAfter(ctx); err != nil {
+			return err
+		}
 	}
-	in.staleAfter = staleAfter
-	in.record("stale %s", staleAfter)
+	in.record("stale %s", in.staleAfter)
 	return nil
 }
 
@@ -950,7 +999,9 @@ func (in *relevantInputs) watchHistory() error {
 	for _, sha := range grafted {
 		in.record("shallow %s", sha)
 	}
-	in.watchBytes("grafts", joinPath(joinPath(in.commonDir, "info"), "grafts"))
+	if !in.watchBytes("grafts", joinPath(joinPath(in.commonDir, "info"), "grafts")).Missing {
+		in.gitHistory = true
+	}
 	in.watchDirs(joinPath(in.commonDir, filepath.FromSlash(strings.TrimSuffix(replaceRefRoot, "/"))))
 	return nil
 }
@@ -964,9 +1015,20 @@ func (in *relevantInputs) watchBranch(ctx context.Context) error {
 		in.watchDirs(joinPath(in.commonDir, filepath.FromSlash("refs/heads")))
 		in.watchRef("refs/remotes/origin/HEAD", 0)
 	}
-	branch, err := in.client.resolveRelevantBranch(ctx, in.filter.Branch)
-	if err != nil {
-		return err
+	branch := model.Branch(in.filter.Branch)
+	if branch == "" && !in.noCache {
+		target := in.symrefs["HEAD"]
+		short, ok := strings.CutPrefix(target, "refs/heads/")
+		if ok && in.symrefs[target] == "" && short != "" && short != ".invalid" {
+			branch = model.Branch(short)
+		}
+	}
+	if branch == "" {
+		var err error
+		if branch, err = in.client.s.Git.CurrentBranch(ctx); err != nil &&
+			!errors.Is(err, ErrDetachedHead) {
+			return err
+		}
 	}
 	in.branch = branch
 	in.record("branch %s", branch)
@@ -976,19 +1038,41 @@ func (in *relevantInputs) watchBranch(ctx context.Context) error {
 func (in *relevantInputs) watchBase(ctx context.Context) error {
 	in.inBase = true
 	defer func() { in.inBase = false }()
-	if in.filter.Base == "" {
+	baseRef := model.Branch(in.filter.Base)
+	if baseRef == "" {
 		in.watchRef("refs/remotes/origin/HEAD", 0)
 		in.baseTarget = in.symrefs["refs/remotes/origin/HEAD"]
 		if short, ok := strings.CutPrefix(in.baseTarget, "refs/remotes/"); ok {
+			unambiguous := !in.noCache && in.symrefs[in.baseTarget] == ""
 			for _, candidate := range []string{"refs/" + short, "refs/tags/" + short, "refs/heads/" + short} {
 				in.watchDep(candidate, 0)
 				in.fixed = append(in.fixed, candidate)
+				if !unambiguous {
+					continue
+				}
+				_, err := in.client.s.ContextRepo.Tip(ctx, candidate)
+				if !errors.Is(err, gitobj.ErrRefNotFound) {
+					unambiguous = false
+				} else if f, ok := in.refFile(candidate); ok {
+					if _, err := os.Lstat(f); err == nil {
+						unambiguous = false
+					}
+				}
+			}
+			if name, ok := strings.CutPrefix(short, "origin/"); unambiguous && ok &&
+				name != "" && !strings.HasPrefix(name, "/") {
+				baseRef = model.Branch(name)
 			}
 		}
 	}
-	baseRef, err := in.client.resolveRelevantBase(ctx, in.filter.Base)
-	if err != nil {
-		return err
+	if baseRef == "" {
+		b, err := in.client.s.Git.DefaultBranch(ctx)
+		if errors.Is(err, gitcmd.ErrNoDefaultBranch) {
+			b = "main"
+		} else if err != nil {
+			return err
+		}
+		baseRef = b
 	}
 	in.baseRef = baseRef
 	in.watchRev(string(baseRef))
@@ -1018,6 +1102,9 @@ func (in *relevantInputs) watchEntities(ctx context.Context) error {
 				break
 			}
 		}
+	}
+	if len(replace) > 0 {
+		in.gitHistory = true
 	}
 	for _, e := range replace {
 		if e.Symref != "" {

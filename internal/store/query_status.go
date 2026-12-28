@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -55,6 +56,19 @@ type StatusMetadata struct {
 // StatusMetadata reads the requested metadata and body tips from one managed
 // authority view. Historical pins return a miss when current rows differ.
 func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (StatusMetadata, bool, error) {
+	return s.statusMetadata(ctx, nil, false, kinds...)
+}
+
+// AnchoredStatusMetadata reads live, anchored metadata rows whose tips match expectedTips.
+func (s *Store) AnchoredStatusMetadata(
+	ctx context.Context, expectedTips map[string]model.SHA, kinds ...model.Kind,
+) (StatusMetadata, bool, error) {
+	return s.statusMetadata(ctx, expectedTips, true, kinds...)
+}
+
+func (s *Store) statusMetadata(
+	ctx context.Context, expectedTips map[string]model.SHA, anchoredOnly bool, kinds ...model.Kind,
+) (StatusMetadata, bool, error) {
 	var result StatusMetadata
 	var hit bool
 	read := func(tx *bolt.Tx) error {
@@ -63,6 +77,9 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 			return err
 		}
 		result.Captured = pinned
+		if expectedTips != nil && !tipsMatch(sources, expectedTips) {
+			return nil
+		}
 		for _, source := range sources {
 			if source.pinned {
 				diff, err := diffQueryMetadata(ctx, tx, source.binding, source.kind, source.tips)
@@ -74,12 +91,17 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 					return nil
 				}
 			}
-			rows := make([]StatusRecord, 0, len(source.tips))
-			for id := range source.tips {
+			if len(source.tips) == 0 {
+				continue
+			}
+			binding := queryMetadataBinding(tx, source.binding)
+			rowsBucket := binding.Bucket(queryMetadataRowsBucket)
+			var rows []StatusRecord
+			decodeRow := func(id model.EntityID, v []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				row, err := decodeStatusMetadata(tx, source, readQueryMetadata(tx, source.binding, id))
+				row, err := decodeStatusMetadata(tx, source, v)
 				if err != nil {
 					return err
 				}
@@ -87,6 +109,40 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 					return fmt.Errorf("status metadata identity differs from %s", id)
 				}
 				rows = append(rows, row)
+				return nil
+			}
+			if anchoredOnly {
+				seen := make(map[model.EntityID]struct{})
+				cursor := binding.Bucket(queryMetadataAnchorsBucket).Cursor()
+				for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if len(k) <= sha256.Size || k[sha256.Size] != 0 {
+						continue
+					}
+					id := model.EntityID(v)
+					if _, dup := seen[id]; dup || source.tips[id] == "" {
+						continue
+					}
+					seen[id] = struct{}{}
+					if err := decodeRow(id, rowsBucket.Get(v)); err != nil {
+						return err
+					}
+				}
+			} else {
+				rows = make([]StatusRecord, 0, len(source.tips))
+				cursor := rowsBucket.Cursor()
+				for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+					if id := model.EntityID(k); source.tips[id] != "" {
+						if err := decodeRow(id, v); err != nil {
+							return err
+						}
+					}
+				}
+				if len(rows) != len(source.tips) {
+					return fmt.Errorf("missing status metadata for %s", source.kind)
+				}
 			}
 			slices.SortFunc(rows, func(a, b StatusRecord) int {
 				if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
@@ -121,6 +177,19 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 		}
 	}
 	return result, hit, nil
+}
+
+func tipsMatch(sources []queryMetadataSource, expected map[string]model.SHA) bool {
+	total := 0
+	for _, source := range sources {
+		total += len(source.tips)
+		for id, tip := range source.tips {
+			if expected[refs.For(source.kind, id)] != tip {
+				return false
+			}
+		}
+	}
+	return total == len(expected)
 }
 
 func decodeStatusMetadata(tx *bolt.Tx, source queryMetadataSource, data []byte) (StatusRecord, error) {

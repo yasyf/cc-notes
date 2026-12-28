@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
@@ -786,14 +786,48 @@ def parse_answers(out: str | None) -> list[dict[str, Any]]:
     return [a for a in parse_tasks(out) if isinstance(a.get("id"), str) and a["id"]]
 
 
+def _parse_answer(raw: str | None, answer_id: str) -> dict[str, Any] | None:
+    row = parse_status(raw)
+    rid = row.get("id")
+    return row if isinstance(rid, str) and rid and ids_match(rid, answer_id) else None
+
+
+def _fetch_answer_map(
+    ids: list[str],
+    fetch: Callable[[str], dict[str, Any] | None],
+    max_workers: int,
+) -> dict[str, dict[str, Any] | None]:
+    if len(ids) == 1:
+        return {ids[0]: fetch(ids[0])}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        jobs = [(aid, pool.submit(contextvars.copy_context().run, fetch, aid)) for aid in ids]
+        return {aid: fut.result() for aid, fut in jobs}
+
+
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
-    rows = {a["id"]: a for a in parse_answers(run_cc_notes(evt, "answer", "list", "--json", "--include-superseded"))}
+    rows: dict[str, dict[str, Any] | None] = {}
+
+    def fetch(answer_id: str) -> dict[str, Any] | None:
+        return _parse_answer(run_cc_notes(evt, "answer", "show", answer_id, "--json"), answer_id)
+
+    frontier = list(dict.fromkeys(ids))
+    while frontier:
+        rows.update(_fetch_answer_map(frontier, fetch, min(len(frontier), 8)))
+        frontier = list(
+            dict.fromkeys(
+                nxt
+                for aid in frontier
+                if (row := rows[aid]) and not row.get("deleted")
+                for nxt in (row.get("live_head") or row.get("superseded_by") or ())
+                if isinstance(nxt, str) and nxt and nxt not in rows
+            )
+        )
 
     def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
-        if answer_id in visited or (row := rows.get(answer_id)) is None:
+        if answer_id in visited or (row := rows.get(answer_id)) is None or row.get("deleted"):
             return []
         visited.add(answer_id)
-        if replacements := row.get("superseded_by"):
+        if replacements := row.get("live_head") or row.get("superseded_by"):
             return [head for by in replacements for head in heads(by, visited)]
         return [] if row.get("stale_at") else [row]
 
@@ -964,13 +998,7 @@ def _show_answer(
             "--json",
         ]
         raw = evt.ctx.call_cli(argv, timeout=timeout or 10, env=env or {"PATH": cc_notes_search_path()}, throw=False)
-    if not raw or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) and parsed.get("id") == answer_id else None
+    return _parse_answer(raw, answer_id)
 
 
 def _hydrate_dense_answers(
@@ -981,26 +1009,14 @@ def _hydrate_dense_answers(
     timeout: int | None = None,
     env: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    missing = [a for a in answers if not (a.get("retrieval_text") or "").strip()]
+    missing = [a["id"] for a in answers if not (a.get("retrieval_text") or "").strip()]
     if not missing:
         return answers
-    if len(missing) == 1:
-        hydrated = {missing[0]["id"]: _show_answer(evt, missing[0]["id"], repo=repo, timeout=timeout, env=env)}
-    else:
-        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
-            futures = {
-                a["id"]: pool.submit(
-                    contextvars.copy_context().run,
-                    _show_answer,
-                    evt,
-                    a["id"],
-                    repo=repo,
-                    timeout=timeout,
-                    env=env,
-                )
-                for a in missing
-            }
-            hydrated = {aid: future.result() for aid, future in futures.items()}
+    hydrated = _fetch_answer_map(
+        missing,
+        lambda aid: _show_answer(evt, aid, repo=repo, timeout=timeout, env=env),
+        len(missing),
+    )
     return [hydrated.get(a["id"]) or a for a in answers]
 
 

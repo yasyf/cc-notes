@@ -5610,7 +5610,8 @@ def test_stage_prompt_answers_offers_full_ids_with_none_first(monkeypatch, tmp_p
     check("prompt pick: none stages nothing", float_prompt_answers(prompt_event(monkeypatch, tmp_path / "none", rows)) is None)
 
 
-RESTORE_LIST = ("answer", "list", "--json", "--include-superseded")
+def restore_show_stubs(rows: list[dict]) -> dict[tuple[str, ...], str]:
+    return {("answer", "show", row["id"], "--json"): json.dumps(row) for row in rows}
 
 
 def owner_answer(answer_id: str, title: str = "Q?", body: str = "A", updated_at: str = "2026-09-15T00:00:00Z") -> dict:
@@ -5630,7 +5631,7 @@ def ledger_list(evt) -> tuple[str, ...]:
 def restore_event(monkeypatch, tmp_path, rows: list[dict], *, transcript=None):
     evt = mock_event("SessionStart", source="compact", transcript=transcript, session_dir=tmp_path)
     evt._raw["session_id"] = "s-restore"
-    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows), ledger_list(evt): "[]"}))
+    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({**restore_show_stubs(rows), ledger_list(evt): "[]"}))
     monkeypatch.setattr(evt.ctx, "git", lambda *a: None)
     return evt
 
@@ -5832,6 +5833,35 @@ def test_restore_answers_after_compact_refreshes_ledger(monkeypatch, tmp_path) -
     check("answer refresh: superseded answer restores as its live head", "new0001 2026-09-14 17:00 PDT Zig" in message and "old0001" not in message and "mid0001" not in message, message)
     check("answer refresh: removed and expired answers dropped", "rmd0001" not in message and "exp0001" not in message, message)
     check("answer refresh: a live answer restores", "kep0001 2026-09-14 17:00 PDT No, never" in message, message)
+
+
+def test_current_answers_fetches_only_requested_ids(monkeypatch, tmp_path) -> None:
+    evt = mock_event("SessionStart", source="compact", session_dir=tmp_path)
+    calls: list[tuple[str, ...]] = []
+    rows = [
+        owner_answer("old0001aaaa", body="Old") | {"superseded_by": ["mid0001bbbb"], "live_head": ["new0001cccc"]},
+        owner_answer("mid0001bbbb", body="Mid") | {"superseded_by": ["new0001cccc"]},
+        owner_answer("new0001cccc", body="New"),
+        owner_answer("del0001dddd", body="Gone") | {"deleted": True},
+        owner_answer("exp0001eeee", body="Stale") | {"stale_at": "2026-09-15T00:00:00Z"},
+        owner_answer("cyc0001ffff", body="Loop A") | {"superseded_by": ["cyc0002ffff"]},
+        owner_answer("cyc0002ffff", body="Loop B") | {"superseded_by": ["cyc0001ffff"]},
+        owner_answer("liv0001gggg", body="Live"),
+    ]
+    delegate = stub_cli(restore_show_stubs(rows))
+
+    def recording_cli(args, **kw):
+        calls.append(tuple(args[1:]))
+        return delegate(args, **kw)
+
+    monkeypatch.setattr(evt.ctx, "call_cli", recording_cli)
+    check("current_answers: empty ids issues zero cli calls", common.current_answers(evt, []) == [] and calls == [], repr(calls))
+
+    got = common.current_answers(evt, ["old0001aaaa", "del0001dddd", "exp0001eeee", "cyc0001ffff", "liv0001gggg"])
+    check("current_answers: resolves live head, drops deleted/expired/cycle", [a["id"] for a in got] == ["new0001cccc", "liv0001gggg"], repr(got))
+    check("current_answers: never invokes answer list", all(c[:2] == ("answer", "show") for c in calls), repr(calls))
+    check("current_answers: skips intermediate hop when live_head is present", ("answer", "show", "mid0001bbbb", "--json") not in calls, repr(calls))
+    check("current_answers: bounded per-id calls", len(calls) == 7, repr(calls))
 
 
 def test_render_answer_line_multiline_answer(monkeypatch, tmp_path) -> None:
@@ -6098,7 +6128,7 @@ def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
         monkeypatch.setattr(
             prompt.ctx,
             "call_cli",
-            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")]), ledger_list(prompt): "[]"}),
+            stub_cli({**restore_show_stubs([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")]), ledger_list(prompt): "[]"}),
         )
         monkeypatch.setattr(prompt.ctx, "git", lambda *a: None)
         check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
@@ -8478,7 +8508,7 @@ def test_compact_owner_orders_sync_never_decides_and_late_async(monkeypatch, tmp
     select_compact_owner_orders(pre_async)
 
     prompt_evt = mock_event("UserPromptSubmit", prompt="continue", transcript=transcript, session_dir=late_dir)
-    monkeypatch.setattr(prompt_evt.ctx, "call_cli", stub_cli({RESTORE_LIST: json.dumps(rows)}))
+    monkeypatch.setattr(prompt_evt.ctx, "call_cli", stub_cli(restore_show_stubs(rows)))
     monkeypatch.setattr(prompt_evt.ctx, "git", lambda *a: None)
     monkeypatch.setattr(prompt_evt.ctx, "decide", _no_decide)
     ups_res = restore_after_precompact(prompt_evt)
@@ -8604,7 +8634,7 @@ def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dic
     monkeypatch.setattr(
         evt.ctx,
         "call_cli",
-        stub_cli({RESTORE_LIST: json.dumps(answers), ledger_list(evt): json.dumps([{"id": "led0001aaaa"}]), ("ledger", "show", "led0001aaaa", "--json"): ledger}),
+        stub_cli({**restore_show_stubs(answers), ledger_list(evt): json.dumps([{"id": "led0001aaaa"}]), ("ledger", "show", "led0001aaaa", "--json"): ledger}),
     )
     with evt.ctx.s[SessionAnswers].mutate() as state:
         state.lines = {a["id"]: "line" for a in answers}
@@ -8646,7 +8676,7 @@ def test_compact_restores_open_commitments_and_unsettled_answers(monkeypatch, tm
 def test_compact_commitments_failed_read_and_subagents(monkeypatch, tmp_path) -> None:
     """A failed ledger read says so instead of vanishing, and a subagent never restores the session's commitments."""
     evt = restore_event(monkeypatch, tmp_path / "failed", [])
-    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({RESTORE_LIST: "[]"}))
+    monkeypatch.setattr(evt.ctx, "call_cli", stub_cli({}))
     failed = restore_after_compact(evt)
     check("commitments: a failed read names the command", failed is not None and "Session commitments could not be read; run `cc-notes ledger list --label session:s-restore`" in failed.message, repr(failed))
 
@@ -8789,7 +8819,7 @@ def test_precompact_restore_replaces_queued_parts(monkeypatch, tmp_path) -> None
         monkeypatch.setattr(
             prompt.ctx,
             "call_cli",
-            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
+            stub_cli({**restore_show_stubs([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
         )
         parts = [restore_after_precompact(prompt)]
         while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=pi_dir))) is not None:

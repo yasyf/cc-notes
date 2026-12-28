@@ -3,7 +3,6 @@ package notes
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"time"
 
 	"github.com/yasyf/cc-notes/internal/refs"
@@ -55,11 +54,10 @@ type AnswerReview struct {
 // mirroring CreateNote: spec.Title is the question and spec.Body the chosen
 // answer.
 func (c *Client) CreateAnswer(ctx context.Context, spec AnswerSpec) (model.Answer, bool, error) {
-	commits, err := c.resolveCommits(ctx, spec.Anchors.Commits)
+	anchors, err := c.resolveAnchors(ctx, spec.Anchors)
 	if err != nil {
 		return model.Answer{}, false, err
 	}
-	anchors := buildAnchors(AnchorSpec{Commits: commits, Paths: spec.Anchors.Paths, Dirs: spec.Anchors.Dirs, Branches: spec.Anchors.Branches})
 	ops := make([]model.Op, 0, 1+len(spec.Attachments))
 	ops = append(ops, model.CreateAnswer{
 		Nonce:         model.NewNonce(),
@@ -121,7 +119,7 @@ func (c *Client) EditAnswer(ctx context.Context, id model.EntityID, edit AnswerE
 
 // RemoveAnswer tombstones the answer, returning the folded snapshot.
 func (c *Client) RemoveAnswer(ctx context.Context, id model.EntityID) (model.Answer, error) {
-	return c.appendAnswer(ctx, id, []model.Op{model.DeleteNote{}})
+	return appendDocument[model.Answer](ctx, c, model.KindAnswer, id, []model.Op{model.DeleteNote{}})
 }
 
 // VerifyAnswer re-witnesses the answer against current HEAD, mirroring
@@ -147,7 +145,7 @@ func (c *Client) SupersedeAnswer(ctx context.Context, id, by model.EntityID) (mo
 	if _, err := c.Answer(ctx, by); err != nil {
 		return model.Answer{}, err
 	}
-	return c.appendAnswer(ctx, id, []model.Op{model.AddSupersededBy{ID: by}})
+	return appendDocument[model.Answer](ctx, c, model.KindAnswer, id, []model.Op{model.AddSupersededBy{ID: by}})
 }
 
 // UnsupersedeAnswer clears the edge recording that by replaces id.
@@ -155,38 +153,29 @@ func (c *Client) UnsupersedeAnswer(ctx context.Context, id, by model.EntityID) (
 	if _, err := c.Answer(ctx, by); err != nil {
 		return model.Answer{}, err
 	}
-	return c.appendAnswer(ctx, id, []model.Op{model.RemoveSupersededBy{ID: by}})
+	return appendDocument[model.Answer](ctx, c, model.KindAnswer, id, []model.Op{model.RemoveSupersededBy{ID: by}})
 }
 
 // ExpireAnswer flags the answer out-of-date with an optional reason.
 func (c *Client) ExpireAnswer(ctx context.Context, id model.EntityID, reason string) (model.Answer, error) {
-	return c.appendAnswer(ctx, id, []model.Op{model.MarkStale{Reason: reason}})
+	return appendDocument[model.Answer](ctx, c, model.KindAnswer, id, []model.Op{model.MarkStale{Reason: reason}})
 }
 
 // UnexpireAnswer clears the answer's out-of-date flag.
 func (c *Client) UnexpireAnswer(ctx context.Context, id model.EntityID) (model.Answer, error) {
-	return c.appendAnswer(ctx, id, []model.Op{model.ClearStale{}})
-}
-
-func (c *Client) appendAnswer(ctx context.Context, id model.EntityID, ops []model.Op) (model.Answer, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindAnswer, id), ops)
-	if err != nil {
-		return model.Answer{}, err
-	}
-	return snap.(model.Answer), nil
+	return appendDocument[model.Answer](ctx, c, model.KindAnswer, id, []model.Op{model.ClearStale{}})
 }
 
 // Answers folds the answer set the filter selects and returns it in
 // UpdatedAt-desc, id-asc order. A repeat call over unchanged answer refs and
 // the same filter reads the stored result instead of folding every answer.
 func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer, error) {
-	if len(f.Labels) > 0 {
-		answers, hit, err := c.s.IndexedAnswers(ctx, f.Labels, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredAnswers(answers, f), nil
+	anchors := requestedAnchors(f.Anchor)
+	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
+		if answers, hit, err := c.s.IndexedAnchoredAnswers(
+			ctx, f.Labels, anchors, listOpts(f),
+		); err != nil || hit {
+			return filteredAnswers(answers, f), err
 		}
 	}
 	variant, err := json.Marshal(f)
@@ -203,21 +192,13 @@ func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer,
 }
 
 func filteredAnswers(answers []model.Answer, f DocumentFilter) []model.Answer {
-	answers = slices.DeleteFunc(answers, func(a model.Answer) bool {
-		return !matchesFilter(a.Tags, a.Anchors, f)
-	})
-	sortDocuments(answers)
-	return answers
+	return filteredDocuments(answers, answerRanker.anchors, f)
 }
 
 // SearchAnswers ranks the live answer set against query, mirroring SearchNotes:
 // the question matches at the title tier and the answer at the body tier.
 func (c *Client) SearchAnswers(ctx context.Context, query string, f SearchFilter) ([]model.Answer, error) {
-	answers, err := c.s.SearchAnswerCandidates(ctx, searchTerms(query, f.Phrase))
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(answers, query, f, answerRanker), nil
+	return searchKind(ctx, c.s, model.KindAnswer, query, f, answerRanker)
 }
 
 var answerRanker = documentRanker[model.Answer]{
@@ -232,37 +213,9 @@ var answerRanker = documentRanker[model.Answer]{
 // ReviewAnswers folds the answer review set and returns each flagged answer
 // with its verdict, mirroring ReviewNotes.
 func (c *Client) ReviewAnswers(ctx context.Context, staleAfter time.Duration) ([]AnswerReview, error) {
-	all, err := c.s.ListAnswers(ctx, false, true)
-	if err != nil {
-		return nil, err
-	}
-	head, err := c.head(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return c.reviewAnswers(ctx, all, head, staleAfter, memoAncestry(c.judgeVia(c.s.Git.ResolveCommit)))
-}
-
-func (c *Client) reviewAnswers(ctx context.Context, all []model.Answer, head model.SHA, staleAfter time.Duration, judge ancestryJudge) ([]AnswerReview, error) {
-	now := time.Now()
-	exists := existsSet(all, func(a model.Answer) model.EntityID { return a.ID })
-	var out []AnswerReview
-	for _, a := range all {
-		if len(a.SupersededBy) > 0 {
-			if supersedeDangling(a.SupersededBy, exists) {
-				out = append(out, AnswerReview{Answer: a, Verdict: VerdictDangling})
-			}
-			continue
-		}
-		verdict, err := c.verdictOf(ctx, head, freshFromAnswer(a), now, staleAfter, false, judge)
-		if err != nil {
-			return nil, err
-		}
-		if verdict != "" {
-			out = append(out, AnswerReview{Answer: a, Verdict: verdict})
-		}
-	}
-	return out, nil
+	return reviewKind(ctx, c, c.s.ListAnswers, staleAfter, freshFromAnswer, func(a model.Answer, v Verdict) AnswerReview {
+		return AnswerReview{Answer: a, Verdict: v}
+	})
 }
 
 // AnswerVerdict computes a's single review verdict against live content,

@@ -235,11 +235,7 @@ func (c *Client) filteredTasks(ctx context.Context, tasks []model.Task, f TaskFi
 // task matches when its title, a label, or its description holds one of
 // query's words.
 func (c *Client) SearchTasks(ctx context.Context, query string, f SearchFilter) ([]model.Task, error) {
-	tasks, err := c.s.ListTasks(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(tasks, query, f, taskRanker), nil
+	return searchKind(ctx, c.s, model.KindTask, query, f, taskRanker)
 }
 
 // taskRanker projects a task onto the ranked-search axes. A task records no

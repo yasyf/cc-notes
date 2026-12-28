@@ -558,7 +558,7 @@ func scoresNothingAt(anchors []model.Anchor, p string) bool {
 			return false
 		}
 	}
-	return !hasAnchorIn(anchors, model.AnchorPath, p) && deepestDirAnchor(anchors, p) == "" && len(siblingAnchors(anchors, p)) == 0
+	return !hasAnchor(anchors, model.AnchorPath, p) && deepestDirAnchor(anchors, p) == "" && len(siblingAnchors(anchors, p)) == 0
 }
 
 // looseRefs lists the rendered refs that are loose files, the ones whose

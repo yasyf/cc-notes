@@ -179,15 +179,24 @@ func (c *Client) statusFromSnapshots(ctx context.Context, branch model.Branch, n
 		return StatusReport{}, err
 	}
 	judge := memoAncestry(c.judgeVia(c.s.Git.ResolveCommit))
-	noteReviews, err := c.reviewNotes(ctx, noteSet, head, staleAfter, judge)
+	noteReviews, err := reviewDocuments(
+		ctx, c, noteSet, head, staleAfter, judge, freshFromNote,
+		func(_ model.Note, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	docReviews, err := c.reviewDocs(ctx, docSet, head, staleAfter, judge)
+	docReviews, err := reviewDocuments(
+		ctx, c, docSet, head, staleAfter, judge, freshFromDoc,
+		func(_ model.Doc, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	answerReviews, err := c.reviewAnswers(ctx, answerSet, head, staleAfter, judge)
+	answerReviews, err := reviewDocuments(
+		ctx, c, answerSet, head, staleAfter, judge, freshFromAnswer,
+		func(_ model.Answer, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
@@ -196,9 +205,9 @@ func (c *Client) statusFromSnapshots(ctx context.Context, branch model.Branch, n
 	report := StatusReport{
 		Branch:         branch,
 		Runs:           inFlightRuns(runbooks, now, ttl),
-		Notes:          SummaryCount{Total: len(noteList), NeedsReview: needsReview(noteReviews, func(r NoteReview) Verdict { return r.Verdict })},
-		Docs:           SummaryCount{Total: len(docList), NeedsReview: needsReview(docReviews, func(r DocReview) Verdict { return r.Verdict })},
-		Answers:        SummaryCount{Total: len(answerList), NeedsReview: needsReview(answerReviews, func(r AnswerReview) Verdict { return r.Verdict })},
+		Notes:          SummaryCount{Total: len(noteList), NeedsReview: needsReview(noteReviews)},
+		Docs:           SummaryCount{Total: len(docList), NeedsReview: needsReview(docReviews)},
+		Answers:        SummaryCount{Total: len(answerList), NeedsReview: needsReview(answerReviews)},
 		Logs:           len(logList),
 		Papercuts:      papercutCount(logList),
 		Investigations: investigationSummary(invList),
@@ -213,10 +222,10 @@ func (c *Client) statusFromSnapshots(ctx context.Context, branch model.Branch, n
 	return report, nil
 }
 
-func needsReview[R any](reviews []R, verdict func(R) Verdict) int {
+func needsReview(verdicts []Verdict) int {
 	n := 0
-	for _, r := range reviews {
-		if verdict(r) != VerdictHistoryUnavailable {
+	for _, v := range verdicts {
+		if v != VerdictHistoryUnavailable {
 			n++
 		}
 	}
@@ -238,11 +247,19 @@ func (c *Client) TaskStatus(ctx context.Context) (StatusReport, error) {
 	if err != nil {
 		return StatusReport{}, err
 	}
-	tasks, err := c.s.ListTasks(ctx)
+	metadata, hit, err := c.s.StatusMetadata(ctx, model.KindTask)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	ready, err := c.readyAmongUnsorted(ctx, tasks, ScopeBacklog, "")
+	v := &Client{s: metadata.Captured}
+	if hit {
+		return v.statusMetadataReport(ctx, metadata.Records, branch, now, ttl, true)
+	}
+	tasks, err := v.s.ListTasks(ctx)
+	if err != nil {
+		return StatusReport{}, err
+	}
+	ready, err := v.readyAmongUnsorted(ctx, tasks, ScopeBacklog, "")
 	if err != nil {
 		return StatusReport{}, err
 	}
@@ -370,13 +387,11 @@ func inFlightRuns(runbooks []model.Runbook, now time.Time, ttl time.Duration) []
 		}
 	}
 	slices.SortFunc(runs, func(a, b StatusRun) int {
-		if c := cmp.Compare(a.Run.StartedAt, b.Run.StartedAt); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Runbook, b.Runbook); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Run.ID, b.Run.ID)
+		return cmp.Or(
+			cmp.Compare(a.Run.StartedAt, b.Run.StartedAt),
+			cmp.Compare(a.Runbook, b.Runbook),
+			cmp.Compare(a.Run.ID, b.Run.ID),
+		)
 	})
 	return runs
 }

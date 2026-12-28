@@ -223,11 +223,7 @@ func (c *Client) RemoveRunbook(ctx context.Context, id model.EntityID) (model.Ru
 // UpdatedAt descending, then id ascending. A runbook matches when its title, a
 // label, its description, or any step text holds one of query's words.
 func (c *Client) SearchRunbooks(ctx context.Context, query string, f SearchFilter) ([]model.Runbook, error) {
-	runbooks, err := c.Runbooks(ctx, RunbookFilter{})
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(runbooks, query, f, runbookRanker), nil
+	return searchKind(ctx, c.s, model.KindRunbook, query, f, runbookRanker)
 }
 
 var runbookRanker = documentRanker[model.Runbook]{

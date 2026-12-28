@@ -1136,24 +1136,24 @@ def _next_restore_part(evt: BaseHookEvent) -> HookResult | None:
                         ]
                     }
                 ),
-                "cc-notes answer list": json.dumps(
-                    [
-                        {
-                            "id": "0dd1111aaaa",
-                            "title": "Older order",
-                            "body": "Keep branch clean\nTime: 2026-12-05 10:00 UTC",
-                            "tags": ["from:owner", "source:chat", "scope:durable"],
-                            "updated_at": "2026-12-05T10:00:00Z",
-                        },
-                        {
-                            "id": "new2222bbbb",
-                            "title": "Newer order",
-                            "body": "A" * 200,
-                            "tags": ["from:owner", "source:chat", "scope:durable"],
-                            "updated_at": "2026-12-05T12:00:00Z",
-                        },
-                    ]
-                )
+                "cc-notes answer show 0dd1111aaaa --json": json.dumps(
+                    {
+                        "id": "0dd1111aaaa",
+                        "title": "Older order",
+                        "body": "Keep branch clean\nTime: 2026-12-05 10:00 UTC",
+                        "tags": ["from:owner", "source:chat", "scope:durable"],
+                        "updated_at": "2026-12-05T10:00:00Z",
+                    }
+                ),
+                "cc-notes answer show new2222bbbb --json": json.dumps(
+                    {
+                        "id": "new2222bbbb",
+                        "title": "Newer order",
+                        "body": "A" * 200,
+                        "tags": ["from:owner", "source:chat", "scope:durable"],
+                        "updated_at": "2026-12-05T12:00:00Z",
+                    }
+                ),
             },
             transcript=[
                 {

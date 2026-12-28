@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/yasyf/cc-notes/internal/answermatch"
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
@@ -135,12 +137,13 @@ type DocReview struct {
 // DocumentFilter narrows a note or doc listing. The zero value matches every
 // live, non-superseded entity. Labels are ANDed; Anchor constrains to entries
 // carrying the given anchor. IncludeTombstoned and IncludeSuperseded widen the
-// set to deleted and superseded entities.
+// set to deleted and superseded entities. Limit, when positive, caps the result.
 type DocumentFilter struct {
 	Labels            []string
 	Anchor            AnchorFilter
 	IncludeTombstoned bool
 	IncludeSuperseded bool
+	Limit             int
 }
 
 // SearchFilter narrows a ranked note or doc search. Labels are ANDed; Author,
@@ -163,11 +166,10 @@ type SearchFilter struct {
 // The returned bool reports that Create's best-effort duplicate guard converged
 // on an existing note; the survivor is re-verified all the same.
 func (c *Client) CreateNote(ctx context.Context, spec NoteSpec) (model.Note, bool, error) {
-	commits, err := c.resolveCommits(ctx, spec.Anchors.Commits)
+	anchors, err := c.resolveAnchors(ctx, spec.Anchors)
 	if err != nil {
 		return model.Note{}, false, err
 	}
-	anchors := buildAnchors(AnchorSpec{Commits: commits, Paths: spec.Anchors.Paths, Dirs: spec.Anchors.Dirs, Branches: spec.Anchors.Branches})
 	ops := make([]model.Op, 0, 1+len(spec.Attachments))
 	ops = append(ops, model.CreateNote{Nonce: model.NewNonce(), Title: spec.Title, Body: spec.Body, Tags: model.WireTags(spec.Tags), Anchors: anchors})
 	ops = append(ops, attachmentAddOps(spec.Attachments)...)
@@ -182,11 +184,10 @@ func (c *Client) CreateNote(ctx context.Context, spec NoteSpec) (model.Note, boo
 // CreateNote (the create pack carries the doc op then the attachment ops, and a
 // separate VerifyNote append refreshes the witness).
 func (c *Client) CreateDoc(ctx context.Context, spec DocSpec) (model.Doc, bool, error) {
-	commits, err := c.resolveCommits(ctx, spec.Anchors.Commits)
+	anchors, err := c.resolveAnchors(ctx, spec.Anchors)
 	if err != nil {
 		return model.Doc{}, false, err
 	}
-	anchors := buildAnchors(AnchorSpec{Commits: commits, Paths: spec.Anchors.Paths, Dirs: spec.Anchors.Dirs, Branches: spec.Anchors.Branches})
 	ops := make([]model.Op, 0, 1+len(spec.Attachments))
 	ops = append(ops, model.CreateDoc{Nonce: model.NewNonce(), Title: spec.Title, Body: spec.Body, When: spec.When, Tags: model.WireTags(spec.Tags), Anchors: anchors})
 	ops = append(ops, attachmentAddOps(spec.Attachments)...)
@@ -399,22 +400,23 @@ func checkAttachmentCollisions(live, adds []model.Attachment) error {
 	return nil
 }
 
+func appendDocument[T model.Snapshot](ctx context.Context, c *Client, kind model.Kind, id model.EntityID, ops []model.Op) (T, error) {
+	snap, err := c.s.Append(ctx, refs.For(kind, id), ops)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return snap.(T), nil
+}
+
 // RemoveNote tombstones the note, returning the folded snapshot.
 func (c *Client) RemoveNote(ctx context.Context, id model.EntityID) (model.Note, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindNote, id), []model.Op{model.DeleteNote{}})
-	if err != nil {
-		return model.Note{}, err
-	}
-	return snap.(model.Note), nil
+	return appendDocument[model.Note](ctx, c, model.KindNote, id, []model.Op{model.DeleteNote{}})
 }
 
 // RemoveDoc tombstones the doc, returning the folded snapshot.
 func (c *Client) RemoveDoc(ctx context.Context, id model.EntityID) (model.Doc, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindDoc, id), []model.Op{model.DeleteNote{}})
-	if err != nil {
-		return model.Doc{}, err
-	}
-	return snap.(model.Doc), nil
+	return appendDocument[model.Doc](ctx, c, model.KindDoc, id, []model.Op{model.DeleteNote{}})
 }
 
 // VerifyNote re-witnesses the note against current HEAD, refreshing its
@@ -453,11 +455,7 @@ func (c *Client) SupersedeNote(ctx context.Context, id, by model.EntityID) (mode
 	if _, err := c.Note(ctx, by); err != nil {
 		return model.Note{}, err
 	}
-	snap, err := c.s.Append(ctx, refs.For(model.KindNote, id), []model.Op{model.AddSupersededBy{ID: by}})
-	if err != nil {
-		return model.Note{}, err
-	}
-	return snap.(model.Note), nil
+	return appendDocument[model.Note](ctx, c, model.KindNote, id, []model.Op{model.AddSupersededBy{ID: by}})
 }
 
 // UnsupersedeNote clears the edge recording that by replaces id.
@@ -465,11 +463,7 @@ func (c *Client) UnsupersedeNote(ctx context.Context, id, by model.EntityID) (mo
 	if _, err := c.Note(ctx, by); err != nil {
 		return model.Note{}, err
 	}
-	snap, err := c.s.Append(ctx, refs.For(model.KindNote, id), []model.Op{model.RemoveSupersededBy{ID: by}})
-	if err != nil {
-		return model.Note{}, err
-	}
-	return snap.(model.Note), nil
+	return appendDocument[model.Note](ctx, c, model.KindNote, id, []model.Op{model.RemoveSupersededBy{ID: by}})
 }
 
 // SupersedeDoc records that the doc by replaces id, mirroring SupersedeNote.
@@ -480,11 +474,7 @@ func (c *Client) SupersedeDoc(ctx context.Context, id, by model.EntityID) (model
 	if _, err := c.Doc(ctx, by); err != nil {
 		return model.Doc{}, err
 	}
-	snap, err := c.s.Append(ctx, refs.For(model.KindDoc, id), []model.Op{model.AddSupersededBy{ID: by}})
-	if err != nil {
-		return model.Doc{}, err
-	}
-	return snap.(model.Doc), nil
+	return appendDocument[model.Doc](ctx, c, model.KindDoc, id, []model.Op{model.AddSupersededBy{ID: by}})
 }
 
 // UnsupersedeDoc clears the edge recording that by replaces id.
@@ -492,88 +482,65 @@ func (c *Client) UnsupersedeDoc(ctx context.Context, id, by model.EntityID) (mod
 	if _, err := c.Doc(ctx, by); err != nil {
 		return model.Doc{}, err
 	}
-	snap, err := c.s.Append(ctx, refs.For(model.KindDoc, id), []model.Op{model.RemoveSupersededBy{ID: by}})
-	if err != nil {
-		return model.Doc{}, err
-	}
-	return snap.(model.Doc), nil
+	return appendDocument[model.Doc](ctx, c, model.KindDoc, id, []model.Op{model.RemoveSupersededBy{ID: by}})
 }
 
 // ExpireNote flags the note out-of-date with an optional reason.
 func (c *Client) ExpireNote(ctx context.Context, id model.EntityID, reason string) (model.Note, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindNote, id), []model.Op{model.MarkStale{Reason: reason}})
-	if err != nil {
-		return model.Note{}, err
-	}
-	return snap.(model.Note), nil
+	return appendDocument[model.Note](ctx, c, model.KindNote, id, []model.Op{model.MarkStale{Reason: reason}})
 }
 
 // UnexpireNote clears the note's out-of-date flag.
 func (c *Client) UnexpireNote(ctx context.Context, id model.EntityID) (model.Note, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindNote, id), []model.Op{model.ClearStale{}})
-	if err != nil {
-		return model.Note{}, err
-	}
-	return snap.(model.Note), nil
+	return appendDocument[model.Note](ctx, c, model.KindNote, id, []model.Op{model.ClearStale{}})
 }
 
 // ExpireDoc flags the doc out-of-date with an optional reason.
 func (c *Client) ExpireDoc(ctx context.Context, id model.EntityID, reason string) (model.Doc, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindDoc, id), []model.Op{model.MarkStale{Reason: reason}})
-	if err != nil {
-		return model.Doc{}, err
-	}
-	return snap.(model.Doc), nil
+	return appendDocument[model.Doc](ctx, c, model.KindDoc, id, []model.Op{model.MarkStale{Reason: reason}})
 }
 
 // UnexpireDoc clears the doc's out-of-date flag.
 func (c *Client) UnexpireDoc(ctx context.Context, id model.EntityID) (model.Doc, error) {
-	snap, err := c.s.Append(ctx, refs.For(model.KindDoc, id), []model.Op{model.ClearStale{}})
-	if err != nil {
-		return model.Doc{}, err
-	}
-	return snap.(model.Doc), nil
+	return appendDocument[model.Doc](ctx, c, model.KindDoc, id, []model.Op{model.ClearStale{}})
 }
 
 // Notes folds the note set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Notes(ctx context.Context, f DocumentFilter) ([]model.Note, error) {
-	notes, err := c.s.ListNotes(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
-	if err != nil {
-		return nil, err
-	}
-	notes = slices.DeleteFunc(notes, func(n model.Note) bool {
-		return !matchesFilter(n.Tags, n.Anchors, f)
-	})
-	sortDocuments(notes)
-	return notes, nil
+	return listDocuments(ctx, f, noteRanker.anchors, c.s.IndexedAnchoredNotes, c.s.ListNotes)
 }
 
 // Docs folds the doc set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Docs(ctx context.Context, f DocumentFilter) ([]model.Doc, error) {
-	if anchors := requestedAnchors(f.Anchor); len(anchors) > 0 {
-		docs, hit, err := c.s.IndexedAnchoredDocs(ctx, f.Labels, anchors, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredDocs(docs, f), nil
-		}
-	} else if len(f.Labels) > 0 {
-		docs, hit, err := c.s.IndexedDocs(ctx, f.Labels, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredDocs(docs, f), nil
+	return listDocuments(ctx, f, docRanker.anchors, c.s.IndexedAnchoredDocs, c.s.ListDocs)
+}
+
+func listDocuments[T model.Snapshot](
+	ctx context.Context, f DocumentFilter, anchorsOf func(T) []model.Anchor,
+	indexed func(context.Context, []string, []model.Anchor, store.ListOpts) ([]T, bool, error),
+	list func(context.Context, bool, bool) ([]T, error),
+) ([]T, error) {
+	anchors := requestedAnchors(f.Anchor)
+	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
+		if items, hit, err := indexed(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+			return filteredDocuments(items, anchorsOf, f), err
 		}
 	}
-	docs, err := c.s.ListDocs(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
+	items, err := list(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
 	if err != nil {
 		return nil, err
 	}
-	return filteredDocs(docs, f), nil
+	return filteredDocuments(items, anchorsOf, f), nil
+}
+
+func listOpts(f DocumentFilter) store.ListOpts {
+	return store.ListOpts{
+		IncludeDeleted:    f.IncludeTombstoned,
+		IncludeSuperseded: f.IncludeSuperseded,
+		Limit:             f.Limit,
+	}
 }
 
 func requestedAnchors(f AnchorFilter) []model.Anchor {
@@ -591,12 +558,17 @@ func requestedAnchors(f AnchorFilter) []model.Anchor {
 	return anchors
 }
 
-func filteredDocs(docs []model.Doc, f DocumentFilter) []model.Doc {
-	docs = slices.DeleteFunc(docs, func(d model.Doc) bool {
-		return !matchesFilter(d.Tags, d.Anchors, f)
+func filteredDocuments[T model.Snapshot](
+	items []T, anchorsOf func(T) []model.Anchor, f DocumentFilter,
+) []T {
+	items = slices.DeleteFunc(items, func(it T) bool {
+		return !matchesFilter(it.Meta().Labels, anchorsOf(it), f)
 	})
-	sortDocuments(docs)
-	return docs
+	sortDocuments(items)
+	if f.Limit > 0 && len(items) > f.Limit {
+		items = items[:f.Limit]
+	}
+	return items
 }
 
 // matchesFilter reports whether an entity's tags and anchors satisfy the filter.
@@ -618,14 +590,9 @@ func hasAnchor(anchors []model.Anchor, kind model.AnchorKind, value string) bool
 	return slices.Contains(anchors, model.Anchor{Kind: kind, Value: value})
 }
 
-// sortDocuments orders any note or doc slice by UpdatedAt descending, then id
-// ascending, reading both through the kind-agnostic Meta header.
 func sortDocuments[T model.Snapshot](items []T) {
 	slices.SortFunc(items, func(a, b T) int {
-		if c := b.Meta().UpdatedAt.Compare(a.Meta().UpdatedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.EntityID(), b.EntityID())
+		return cmp.Or(b.Meta().UpdatedAt.Compare(a.Meta().UpdatedAt), cmp.Compare(a.EntityID(), b.EntityID()))
 	})
 }
 
@@ -634,21 +601,24 @@ func sortDocuments[T model.Snapshot](items []T) {
 // tier, then UpdatedAt descending, then id ascending. A note matches when its
 // title, a tag, or its body holds one of query's words.
 func (c *Client) SearchNotes(ctx context.Context, query string, f SearchFilter) ([]model.Note, error) {
-	notes, err := c.s.ListNotes(ctx, false, false)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(notes, query, f, noteRanker), nil
+	return searchKind(ctx, c.s, model.KindNote, query, f, noteRanker)
 }
 
 // SearchDocs ranks the live doc set against query, mirroring SearchNotes with
 // the When trigger read alongside the body.
 func (c *Client) SearchDocs(ctx context.Context, query string, f SearchFilter) ([]model.Doc, error) {
-	docs, err := c.s.ListDocs(ctx, false, false)
+	return searchKind(ctx, c.s, model.KindDoc, query, f, docRanker)
+}
+
+func searchKind[T model.Snapshot](
+	ctx context.Context, s *store.Store, kind model.Kind,
+	query string, f SearchFilter, r documentRanker[T],
+) ([]T, error) {
+	items, err := store.SearchCandidates[T](ctx, s, kind, searchTerms(query, f.Phrase))
 	if err != nil {
 		return nil, err
 	}
-	return rankDocuments(docs, query, f, docRanker), nil
+	return rankDocuments(items, query, f, r), nil
 }
 
 // documentRanker projects the fields a ranked search reads out of a note or doc
@@ -680,47 +650,35 @@ var docRanker = documentRanker[model.Doc]{
 // search uses, truncated to the filter's limit.
 func (c *Client) Search(ctx context.Context, query string, f SearchFilter) ([]model.Snapshot, error) {
 	words := searchTerms(query, f.Phrase)
-	notes, err := c.s.ListNotes(ctx, false, false)
-	if err != nil {
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(4)
+	var perKind [8][]searchHit
+	goScore(gctx, g, &perKind[0], c.s, model.KindNote, words, f, noteRanker)
+	goScore(gctx, g, &perKind[1], c.s, model.KindDoc, words, f, docRanker)
+	goScore(gctx, g, &perKind[2], c.s, model.KindTask, words, f, taskRanker)
+	goScore(gctx, g, &perKind[3], c.s, model.KindLog, words, f, logRanker)
+	goScore(gctx, g, &perKind[4], c.s, model.KindRunbook, words, f, runbookRanker)
+	goScore(gctx, g, &perKind[5], c.s, model.KindInvestigation, words, f, investigationRanker)
+	goScore(gctx, g, &perKind[6], c.s, model.KindPlan, words, f, planRanker)
+	goScore(gctx, g, &perKind[7], c.s, model.KindAnswer, words, f, answerRanker)
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	hits := scoreDocuments(nil, notes, words, f, noteRanker)
-	docs, err := c.s.ListDocs(ctx, false, false)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, docs, words, f, docRanker)
-	tasks, err := c.s.ListTasks(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, tasks, words, f, taskRanker)
-	logs, err := c.s.ListLogs(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, logs, words, f, logRanker)
-	runbooks, err := c.Runbooks(ctx, RunbookFilter{})
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, runbooks, words, f, runbookRanker)
-	invs, err := c.s.ListInvestigations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, invs, words, f, investigationRanker)
-	plans, err := c.s.ListPlans(ctx)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, plans, words, f, planRanker)
-	answers, err := c.s.ListAnswers(ctx, false, false)
-	if err != nil {
-		return nil, err
-	}
-	hits = scoreDocuments(hits, answers, words, f, answerRanker)
-	return orderHits(hits, f.Limit), nil
+	return orderHits(slices.Concat(perKind[:]...), f.Limit), nil
+}
+
+func goScore[T model.Snapshot](
+	ctx context.Context, g *errgroup.Group, dst *[]searchHit, s *store.Store,
+	kind model.Kind, words []string, f SearchFilter, r documentRanker[T],
+) {
+	g.Go(func() error {
+		items, err := store.SearchCandidates[T](ctx, s, kind, words)
+		if err != nil {
+			return err
+		}
+		*dst = scoreDocuments(nil, items, words, f, r)
+		return nil
+	})
 }
 
 // searchHit is one record a search keeps: how many of the query's words it
@@ -763,21 +721,14 @@ func scoreDocuments[T model.Snapshot](hits []searchHit, items []T, words []strin
 	return hits
 }
 
-// orderHits orders hits by words held, then tier sum, then UpdatedAt
-// descending, then id ascending, truncated to limit (a negative limit imposes no
-// cap).
 func orderHits(hits []searchHit, limit int) []model.Snapshot {
 	slices.SortFunc(hits, func(a, b searchHit) int {
-		if c := cmp.Compare(b.words, a.words); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(b.tier, a.tier); c != 0 {
-			return c
-		}
-		if c := b.snap.Meta().UpdatedAt.Compare(a.snap.Meta().UpdatedAt); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.snap.EntityID(), b.snap.EntityID())
+		return cmp.Or(
+			cmp.Compare(b.words, a.words),
+			cmp.Compare(b.tier, a.tier),
+			b.snap.Meta().UpdatedAt.Compare(a.snap.Meta().UpdatedAt),
+			cmp.Compare(a.snap.EntityID(), b.snap.EntityID()),
+		)
 	})
 	if limit >= 0 && len(hits) > limit {
 		hits = hits[:limit]
@@ -837,43 +788,24 @@ func textTier(title string, tags, bodies []string, q string) int {
 // its edge dangles. Fresh notes are dropped. Order follows the note list:
 // creation time then id.
 func (c *Client) ReviewNotes(ctx context.Context, staleAfter time.Duration) ([]NoteReview, error) {
-	all, err := c.s.ListNotes(ctx, false, true)
-	if err != nil {
-		return nil, err
-	}
-	head, err := c.head(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return c.reviewNotes(ctx, all, head, staleAfter, memoAncestry(c.judgeVia(c.s.Git.ResolveCommit)))
-}
-
-func (c *Client) reviewNotes(ctx context.Context, all []model.Note, head model.SHA, staleAfter time.Duration, judge ancestryJudge) ([]NoteReview, error) {
-	now := time.Now()
-	exists := existsSet(all, func(n model.Note) model.EntityID { return n.ID })
-	var out []NoteReview
-	for _, n := range all {
-		if len(n.SupersededBy) > 0 {
-			if supersedeDangling(n.SupersededBy, exists) {
-				out = append(out, NoteReview{Note: n, Verdict: VerdictDangling})
-			}
-			continue
-		}
-		verdict, err := c.verdictOf(ctx, head, freshFromNote(n), now, staleAfter, false, judge)
-		if err != nil {
-			return nil, err
-		}
-		if verdict != "" {
-			out = append(out, NoteReview{Note: n, Verdict: verdict})
-		}
-	}
-	return out, nil
+	return reviewKind(ctx, c, c.s.ListNotes, staleAfter, freshFromNote, func(n model.Note, v Verdict) NoteReview {
+		return NoteReview{Note: n, Verdict: v}
+	})
 }
 
 // ReviewDocs folds the doc review set and returns each flagged doc with its
 // verdict, mirroring ReviewNotes.
 func (c *Client) ReviewDocs(ctx context.Context, staleAfter time.Duration) ([]DocReview, error) {
-	all, err := c.s.ListDocs(ctx, false, true)
+	return reviewKind(ctx, c, c.s.ListDocs, staleAfter, freshFromDoc, func(d model.Doc, v Verdict) DocReview {
+		return DocReview{Doc: d, Verdict: v}
+	})
+}
+
+func reviewKind[T model.Snapshot, R any](
+	ctx context.Context, c *Client, list func(context.Context, bool, bool) ([]T, error),
+	staleAfter time.Duration, fresh func(T) freshDocument, makeReview func(T, Verdict) R,
+) ([]R, error) {
+	all, err := list(ctx, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -881,26 +813,30 @@ func (c *Client) ReviewDocs(ctx context.Context, staleAfter time.Duration) ([]Do
 	if err != nil {
 		return nil, err
 	}
-	return c.reviewDocs(ctx, all, head, staleAfter, memoAncestry(c.judgeVia(c.s.Git.ResolveCommit)))
+	return reviewDocuments(ctx, c, all, head, staleAfter, memoAncestry(c.judgeVia(c.s.Git.ResolveCommit)), fresh, makeReview)
 }
 
-func (c *Client) reviewDocs(ctx context.Context, all []model.Doc, head model.SHA, staleAfter time.Duration, judge ancestryJudge) ([]DocReview, error) {
+func reviewDocuments[T model.Snapshot, R any](
+	ctx context.Context, c *Client, all []T, head model.SHA, staleAfter time.Duration,
+	judge ancestryJudge, fresh func(T) freshDocument, makeReview func(T, Verdict) R,
+) ([]R, error) {
 	now := time.Now()
-	exists := existsSet(all, func(d model.Doc) model.EntityID { return d.ID })
-	var out []DocReview
-	for _, d := range all {
-		if len(d.SupersededBy) > 0 {
-			if supersedeDangling(d.SupersededBy, exists) {
-				out = append(out, DocReview{Doc: d, Verdict: VerdictDangling})
+	exists := existsSet(all, func(item T) model.EntityID { return item.EntityID() })
+	var out []R
+	for _, item := range all {
+		f := fresh(item)
+		if len(f.SupersededBy) > 0 {
+			if supersedeDangling(f.SupersededBy, exists) {
+				out = append(out, makeReview(item, VerdictDangling))
 			}
 			continue
 		}
-		verdict, err := c.verdictOf(ctx, head, freshFromDoc(d), now, staleAfter, false, judge)
+		verdict, err := c.verdictOf(ctx, head, f, now, staleAfter, false, judge)
 		if err != nil {
 			return nil, err
 		}
 		if verdict != "" {
-			out = append(out, DocReview{Doc: d, Verdict: verdict})
+			out = append(out, makeReview(item, verdict))
 		}
 	}
 	return out, nil

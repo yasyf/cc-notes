@@ -167,11 +167,7 @@ func (c *Client) CommentPlan(ctx context.Context, id model.EntityID, body string
 // UpdatedAt descending, then id ascending. A plan matches when its title, a
 // label, its body, or its outcome holds one of query's words.
 func (c *Client) SearchPlans(ctx context.Context, query string, f SearchFilter) ([]model.Plan, error) {
-	plans, err := c.s.ListPlans(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(plans, query, f, planRanker), nil
+	return searchKind(ctx, c.s, model.KindPlan, query, f, planRanker)
 }
 
 var planRanker = documentRanker[model.Plan]{

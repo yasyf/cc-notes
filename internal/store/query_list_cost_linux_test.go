@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,12 +22,22 @@ import (
 )
 
 type indexedListCost struct {
-	Digest    string
-	Count     int
-	ReadBytes uint64
-	Written   uint64
-	ElapsedNS int64
-	CPUNS     int64
+	Digest     string
+	Count      int
+	ReadBytes  uint64
+	Written    uint64
+	WriteBytes uint64
+	ElapsedNS  int64
+	CPUNS      int64
+}
+
+type indexedListFileState struct {
+	mode   fs.FileMode
+	size   int64
+	modNS  int64
+	ctimNS int64
+	ino    uint64
+	digest string
 }
 
 func indexedListDigest(t *testing.T, answers []model.Answer) string {
@@ -69,6 +81,66 @@ func indexedListCPU(t *testing.T) int64 {
 	return usage.Utime.Nano() + usage.Stime.Nano()
 }
 
+func indexedListTreeSnapshot(t *testing.T, root string) map[string]indexedListFileState {
+	t.Helper()
+	snapshot := make(map[string]indexedListFileState)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		st := info.Sys().(*syscall.Stat_t)
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		state := indexedListFileState{
+			mode:   info.Mode(),
+			size:   info.Size(),
+			modNS:  info.ModTime().UnixNano(),
+			ctimNS: st.Ctim.Nano(),
+			ino:    st.Ino,
+		}
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(data)
+			state.digest = hex.EncodeToString(sum[:])
+		}
+		snapshot[rel] = state
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func indexedListTreeDiff(before, after map[string]indexedListFileState) []string {
+	var changes []string
+	for path, want := range before {
+		got, ok := after[path]
+		switch {
+		case !ok:
+			changes = append(changes, "removed "+path)
+		case got != want:
+			changes = append(changes, fmt.Sprintf("changed %s: before=%+v after=%+v", path, want, got))
+		}
+	}
+	for path := range after {
+		if _, ok := before[path]; !ok {
+			changes = append(changes, "added "+path)
+		}
+	}
+	slices.Sort(changes)
+	return changes
+}
+
 func TestIndexedListCostHelper(t *testing.T) {
 	dir := os.Getenv("CCN_INDEXED_LIST_COST_REPO")
 	if dir == "" {
@@ -91,9 +163,13 @@ func TestIndexedListCostHelper(t *testing.T) {
 	elapsed, cpu := time.Since(start).Nanoseconds(), indexedListCPU(t)-cpu
 	after := indexedListIO(t)
 	result := indexedListCost{
-		Digest: indexedListDigest(t, answers), Count: len(answers),
-		ReadBytes: after["rchar"] - before["rchar"], Written: after["wchar"] - before["wchar"],
-		ElapsedNS: elapsed, CPUNS: cpu,
+		Digest:     indexedListDigest(t, answers),
+		Count:      len(answers),
+		ReadBytes:  after["rchar"] - before["rchar"],
+		Written:    after["wchar"] - before["wchar"],
+		WriteBytes: after["write_bytes"] - before["write_bytes"],
+		ElapsedNS:  elapsed,
+		CPUNS:      cpu,
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		t.Fatal(err)
@@ -123,6 +199,10 @@ func TestIndexedListFreshProcessWriteCost(t *testing.T) {
 	want := prime()
 	read := func(phase string, maxWrites uint64) indexedListCost {
 		t.Helper()
+		var before map[string]indexedListFileState
+		if maxWrites == 0 {
+			before = indexedListTreeSnapshot(t, s.Git.Dir)
+		}
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestIndexedListCostHelper$", "-test.count=1")
 		cmd.Env = append(os.Environ(), "CCN_INDEXED_LIST_COST_REPO="+s.Git.Dir)
 		out, err := cmd.CombinedOutput()
@@ -136,8 +216,19 @@ func TestIndexedListFreshProcessWriteCost(t *testing.T) {
 		if got.Count != count || got.Digest != want {
 			t.Fatalf("%s changed complete answer snapshots: %+v want %s", phase, got, want)
 		}
-		t.Logf("phase=%s full_snapshot=PASS selected=%d logical_read_bytes=%d logical_write_bytes=%d cpu_ns=%d elapsed_ns=%d", phase, got.Count, got.ReadBytes, got.Written, got.CPUNS, got.ElapsedNS)
-		if got.Written > maxWrites {
+		t.Logf(
+			"phase=%s full_snapshot=PASS selected=%d logical_read_bytes=%d logical_write_bytes=%d physical_write_bytes=%d cpu_ns=%d elapsed_ns=%d",
+			phase, got.Count, got.ReadBytes, got.Written, got.WriteBytes, got.CPUNS, got.ElapsedNS,
+		)
+		if maxWrites == 0 {
+			if got.WriteBytes != 0 {
+				t.Errorf("INDEXED_LIST_WRITE_AMPLIFICATION: %s wrote %d bytes, want 0", phase, got.WriteBytes)
+			}
+			after := indexedListTreeSnapshot(t, s.Git.Dir)
+			if diff := indexedListTreeDiff(before, after); len(diff) > 0 {
+				t.Errorf("INDEXED_LIST_WRITE_AMPLIFICATION: %s modified %s:\n%s", phase, s.Git.Dir, strings.Join(diff, "\n"))
+			}
+		} else if got.Written > maxWrites {
 			t.Errorf("INDEXED_LIST_WRITE_AMPLIFICATION: %s wrote %d bytes, want <=%d", phase, got.Written, maxWrites)
 		}
 		if got.ReadBytes > uint64(count*len(body)*2+(1<<20)) {

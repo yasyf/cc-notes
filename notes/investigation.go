@@ -184,11 +184,7 @@ func (c *Client) RemoveInvestigation(ctx context.Context, id model.EntityID) (mo
 // title, a tag, its premise, resolution body, root cause, any timeline entry, or
 // any finding text holds one of query's words.
 func (c *Client) SearchInvestigations(ctx context.Context, query string, f SearchFilter) ([]model.Investigation, error) {
-	invs, err := c.s.ListInvestigations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return rankDocuments(invs, query, f, investigationRanker), nil
+	return searchKind(ctx, c.s, model.KindInvestigation, query, f, investigationRanker)
 }
 
 var investigationRanker = documentRanker[model.Investigation]{

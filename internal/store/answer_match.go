@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 
 	bolt "go.etcd.io/bbolt"
@@ -86,11 +85,33 @@ func (q queryMetadataSource) matchValues(tx *bolt.Tx, index, prefix []byte, visi
 	return nil
 }
 
-func (q queryMetadataSource) matchRow(tx *bolt.Tx, id model.EntityID) ([]byte, error) {
+func (q queryMetadataSource) rowBytes(
+	tx *bolt.Tx, bucket []byte, id model.EntityID,
+) ([]byte, error) {
 	if q.retained != nil {
-		return q.retained.get(queryPostingKey(queryMetadataAnswerRankingBucket, []byte(id)))
+		return q.retained.get(queryPostingKey(bucket, []byte(id)))
 	}
-	return queryMetadataBinding(tx, q.binding).Bucket(queryMetadataAnswerRankingBucket).Get([]byte(id)), nil
+	return queryMetadataBinding(tx, q.binding).Bucket(bucket).Get([]byte(id)), nil
+}
+
+func decodeAnswerMatchRow(
+	tx *bolt.Tx, source queryMetadataSource, data []byte,
+) (AnswerMatchRow, error) {
+	var row AnswerMatchRow
+	if err := json.Unmarshal(data, &row); err != nil {
+		return AnswerMatchRow{}, err
+	}
+	tip, err := queryMetadataRowTip(tx, source, row.ID)
+	if err != nil {
+		return AnswerMatchRow{}, err
+	}
+	if row.Version != queryMetadataVersion(source.kind) ||
+		row.Binding != source.binding || row.Tip == "" || row.Tip != tip {
+		return AnswerMatchRow{}, fmt.Errorf(
+			"answer ranking metadata differs from captured %s", row.ID,
+		)
+	}
+	return row, nil
 }
 
 // IndexedAnswerMatches selects compact rows and intersects requested postings at one generation.
@@ -102,24 +123,12 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var row AnswerMatchRow
-			if err := json.Unmarshal(data, &row); err != nil {
-				return err
-			}
-			tip, err := queryMetadataRowTip(tx, source, row.ID)
+			row, err := decodeAnswerMatchRow(tx, source, data)
 			if err != nil {
 				return err
 			}
-			if row.Version != queryMetadataVersion(source.kind) || row.Binding != source.binding || row.Tip == "" || row.Tip != tip {
-				return fmt.Errorf("answer ranking metadata differs from captured %s", row.ID)
-			}
-			if row.Deleted || row.Superseded || row.StaleAt != 0 {
+			if row.Deleted || row.Superseded || row.StaleAt != 0 || !containsAll(row.Labels, labels) {
 				return nil
-			}
-			for _, label := range labels {
-				if !slices.Contains(row.Labels, label) {
-					return nil
-				}
 			}
 			selected[row.ID] = len(corpus.Answers)
 			corpus.Answers = append(corpus.Answers, row)
@@ -132,7 +141,9 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 		} else {
 			prefix := append(queryMetadataLabelPrefix(model.KindAnswer, labels[0]), 0)
 			err = source.matchValues(tx, queryMetadataLabelsBucket, prefix, func(id []byte) error {
-				data, err := source.matchRow(tx, model.EntityID(id))
+				data, err := source.rowBytes(
+					tx, queryMetadataAnswerRankingBucket, model.EntityID(id),
+				)
 				if err != nil {
 					return err
 				}
@@ -202,17 +213,7 @@ func (s *Store) unindexedAnswerMatches(ctx context.Context, labels, asked []stri
 		if err := ctx.Err(); err != nil {
 			return AnswerMatchCorpus{}, err
 		}
-		if answer.StaleAt != 0 {
-			continue
-		}
-		matched := true
-		for _, label := range labels {
-			if !slices.Contains(answer.Tags, label) {
-				matched = false
-				break
-			}
-		}
-		if !matched {
+		if answer.StaleAt != 0 || !containsAll(answer.Tags, labels) {
 			continue
 		}
 		row := projectQueryMetadata(binding, answer.Head, answer)
