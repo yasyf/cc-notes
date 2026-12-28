@@ -682,7 +682,7 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                         "role": "user",
                         "content": (
                             '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
-                            '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","user":"U0123456789","user_name":"Owner","from_claude":false,"text":"cut GHA usage by 90% and switch to cheaper runners ","thread_card":"gh-billing-1","operator":true}\n'
+                            '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","user":"U0123456789","user_name":"Owner","from_claude":false,"text":"move build jobs onto smaller linux runners ","thread_card":"gh-billing-1","operator":true}\n'
                             "</channel>"
                         ),
                     },

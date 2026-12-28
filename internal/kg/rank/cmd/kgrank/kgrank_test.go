@@ -26,7 +26,7 @@ const (
 
 	sha    = model.SHA("8c07cba23a652b7129a0b77fd403801ef1661bd6")
 	path   = "svc/cache/warmer.go"
-	branch = model.Branch("yasyf/warm-start")
+	branch = model.Branch("feat/warm-start")
 )
 
 func fixture(questions []eval.Question) corpus {

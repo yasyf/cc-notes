@@ -24,7 +24,7 @@ const (
 
 	sha    = model.SHA("8c07cba23a652b7129a0b77fd403801ef1661bd6")
 	path   = "svc/cache/warmer.go"
-	branch = model.Branch("yasyf/warm-start")
+	branch = model.Branch("feat/warm-start")
 )
 
 func fixture() ([]eval.Entity, *kg.Graph) {
@@ -186,7 +186,7 @@ func TestRetrieveFindsRecordByAnchoredAddress(t *testing.T) {
 		{"commit sha the prose never names", "which task landed " + string(sha) + "?", taskID},
 		{"short sha prefix", "what landed 8c07cba?", taskID},
 		{"anchored path the prose never names", "what applies to svc/cache/warmer.go?", noteID},
-		{"branch the prose never names", "anything recorded on yasyf/warm-start?", noteID},
+		{"branch the prose never names", "anything recorded on feat/warm-start?", noteID},
 	}
 	corpus, g := fixture()
 	for _, tc := range cases {

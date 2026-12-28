@@ -38,6 +38,13 @@ const (
 	// conceptDFFloor is the smallest document frequency that creates an edge.
 	// A term one entity mentions relates it to nothing, so it is not a node.
 	conceptDFFloor = 2
+	// conceptDFCapFraction caps a term's document frequency at this share of
+	// the repository's entities: a term most entities mention discriminates
+	// nothing. Measured 2026-07-27, 0.20 is both the loosest cap that still
+	// suppresses a repository's own name (in cc-notes, "cc-notes" df=60 % and
+	// "capt-hook" df=22 % carry 68 % of all concept pair mass) and the
+	// tightest that costs no real signal (in a large multi-package repository
+	// it suppresses nothing; 0.15 cuts a genuine topic term and 0.04 pair F1).
 	conceptDFCapFraction = 0.20
 )
 

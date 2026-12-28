@@ -57,6 +57,20 @@ func (c corpus) tune(session bool) (tuning, error) {
 // both the session-free arm and the session-seeded one the product runs. A
 // repository that cannot fill both folds gets a refusal in place of a headline
 // rather than an in-sample number.
+//
+// Known limitation, in the pooled row rather than the per-repository ones:
+// sweepWeights includes 0, so a repository whose selection fold prefers the
+// graph lane off selects an arm that scores the baseline back against itself,
+// contributing deltas at or near zero. The pooled sign-flip test reads those as
+// ties and drops them from its null distribution, so the pooled "held-out
+// headline" is a policy estimate — what selecting a weight per repository buys
+// over never running the lane — and not the graph lane's own effect, which the
+// fixed-arm lex+enrich -> lex+enrich+graph contrast measures without any
+// selection in front of it. Read the two together: on the 2026-07-29 snapshot
+// four of six repositories selected w=0 session-free and contributed exactly
+// zero, and the pooled held-out row reported p=0.0430 where the fixed-arm
+// contrast over every graded question in the same repositories reported
+// p=0.0905.
 func (c corpus) tuned(p *pool) error {
 	for _, session := range []bool{false, true} {
 		t, err := c.tune(session)

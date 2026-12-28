@@ -69,7 +69,7 @@ def float_session_tasks(evt: UserPromptSubmitEvent) -> HookResult | None:
             decide={"answer": LabelAnswer(choice=NO_ANSWER, probabilities={NO_ANSWER: 0.95}, confidence=0.95)},
         ): Allow(),
         Input(
-            prompt=_SLACK_OWNER_DM.replace("cut GHA usage by 90% and switch to cheaper runners", "use cheaper runners"),
+            prompt=_SLACK_OWNER_DM.replace("move build jobs onto smaller linux runners", "use cheaper runners"),
             session_id="session-float-slack",
             env=INLINE_REPO_ENV,
             transcript=[
@@ -81,7 +81,7 @@ def float_session_tasks(evt: UserPromptSubmitEvent) -> HookResult | None:
                     "message": {
                         "role": "user",
                         "content": _SLACK_OWNER_DM.replace(
-                            "cut GHA usage by 90% and switch to cheaper runners",
+                            "move build jobs onto smaller linux runners",
                             "use cheaper runners",
                         ),
                     },

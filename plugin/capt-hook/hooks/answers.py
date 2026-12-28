@@ -95,7 +95,7 @@ _SLACK_OWNER_DM = (
     '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
     '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
     '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
-    '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
+    '"text":"move build jobs onto smaller linux runners ",'
     '"permalink":"https://example.slack.com/archives/D0123456789/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0123456789",'
     '"thread_card":"gh-billing-1","operator":true}\n'
     "</channel>"
@@ -628,7 +628,7 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
             decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
         ): Allow(),
         Input(
-            prompt="cut GHA usage by 90% and switch to cheaper runners",
+            prompt="move build jobs onto smaller linux runners",
             env=INLINE_REPO_ENV,
             state=[PromptAnswerPicks()],
             commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
@@ -1687,7 +1687,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                 }
             ],
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
-            llm={"retrieval_text": "CI runners: cut GHA usage by 90% and switch to cheaper runners."},
+            llm={"retrieval_text": "CI runners: move build jobs onto smaller linux runners."},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"slk0001aaaa"}',
                 "git rev-parse": "feat/x\n",
@@ -1765,7 +1765,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     seen_prompt=True,
                     pending=[
                         StagedChatOrder(
-                            text="cut GHA usage by 90% and switch to cheaper runners",
+                            text="move build jobs onto smaller linux runners",
                             at="2026-12-08T22:57:15+00:00",
                             prompt_id="17b957bc-f27f-445c-b635-e396044067f2",
                         )

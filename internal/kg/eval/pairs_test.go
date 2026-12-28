@@ -33,6 +33,9 @@ func TestLabelKeepsOnlySingleTopicEntities(t *testing.T) {
 	}
 }
 
+// TestLabelIgnoresTags pins the ground truth against leakage: a topic term that
+// appears only as a tag must not label the entity, or the tag signal is scored
+// against a ground truth it wrote itself.
 func TestLabelIgnoresTags(t *testing.T) {
 	corpus := []eval.Entity{
 		{ID: "a", Kind: model.KindNote, Title: "opaque", Body: "no topic in the prose", Tags: []string{"postgres"}},

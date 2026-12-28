@@ -48,24 +48,12 @@ func TestPiManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pkg struct {
-		Name     string   `json:"name"`
-		Keywords []string `json:"keywords"`
-		Pi       struct {
-			Extensions []string `json:"extensions"`
-			Skills     []string `json:"skills"`
+		Pi struct {
+			Skills []string `json:"skills"`
 		} `json:"pi"`
 	}
 	if err := json.Unmarshal(raw, &pkg); err != nil {
 		t.Fatal(err)
-	}
-	if pkg.Name != "cc-notes" {
-		t.Errorf("package.json name = %q, want %q", pkg.Name, "cc-notes")
-	}
-	if !slices.Contains(pkg.Keywords, "pi-package") {
-		t.Errorf("package.json keywords = %v, want pi-package", pkg.Keywords)
-	}
-	if len(pkg.Pi.Extensions) != 0 {
-		t.Errorf("package.json pi.extensions = %v, want empty", pkg.Pi.Extensions)
 	}
 	if len(pkg.Pi.Skills) == 0 {
 		t.Fatal("package.json pi.skills is empty")

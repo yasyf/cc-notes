@@ -9942,7 +9942,7 @@ _TEST_SLACK_OWNER_DM = (
     '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
     '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
     '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
-    '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
+    '"text":"move build jobs onto smaller linux runners ",'
     '"permalink":"https://example.slack.com/archives/D0123456789/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0123456789",'
     '"thread_card":"gh-billing-1","operator":true}\n'
     "</channel>"
@@ -9990,7 +9990,7 @@ _TEST_DELIVERY_NOTICE = "[Cross-session delivery notice] Your message to lane-1 
 def test_extract_owner_text_slack_and_delivery_notice() -> None:
     check(
         "slack owner dm: extracts stripped text",
-        extract_owner_text(_TEST_SLACK_OWNER_DM) == "cut GHA usage by 90% and switch to cheaper runners",
+        extract_owner_text(_TEST_SLACK_OWNER_DM) == "move build jobs onto smaller linux runners",
         repr(extract_owner_text(_TEST_SLACK_OWNER_DM)),
     )
     check(
@@ -10041,7 +10041,7 @@ def test_extract_owner_text_slack_and_delivery_notice() -> None:
 
 def test_stage_prompt_answers_owner_filter_and_slack_text(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
-    expected_query = "cut GHA usage by 90% and switch to cheaper runners"
+    expected_query = "move build jobs onto smaller linux runners"
     ruling = durable_answer("gha0001aaaa", title="CI runner billing?", body="Switch to cheaper runners first.")
 
     evt = prompt_event(monkeypatch, tmp_path / "dm", [], prompt=_TEST_SLACK_OWNER_DM)
@@ -10126,14 +10126,14 @@ def test_stage_prompt_answers_owner_filter_and_slack_text(monkeypatch, tmp_path)
 
 
 def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> None:
-    expected_text = "cut GHA usage by 90% and switch to cheaper runners"
+    expected_text = "move build jobs onto smaller linux runners"
     live_transcript = fixture_session(
         [
             {
                 "type": "assistant",
                 "uuid": "a1",
                 "timestamp": "2026-12-08T22:57:00Z",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": "GH Actions bill hit 9k, ok to keep current runners?"}]},
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "CI queue is backed up, ok to keep current runners?"}]},
             },
             {
                 "type": "user",
@@ -10161,7 +10161,7 @@ def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> Non
     )
     check(
         "assistant_before_owner_message: matches is_meta owner Slack DM",
-        assistant_before_owner_message(live_transcript.events, expected_text) == "GH Actions bill hit 9k, ok to keep current runners?",
+        assistant_before_owner_message(live_transcript.events, expected_text) == "CI queue is backed up, ok to keep current runners?",
         repr(assistant_before_owner_message(live_transcript.events, expected_text)),
     )
     check(
@@ -10176,7 +10176,7 @@ def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> Non
 
         def capture_llm(template, *args, response_model=None, **kwargs):
             seen_llm.append(str(template))
-            return RetrievalText(retrieval_text="CI runners: cut GHA usage by 90% and switch to cheaper runners.")
+            return RetrievalText(retrieval_text="CI runners: move build jobs onto smaller linux runners.")
 
         live_evt, live_calls = _chat_order_event(
             monkeypatch,
@@ -10193,7 +10193,7 @@ def test_chat_orders_slack_live_is_meta_and_queued(monkeypatch, tmp_path) -> Non
         check("chat slack live: body stores stripped Slack text", body_arg.startswith(f"--body={expected_text}\nTime: "), repr(body_arg))
         check(
             "chat slack live: retrieval prompt carries assistant turn before is_meta DM",
-            seen_llm and "GH Actions bill hit 9k" in seen_llm[0] and "Later unrelated assistant turn." not in seen_llm[0],
+            seen_llm and "CI queue is backed up" in seen_llm[0] and "Later unrelated assistant turn." not in seen_llm[0],
             repr(seen_llm),
         )
         check("chat slack live: deferred notice floats", notice is not None and "`slk0001`" in notice.message, repr(notice))
@@ -10408,7 +10408,7 @@ def test_compact_owner_orders_slack_and_delivery_notice(monkeypatch, tmp_path) -
         check(f"compact slack: excludes {forbidden!r}", forbidden not in jev_state and forbidden not in msg, f"state={jev_state!r} msg={msg!r}")
     check(
         "compact slack: restores both owner Slack orders verbatim",
-        f"{local_timestamp(datetime.fromisoformat(t_dm))} cut GHA usage by 90% and switch to cheaper runners" in msg
+        f"{local_timestamp(datetime.fromisoformat(t_dm))} move build jobs onto smaller linux runners" in msg
         and f"{local_timestamp(datetime.fromisoformat(t_queued))} hold off until billing drops" in msg,
         msg,
     )
@@ -10622,7 +10622,7 @@ def test_float_session_answers_prompt_origin_and_once_first(monkeypatch, tmp_pat
         float_session_answers(root_evt) is None,
     )
 
-    dm_text = "cut GHA usage by 90% and switch to cheaper runners"
+    dm_text = "move build jobs onto smaller linux runners"
     dm_id = "17b957bc-f27f-445c-b635-e396044067f2"
     dm_transcript = fixture_session(
         [
@@ -10748,7 +10748,7 @@ def test_prompt_origin_fix_regression_across_hooks(monkeypatch, tmp_path) -> Non
         "<summary>Background command finished</summary>\n"
         "</task-notification>"
     )
-    dm_text = "cut GHA usage by 90% and switch to cheaper runners"
+    dm_text = "move build jobs onto smaller linux runners"
     dm_id = "17b957bc-f27f-445c-b635-e396044067f2"
     dm_row = {
         "type": "user",

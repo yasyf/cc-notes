@@ -19,6 +19,10 @@ const (
 	// commit that swept most of the graph's paths — a rename, a formatting
 	// pass — couples none of them.
 	cochangeCommitPaths = 32
+	// cochangeWindow caps the commits the scan reads, newest first. --numstat
+	// diffs every commit it reports, which is the build's dominant cost
+	// (2.0 s of 2.5 s over ~100 matching commits in a large repository), and
+	// coupling from far enough back is stale anyway.
 	cochangeWindow = 1000
 )
 
@@ -27,6 +31,9 @@ type pathHistory struct {
 	churn     int64
 }
 
+// cochangeLog reads the revision and churn history of paths in one git
+// invocation scoped to exactly those paths. Scoping matters: an unscoped
+// --numstat over a large repository diffs every file of every commit.
 func cochangeLog(ctx context.Context, g gitcmd.Git, paths []string) (map[string]pathHistory, error) {
 	if len(paths) == 0 {
 		return nil, nil
