@@ -1157,6 +1157,7 @@ func TestSessionStamp(t *testing.T) {
 		ccSession      = "cc-session"
 		grokSession    = "grok-session"
 		claudeSession  = "claude-session"
+		codexSession   = "codex-session"
 		piSession      = "pi-session"
 		cursorSession  = "bc-cursor-agent-123"
 		defaultSession = "bc-cursor-default-456"
@@ -1172,6 +1173,7 @@ func TestSessionStamp(t *testing.T) {
 		ccNotes       string
 		grok          string
 		claude        string
+		codex         string
 		pi            string
 		setCursorSock bool
 		cursorSock    string
@@ -1181,20 +1183,22 @@ func TestSessionStamp(t *testing.T) {
 		{name: "cc-notes session", setCCNotes: true, ccNotes: ccSession, defaultSock: missingSock, want: ccSession},
 		{name: "Grok session", grok: grokSession, defaultSock: missingSock, want: grokSession},
 		{name: "Claude session", claude: claudeSession, defaultSock: missingSock, want: claudeSession},
+		{name: "Codex session", codex: codexSession, defaultSock: missingSock, want: codexSession},
 		{name: "Pi session", pi: piSession, defaultSock: missingSock, want: piSession},
 		{name: "Cursor agent socket", setCursorSock: true, cursorSock: goodSock, defaultSock: missingSock, want: cursorSession},
 		{name: "default Cursor socket fallback", defaultSock: defaultSock, want: defaultSession},
 		{name: "explicit Cursor socket wins over default socket", setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: cursorSession},
 		{name: "empty Cursor socket suppresses default socket", setCursorSock: true, cursorSock: "", defaultSock: defaultSock, want: ""},
-		{name: "cc-notes wins over all", setCCNotes: true, ccNotes: ccSession, grok: grokSession, claude: claudeSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ccSession},
-		{name: "Grok wins over Claude, Pi and Cursor", grok: grokSession, claude: claudeSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: grokSession},
-		{name: "Claude wins over Pi and Cursor", claude: claudeSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: claudeSession},
+		{name: "cc-notes wins over all", setCCNotes: true, ccNotes: ccSession, grok: grokSession, claude: claudeSession, codex: codexSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ccSession},
+		{name: "Grok wins over Claude, Codex, Pi and Cursor", grok: grokSession, claude: claudeSession, codex: codexSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: grokSession},
+		{name: "Claude wins over Codex, Pi and Cursor", claude: claudeSession, codex: codexSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: claudeSession},
 		{name: "Claude wins over Cursor socket", claude: claudeSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: claudeSession},
 		{name: "Claude wins over default Cursor socket", claude: claudeSession, defaultSock: defaultSock, want: claudeSession},
+		{name: "Codex wins over Pi and Cursor", codex: codexSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: codexSession},
 		{name: "Pi wins over Cursor socket", pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: piSession},
 		{name: "Pi wins over default Cursor socket", pi: piSession, defaultSock: defaultSock, want: piSession},
 		{name: "neither", defaultSock: missingSock, want: ""},
-		{name: "empty cc-notes suppresses all fallbacks", setCCNotes: true, grok: grokSession, claude: claudeSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ""},
+		{name: "empty cc-notes suppresses all fallbacks", setCCNotes: true, grok: grokSession, claude: claudeSession, codex: codexSession, pi: piSession, setCursorSock: true, cursorSock: goodSock, defaultSock: defaultSock, want: ""},
 		{name: "empty cc-notes suppresses default socket", setCCNotes: true, defaultSock: defaultSock, want: ""},
 		{name: "Cursor socket non-200 omits stamp", setCursorSock: true, cursorSock: errSock, defaultSock: defaultSock, want: ""},
 		{name: "Cursor socket missing omits stamp", setCursorSock: true, cursorSock: missingSock, defaultSock: defaultSock, want: ""},
@@ -1216,6 +1220,9 @@ func TestSessionStamp(t *testing.T) {
 			}
 			if tt.claude != "" {
 				t.Setenv(claudeSessionEnv, tt.claude)
+			}
+			if tt.codex != "" {
+				t.Setenv(codexSessionEnv, tt.codex)
 			}
 			if tt.pi != "" {
 				t.Setenv(piSessionEnv, tt.pi)

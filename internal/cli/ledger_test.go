@@ -230,6 +230,25 @@ func TestLedgerRowSetSessionWritesOneLedgerPerSession(t *testing.T) {
 	}
 }
 
+func TestLedgerRowSetSessionRecordsCodexCommitment(t *testing.T) {
+	dir := spInitRepo(t)
+	t.Setenv("CODEX_THREAD_ID", "codex-thread-test")
+	spMust(t, dir, "ledger", "row", "set", "--session", "--key", "ship",
+		"--field", "item=ship codex session lookup", "--field", "owner=codex", "--json")
+
+	ledgers := spJSON[[]ledgerSummaryDTO](t, spMust(t, dir, "ledger", "list", "--label", "session:codex-thread-test", "--json"))
+	if len(ledgers) != 1 {
+		t.Fatalf("session:codex-thread-test ledgers = %d, want 1", len(ledgers))
+	}
+	l := lgShow(t, dir, ledgers[0].ID)
+	if got, want := lgRowFields(t, l, "ship"), map[string]string{"item": "ship codex session lookup", "owner": "codex"}; !maps.Equal(got, want) {
+		t.Errorf("ship fields = %v, want %v", got, want)
+	}
+	if !slices.Contains(l.Labels, "session:codex-thread-test") || !slices.Contains(l.Labels, "local") {
+		t.Errorf("labels = %v, want session:codex-thread-test and local", l.Labels)
+	}
+}
+
 func TestLedgerRowSetTakesAnIDOrSession(t *testing.T) {
 	dir := spInitRepo(t)
 	t.Setenv("CC_NOTES_SESSION_ID", "s-one")
