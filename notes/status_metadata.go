@@ -9,8 +9,19 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-func (c *Client) fillTaskMetadata(ctx context.Context, report *StatusReport, taskRows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) error {
-	report.Blocking = make(map[model.EntityID][]model.EntityID)
+func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
+	return c.statusMetadataReport(ctx, rows, branch, now, ttl, false)
+}
+
+func (c *Client) statusMetadataReport(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration, tasksOnly bool) (StatusReport, error) {
+	byKind := make(map[model.Kind][]store.StatusRecord, len(statusKinds))
+	for _, row := range rows {
+		if !row.Deleted {
+			byKind[row.Kind] = append(byKind[row.Kind], row)
+		}
+	}
+	taskRows := byKind[model.KindTask]
+	report := StatusReport{Branch: branch, Blocking: make(map[model.EntityID][]model.EntityID)}
 	states := make(map[model.EntityID]model.Status, len(taskRows))
 	for _, row := range taskRows {
 		states[row.ID] = row.TaskStatus
@@ -29,7 +40,7 @@ func (c *Client) fillTaskMetadata(ctx context.Context, report *StatusReport, tas
 		}
 		snapshot, err := c.s.LoadAt(ctx, row.Tip)
 		if err != nil {
-			return err
+			return StatusReport{}, err
 		}
 		task := snapshot.(model.Task)
 		tasks = append(tasks, task)
@@ -41,105 +52,74 @@ func (c *Client) fillTaskMetadata(ctx context.Context, report *StatusReport, tas
 			ready = append(ready, task)
 		}
 	}
-	fillTaskBuckets(report, tasks, ready, now, ttl)
-	return nil
-}
-
-func (c *Client) taskStatusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
-	report := StatusReport{Branch: branch}
-	live := make([]store.StatusRecord, 0, len(rows))
-	for _, row := range rows {
-		if row.Deleted {
-			continue
+	fillTaskBuckets(&report, tasks, ready, now, ttl)
+	if tasksOnly {
+		for _, row := range taskRows {
+			report.SkippedOps += row.SkippedOps
 		}
-		report.SkippedOps += row.SkippedOps
-		live = append(live, row)
-	}
-	if err := c.fillTaskMetadata(ctx, &report, live, branch, now, ttl); err != nil {
-		return StatusReport{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return StatusReport{}, err
-	}
-	if err := c.s.CheckRecords(); err != nil {
-		return StatusReport{}, err
-	}
-	return report, nil
-}
-
-func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
-	byKind := make(map[model.Kind][]store.StatusRecord, len(statusKinds))
-	for _, row := range rows {
-		if row.Deleted {
-			continue
-		}
-		byKind[row.Kind] = append(byKind[row.Kind], row)
-	}
-	report := StatusReport{Branch: branch}
-	if err := c.fillTaskMetadata(ctx, &report, byKind[model.KindTask], branch, now, ttl); err != nil {
-		return StatusReport{}, err
-	}
-	var runbooks []model.Runbook
-	for _, row := range byKind[model.KindRunbook] {
-		if !row.HasRunningRun {
-			continue
-		}
-		snapshot, err := c.s.LoadAt(ctx, row.Tip)
-		if err != nil {
-			return StatusReport{}, err
-		}
-		runbooks = append(runbooks, snapshot.(model.Runbook))
-	}
-	staleAfter, err := c.NoteStaleAfter(ctx)
-	if err != nil {
-		return StatusReport{}, err
-	}
-	head, err := c.head(ctx)
-	if err != nil {
-		return StatusReport{}, err
-	}
-	judge := memoAncestry(c.judgeVia(c.s.Git.ResolveCommit))
-	for _, item := range []struct {
-		kind    model.Kind
-		summary *SummaryCount
-	}{
-		{model.KindNote, &report.Notes},
-		{model.KindDoc, &report.Docs},
-		{model.KindAnswer, &report.Answers},
-	} {
-		summary, err := c.statusReviewSummary(ctx, byKind[item.kind], head, staleAfter, judge)
-		if err != nil {
-			return StatusReport{}, err
-		}
-		*item.summary = summary
-	}
-	for _, row := range rows {
-		if row.Deleted || len(row.SupersededBy) != 0 {
-			continue
-		}
-		report.SkippedOps += row.SkippedOps
-		switch row.Kind {
-		case model.KindLog:
-			report.Logs++
-			if slices.Contains(row.Labels, PapercutTag) {
-				report.Papercuts += row.LogEntryCount
+	} else {
+		var runbooks []model.Runbook
+		for _, row := range byKind[model.KindRunbook] {
+			if !row.HasRunningRun {
+				continue
 			}
-		case model.KindInvestigation:
-			if nonTerminalInvestigation(row.InvestigationStatus) {
-				if row.InvestigationStatus == model.InvestigationFixed {
-					report.Investigations.AwaitingConfirm++
-				} else {
-					report.Investigations.Open++
+			snapshot, err := c.s.LoadAt(ctx, row.Tip)
+			if err != nil {
+				return StatusReport{}, err
+			}
+			runbooks = append(runbooks, snapshot.(model.Runbook))
+		}
+		staleAfter, err := c.NoteStaleAfter(ctx)
+		if err != nil {
+			return StatusReport{}, err
+		}
+		head, err := c.head(ctx)
+		if err != nil {
+			return StatusReport{}, err
+		}
+		judge := memoAncestry(c.judgeVia(c.s.Git.ResolveCommit))
+		for _, item := range []struct {
+			kind    model.Kind
+			summary *SummaryCount
+		}{
+			{model.KindNote, &report.Notes},
+			{model.KindDoc, &report.Docs},
+			{model.KindAnswer, &report.Answers},
+		} {
+			summary, err := c.statusReviewSummary(ctx, byKind[item.kind], head, staleAfter, judge)
+			if err != nil {
+				return StatusReport{}, err
+			}
+			*item.summary = summary
+		}
+		for _, row := range rows {
+			if row.Deleted || len(row.SupersededBy) != 0 {
+				continue
+			}
+			report.SkippedOps += row.SkippedOps
+			switch row.Kind {
+			case model.KindLog:
+				report.Logs++
+				if slices.Contains(row.Labels, PapercutTag) {
+					report.Papercuts += row.LogEntryCount
 				}
-				report.Investigations.OpenFindings += row.OpenFindingCount
-			}
-		case model.KindPlan:
-			if nonTerminalPlan(row.PlanStatus) {
-				report.Plans++
+			case model.KindInvestigation:
+				if nonTerminalInvestigation(row.InvestigationStatus) {
+					if row.InvestigationStatus == model.InvestigationFixed {
+						report.Investigations.AwaitingConfirm++
+					} else {
+						report.Investigations.Open++
+					}
+					report.Investigations.OpenFindings += row.OpenFindingCount
+				}
+			case model.KindPlan:
+				if nonTerminalPlan(row.PlanStatus) {
+					report.Plans++
+				}
 			}
 		}
+		report.Runs = inFlightRuns(runbooks, now, ttl)
 	}
-	report.Runs = inFlightRuns(runbooks, now, ttl)
 	if err := ctx.Err(); err != nil {
 		return StatusReport{}, err
 	}

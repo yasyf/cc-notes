@@ -59,9 +59,7 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 	return s.statusMetadata(ctx, nil, false, kinds...)
 }
 
-// AnchoredStatusMetadata reads only live, anchored metadata rows from one
-// managed authority view, returning a miss if the captured tips differ from
-// expectedTips.
+// AnchoredStatusMetadata reads live, anchored metadata rows whose tips match expectedTips.
 func (s *Store) AnchoredStatusMetadata(ctx context.Context, expectedTips map[string]model.SHA, kinds ...model.Kind) (StatusMetadata, bool, error) {
 	return s.statusMetadata(ctx, expectedTips, true, kinds...)
 }
@@ -112,20 +110,19 @@ func (s *Store) statusMetadata(ctx context.Context, expectedTips map[string]mode
 			if anchoredOnly {
 				seen := make(map[model.EntityID]struct{})
 				cursor := binding.Bucket(queryMetadataAnchorsBucket).Cursor()
-				for key, val := cursor.First(); key != nil; key, val = cursor.Next() {
+				for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if len(key) <= sha256.Size || key[sha256.Size] != 0 {
+					if len(k) <= sha256.Size || k[sha256.Size] != 0 {
 						continue
 					}
-					if id := model.EntityID(val); source.tips[id] != "" {
-						seen[id] = struct{}{}
+					id := model.EntityID(v)
+					if _, dup := seen[id]; dup || source.tips[id] == "" {
+						continue
 					}
-				}
-				rows = make([]StatusRecord, 0, len(seen))
-				for id := range seen {
-					if err := decodeRow(id, rowsBucket.Get([]byte(id))); err != nil {
+					seen[id] = struct{}{}
+					if err := decodeRow(id, rowsBucket.Get(v)); err != nil {
 						return err
 					}
 				}

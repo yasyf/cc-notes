@@ -244,7 +244,7 @@ func (c *Client) TaskStatus(ctx context.Context) (StatusReport, error) {
 	}
 	v := &Client{s: metadata.Captured}
 	if hit {
-		return v.taskStatusFromMetadata(ctx, metadata.Records, branch, now, ttl)
+		return v.statusMetadataReport(ctx, metadata.Records, branch, now, ttl, true)
 	}
 	tasks, err := v.s.ListTasks(ctx)
 	if err != nil {

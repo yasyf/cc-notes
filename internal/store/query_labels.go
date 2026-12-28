@@ -19,8 +19,7 @@ func (s *Store) IndexedAnswers(ctx context.Context, labels []string, opts ListOp
 	return indexedFilteredList(ctx, s, model.KindAnswer, labels, nil, opts, fold.Answer)
 }
 
-// IndexedAnchoredAnswers reads answer bodies matching every supplied label and
-// anchor, optionally capped by opts.Limit before folding.
+// IndexedAnchoredAnswers reads answer bodies matching every supplied label and anchor.
 func (s *Store) IndexedAnchoredAnswers(ctx context.Context, labels []string, anchors []model.Anchor, opts ListOpts) ([]model.Answer, bool, error) {
 	return indexedFilteredList(ctx, s, model.KindAnswer, labels, anchors, opts, fold.Answer)
 }
@@ -32,13 +31,11 @@ func (s *Store) IndexedDocs(ctx context.Context, labels []string, opts ListOpts)
 }
 
 // IndexedAnchoredDocs reads doc bodies matching every supplied anchor and label.
-// A derived-cache miss leaves listing to the caller.
 func (s *Store) IndexedAnchoredDocs(ctx context.Context, labels []string, anchors []model.Anchor, opts ListOpts) ([]model.Doc, bool, error) {
 	return indexedFilteredList(ctx, s, model.KindDoc, labels, anchors, opts, fold.Doc)
 }
 
-// IndexedAnchoredNotes reads note bodies matching every supplied label and
-// anchor, optionally capped by opts.Limit before folding.
+// IndexedAnchoredNotes reads note bodies matching every supplied label and anchor.
 func (s *Store) IndexedAnchoredNotes(ctx context.Context, labels []string, anchors []model.Anchor, opts ListOpts) ([]model.Note, bool, error) {
 	return indexedFilteredList(ctx, s, model.KindNote, labels, anchors, opts, fold.Note)
 }
@@ -78,16 +75,6 @@ type rankedTip struct {
 	updatedAt int64
 }
 
-func uniqueSlice[T comparable](in []T) []T {
-	out := make([]T, 0, len(in))
-	for _, v := range in {
-		if !slices.Contains(out, v) {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
 func postingSeekPrefix(prefix []byte, includeDeleted bool) []byte {
 	if includeDeleted {
 		return prefix
@@ -104,13 +91,20 @@ func indexedFilteredList[T model.Snapshot](ctx context.Context, s *Store, kind m
 			values, hit, err = nil, false, finalErr
 		}
 	}()
-	uniqLabels, uniqAnchors := uniqueSlice(labels), uniqueSlice(anchors)
-	specs := make([]queryPostingSpec, 0, len(uniqLabels)+len(uniqAnchors))
-	for _, label := range uniqLabels {
-		specs = append(specs, queryPostingSpec{queryMetadataLabelsBucket, queryMetadataLabelPrefix(kind, label)})
+	var uniqLabels []string
+	var uniqAnchors []model.Anchor
+	specs := make([]queryPostingSpec, 0, len(labels)+len(anchors))
+	for _, label := range labels {
+		if !slices.Contains(uniqLabels, label) {
+			uniqLabels = append(uniqLabels, label)
+			specs = append(specs, queryPostingSpec{queryMetadataLabelsBucket, queryMetadataLabelPrefix(kind, label)})
+		}
 	}
-	for _, anchor := range uniqAnchors {
-		specs = append(specs, queryPostingSpec{queryMetadataAnchorsBucket, queryMetadataAnchorPrefix(kind, anchor)})
+	for _, anchor := range anchors {
+		if !slices.Contains(uniqAnchors, anchor) {
+			uniqAnchors = append(uniqAnchors, anchor)
+			specs = append(specs, queryPostingSpec{queryMetadataAnchorsBucket, queryMetadataAnchorPrefix(kind, anchor)})
+		}
 	}
 	useAnswerMatch := kind == model.KindAnswer && len(uniqAnchors) == 0
 	rowBucket := queryMetadataRowsBucket
@@ -126,32 +120,26 @@ func indexedFilteredList[T model.Snapshot](ctx context.Context, s *Store, kind m
 			var item rankedTip
 			var rowLabels []string
 			var rowAnchors []model.Anchor
-			var deleted, superseded bool
+			var drop bool
 			if useAnswerMatch {
 				row, err := decodeAnswerMatchRow(tx, source, data)
 				if err != nil {
 					return err
 				}
-				item, rowLabels, deleted, superseded = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels, row.Deleted, row.Superseded
+				item, rowLabels = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels
+				drop = (row.Deleted && !opts.IncludeDeleted) || (row.Superseded && !opts.IncludeSuperseded)
 			} else {
 				row, err := decodeStatusMetadata(tx, source, data)
 				if err != nil {
 					return err
 				}
-				item, rowLabels, rowAnchors, deleted, superseded = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels, row.Anchors, row.Deleted, len(row.SupersededBy) > 0
+				item, rowLabels, rowAnchors = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels, row.Anchors
+				drop = (row.Deleted && !opts.IncludeDeleted) || (len(row.SupersededBy) > 0 && !opts.IncludeSuperseded)
 			}
-			if (deleted && !opts.IncludeDeleted) || (superseded && !opts.IncludeSuperseded) {
+			if drop ||
+				slices.ContainsFunc(uniqLabels, func(l string) bool { return !slices.Contains(rowLabels, l) }) ||
+				slices.ContainsFunc(uniqAnchors, func(a model.Anchor) bool { return !slices.Contains(rowAnchors, a) }) {
 				return nil
-			}
-			for _, label := range uniqLabels {
-				if !slices.Contains(rowLabels, label) {
-					return nil
-				}
-			}
-			for _, anchor := range uniqAnchors {
-				if !slices.Contains(rowAnchors, anchor) {
-					return nil
-				}
 			}
 			ranked = append(ranked, item)
 			return nil
@@ -200,17 +188,17 @@ func indexedFilteredList[T model.Snapshot](ctx context.Context, s *Store, kind m
 
 func walkIntersectingPostings(ctx context.Context, binding, dataBucket *bolt.Bucket, specs []queryPostingSpec, includeDeleted bool, visit func([]byte) error) error {
 	type state struct {
-		bucket     *bolt.Bucket
-		cursor     *bolt.Cursor
-		seek, cur  []byte
-		keys       [][]byte
+		bucket    *bolt.Bucket
+		cursor    *bolt.Cursor
+		seek, cur []byte
+		keys      [][]byte
 	}
 	st := make([]state, len(specs))
 	for i, spec := range specs {
 		b, seek := binding.Bucket(spec.index), postingSeekPrefix(spec.prefix, includeDeleted)
 		c := b.Cursor()
 		k, _ := c.Seek(seek)
-		if k == nil || !bytes.HasPrefix(k, seek) {
+		if !bytes.HasPrefix(k, seek) {
 			return nil
 		}
 		st[i] = state{bucket: b, cursor: c, seek: seek, cur: k}
@@ -222,17 +210,17 @@ func walkIntersectingPostings(ctx context.Context, binding, dataBucket *bolt.Buc
 		}
 		for i := range st {
 			st[i].keys = append(st[i].keys, st[i].cur)
-			if st[i].cur, _ = st[i].cursor.Next(); st[i].cur == nil || !bytes.HasPrefix(st[i].cur, st[i].seek) {
+			if st[i].cur, _ = st[i].cursor.Next(); !bytes.HasPrefix(st[i].cur, st[i].seek) {
 				winner = i
 				break
 			}
 		}
 	}
-	idOffset := len(specs[winner].prefix) + 1
-	probe := make([]byte, 0, idOffset+40)
+	idOff := len(specs[winner].prefix) + 1
+	probe := make([]byte, 0, idOff+40)
 outer:
 	for _, key := range st[winner].keys {
-		deleted, id := key[idOffset-1], key[idOffset:]
+		deleted, id := key[idOff-1], key[idOff:]
 		for i, spec := range specs {
 			if i == winner {
 				continue

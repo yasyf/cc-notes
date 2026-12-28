@@ -681,35 +681,30 @@ var docRanker = documentRanker[model.Doc]{
 // search uses, truncated to the filter's limit.
 func (c *Client) Search(ctx context.Context, query string, f SearchFilter) ([]model.Snapshot, error) {
 	words := searchTerms(query, f.Phrase)
-	var perKind [8][]searchHit
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	run := func(slot int, fn func() ([]searchHit, error)) {
+	fns := []func() ([]searchHit, error){
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindNote, words, f, noteRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindDoc, words, f, docRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindTask, words, f, taskRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindLog, words, f, logRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindRunbook, words, f, runbookRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindInvestigation, words, f, investigationRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindPlan, words, f, planRanker) },
+		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindAnswer, words, f, answerRanker) },
+	}
+	perKind := make([][]searchHit, len(fns))
+	for i, fn := range fns {
 		g.Go(func() error {
-			hits, err := fn()
-			if err != nil {
-				return err
-			}
-			perKind[slot] = hits
-			return nil
+			var err error
+			perKind[i], err = fn()
+			return err
 		})
 	}
-	run(0, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindNote, words, f, noteRanker) })
-	run(1, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindDoc, words, f, docRanker) })
-	run(2, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindTask, words, f, taskRanker) })
-	run(3, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindLog, words, f, logRanker) })
-	run(4, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindRunbook, words, f, runbookRanker) })
-	run(5, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindInvestigation, words, f, investigationRanker) })
-	run(6, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindPlan, words, f, planRanker) })
-	run(7, func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindAnswer, words, f, answerRanker) })
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	var hits []searchHit
-	for _, part := range perKind {
-		hits = append(hits, part...)
-	}
-	return orderHits(hits, f.Limit), nil
+	return orderHits(slices.Concat(perKind...), f.Limit), nil
 }
 
 func scoreKind[T model.Snapshot](ctx context.Context, s *store.Store, kind model.Kind, words []string, f SearchFilter, r documentRanker[T]) ([]searchHit, error) {

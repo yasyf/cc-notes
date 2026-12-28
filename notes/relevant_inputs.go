@@ -745,11 +745,13 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 			in.watch(file)
 		}
 	}
-	var entries []gitcmd.ConfigEntry
-	var varList string
-	var files []string
-	var origins map[string]bool
-	var err error
+	var (
+		entries []gitcmd.ConfigEntry
+		varList string
+		files   []string
+		origins map[string]bool
+		err     error
+	)
 	for range 2 {
 		in.configSum = configSumWithoutBranches(joinPath(in.commonDir, "config"))
 		if entries, err = git.ConfigOrigins(ctx); err != nil {
@@ -794,9 +796,9 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 	}
 	in.auditConfig(entries, files, origins, dump)
 	in.deps.Config = slices.Sorted(maps.Keys(in.configStamped()))
-	if ident := in.vars["GIT_AUTHOR_IDENT"]; ident != "" {
-		if i, j := strings.LastIndexByte(ident, '<'), strings.LastIndexByte(ident, '>'); i >= 0 && j > i {
-			in.me = ident[i+1 : j]
+	if ident := in.vars["GIT_AUTHOR_IDENT"]; strings.HasSuffix(ident, ">") {
+		if i := strings.LastIndexByte(ident, '<'); i >= 0 {
+			in.me = ident[i+1 : len(ident)-1]
 		}
 	}
 	if in.me == "" {
@@ -808,14 +810,13 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 	if !in.explicitEmail() {
 		in.revalidate = true
 	}
-	staleAfter := defaultNoteStaleAfter
+	in.staleAfter = defaultNoteStaleAfter
 	if _, ok := os.LookupEnv(noteStaleAfterEnv); ok || in.configured(strings.ToLower(noteStaleAfterConfig)) {
-		if staleAfter, err = in.client.NoteStaleAfter(ctx); err != nil {
+		if in.staleAfter, err = in.client.NoteStaleAfter(ctx); err != nil {
 			return err
 		}
 	}
-	in.staleAfter = staleAfter
-	in.record("stale %s", staleAfter)
+	in.record("stale %s", in.staleAfter)
 	return nil
 }
 
