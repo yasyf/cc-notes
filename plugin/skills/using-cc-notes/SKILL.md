@@ -1,15 +1,10 @@
 ---
 name: using-cc-notes
 description: >-
-  Use cc-notes to record durable tasks, notes, docs, answers, logs, ledgers,
-  runbooks, investigations, approved plans, and papercuts on refs/cc-notes/*.
-  Triggers when an agent stores work or knowledge that outlives a session,
-  attaches run evidence or dumps via git-lfs instead of committing them to the
-  tree, initializes cc-notes in a repo, orients with status, claims or reclaims
-  task leases, verifies or supersedes facts, tracks external-system rows in a
-  ledger, executes runbooks, records investigations or approved plans, recalls
-  or supersedes user answers, syncs or reconciles across branches, or links
-  commits with blame.
+  Record durable tasks, notes, docs, answers, logs, ledgers, runbooks,
+  investigations, plans and papercuts on refs/cc-notes/*. Use to store work
+  outliving a session, attach evidence via git-lfs, init, orient, claim leases,
+  verify facts, recall answers, run runbooks, sync, reconcile or blame commits.
 allowed-tools: Bash(cc-notes:*), Read
 ---
 

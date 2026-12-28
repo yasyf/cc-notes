@@ -1,16 +1,10 @@
 ---
 name: papercut-triage
 description: >-
-  Triage a repo's cc-notes papercut journal by clustering its entries on root
-  cause and refreshing a ledger that holds the triage state a papercut record has
-  no field for, then routing each recurring cluster to a backlog task carrying the
-  fix or to the exact doc file and line that should have carried the workaround.
-  Covers the row shape and key scheme, the overlap rule for a papercut reporting
-  two independent failures, the re-run rule that updates a cluster instead of
-  duplicating it and never clobbers a disposition, and the partition check a
-  correct run passes. Triggers when an agent is asked to triage, cluster, sweep,
-  or act on papercuts; decides what recurring friction to fix next; marks a
-  papercut resolved or stale; or asks which papercuts are already closed.
+  Triage a repo's cc-notes papercut journal: cluster entries on root cause in a
+  triage ledger and route each recurring cluster to a backlog task or the doc
+  line that should carry the fix. Use to triage, cluster, sweep or act on
+  papercuts, pick friction to fix, or mark or list resolved or stale ones.
 allowed-tools: Bash(cc-notes:*), Read
 ---
 
