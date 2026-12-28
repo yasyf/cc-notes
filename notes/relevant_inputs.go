@@ -796,15 +796,8 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 	}
 	in.auditConfig(entries, files, origins, dump)
 	in.deps.Config = slices.Sorted(maps.Keys(in.configStamped()))
-	if ident := in.vars["GIT_AUTHOR_IDENT"]; strings.HasSuffix(ident, ">") {
-		if i := strings.LastIndexByte(ident, '<'); i >= 0 {
-			in.me = ident[i+1 : len(ident)-1]
-		}
-	}
-	if in.me == "" {
-		if _, in.me, err = git.AuthorIdent(ctx); err != nil {
-			return err
-		}
+	if _, in.me, err = git.AuthorIdent(ctx); err != nil {
+		return err
 	}
 	in.record("me %s", in.me)
 	if !in.explicitEmail() {

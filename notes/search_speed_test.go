@@ -295,7 +295,7 @@ func TestRelevantColdSubprocessBudget(t *testing.T) {
 			}
 		}
 	}
-	if revList != 0 || symbolicRef != 0 || configCalls > 1 || configLocal != 0 || varCalls > 1 || varAuthor != 0 {
+	if revList != 0 || symbolicRef != 0 || configCalls > 1 || configLocal != 0 || varCalls > 2 || varAuthor != 1 {
 		t.Fatalf("unexpected cold Relevant git subprocess counts: rev-list=%d symbolic-ref=%d config=%d config-local=%d var=%d var-author=%d\nlog:\n%s",
 			revList, symbolicRef, configCalls, configLocal, varCalls, varAuthor, string(data))
 	}
