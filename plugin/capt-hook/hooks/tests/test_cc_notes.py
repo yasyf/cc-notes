@@ -8685,86 +8685,87 @@ def test_compact_restore_parts_drain_on_prompt_and_tool_use(monkeypatch, tmp_pat
     check("parts: drained", not check_condition(PendingRestoreParts(), prompt))
 
 
-def test_compact_restore_two_part_cap_and_commitment_priority(monkeypatch, tmp_path) -> None:
-    """Across commitments, owner answers, picked orders, and touched records, the restore stays within two parts and prioritizes open commitments."""
+def test_compact_restore_byte_budget_eval(monkeypatch, tmp_path) -> None:
     base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
-    prio_dir = tmp_path / "priority"
-    rows = [
-        {"key": f"commit-{i:02d}", "item": "c" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
-        for i in range(25)
-    ]
-    answers = [
-        owner_answer(
-            f"ans{i:04d}aaaa",
-            title=f"Rule {i:02d}",
-            body=f"ruling-{i:02d} " + "a" * 200,
-            updated_at=(base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+
+    def run(tag: str, n_rows: int, n_answers: int) -> list[str]:
+        sdir = tmp_path / tag
+        rows = [
+            {"key": f"commit-{i:04d}", "item": "c" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+            for i in range(n_rows)
+        ]
+        answers = [
+            owner_answer(
+                f"ans{i:04d}aaaa",
+                title=f"Rule {i:04d}",
+                body=f"ruling-{i:04d} " + "a" * 200,
+                updated_at=(base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+            )
+            for i in range(n_answers)
+        ]
+        picks = [
+            PickedOwnerOrder(text=f"order-{i:04d} " + "o" * 180, at=(base + timedelta(minutes=i)).isoformat())
+            for i in range(min(n_answers, 30))
+        ]
+        evt = commitments_event(monkeypatch, sdir, rows, answers)
+        evt.ctx.s[PendingCompactRestore].set(
+            PendingCompactRestore(
+                parts={"main": ["stale part from earlier compaction", "stale part 2"]},
+                owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)},
+            )
         )
-        for i in range(30)
-    ]
-    picks = [
-        PickedOwnerOrder(text=f"order-{i:02d} " + "o" * 180, at=(base + timedelta(minutes=i)).isoformat())
-        for i in range(30)
-    ]
-    evt = commitments_event(monkeypatch, prio_dir, rows, answers)
-    evt.ctx.s[PendingCompactRestore].set(
-        PendingCompactRestore(
-            owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
-        )
-    )
-    _seed_touched(evt, [TouchedEntity(id=f"rec{i:04d}", kind="note", title="t" * 200, verbs=["read"], seq=i) for i in range(20)])
-    parts = [restore_after_compact(evt)]
-    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=prio_dir))) is not None:
-        parts.append(more)
-    messages = [p.message for p in parts if p]
-    joined = "\n".join(messages)
-    shown_answers = sum(1 for i in range(30) if f"ans{i:04d} " in joined)
+        _seed_touched(evt, [TouchedEntity(id=f"rec{i:04d}", kind="note", title="t" * 200, verbs=["read"], seq=i) for i in range(min(n_answers, MAX_ENTRIES))])
+        parts = [restore_after_compact(evt)]
+        while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=sdir))) is not None:
+            parts.append(more)
+        return [p.message for p in parts if p]
+
+    small = run("n1", 1, 1)
+    small_joined = "\n".join(small)
     check(
-        "two-part cap: total parts <= 2 and each within budget",
-        len(messages) == MAX_RESTORE_PARTS and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
-        str([len(m.encode()) for m in messages]),
-    )
-    check(
-        "two-part cap: open commitments keep priority over answers and orders",
-        all(f"commit-{i:02d} " in joined for i in range(25))
-        and joined.index("commit-24 ") < joined.index("commit-00 "),
-        joined[:300],
-    )
-    check(
-        "two-part cap: answers fill remaining space with +N more pointer",
-        0 < shown_answers < 30
-        and "ans0029 " in joined
-        and "ans0000 " not in joined
-        and f"+{30 - shown_answers} more, `ccn answer search <query>`" in joined,
-        f"shown_answers={shown_answers} tail={joined[-200:]!r}",
+        "restore eval N=1: within budget, commitments first, queued parts replaced",
+        len(small) == 1
+        and len(small[0].encode()) <= RESTORE_PART_BUDGET
+        and "commit-0000 " in small_joined
+        and "ans0000 " in small_joined
+        and small_joined.index("commit-0000 ") < small_joined.index("ans0000 ")
+        and "stale part" not in small_joined,
+        repr(small),
     )
 
-    overflow_dir = tmp_path / "overflow"
-    big_rows = [
-        {"key": f"big-{i:02d}", "item": "b" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
-        for i in range(50)
-    ]
-    big_evt = commitments_event(monkeypatch, overflow_dir, big_rows, answers)
-    big_evt.ctx.s[PendingCompactRestore].set(
-        PendingCompactRestore(
-            owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
-        )
-    )
-    big_parts = [restore_after_compact(big_evt)]
-    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=overflow_dir))) is not None:
-        big_parts.append(more)
-    big_messages = [p.message for p in big_parts if p]
-    big_joined = "\n".join(big_messages)
-    shown_rows = sum(1 for i in range(50) if f"big-{i:02d} " in big_joined)
+    mixed = run("n1000-mixed", 25, 1000)
+    mixed_joined = "\n".join(mixed)
+    shown_answers = sum(1 for i in range(1000) if f"ans{i:04d} " in mixed_joined)
     check(
-        "two-part cap overflow: commitments alone cap at two parts with ledger pointer",
-        len(big_messages) == MAX_RESTORE_PARTS
-        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in big_messages)
-        and 0 < shown_rows < 50
-        and "big-49 " in big_joined
-        and "big-00 " not in big_joined
-        and f"+{50 - shown_rows} more, `ccn ledger show led0001`" in big_joined,
-        f"parts={len(big_messages)} shown_rows={shown_rows} tail={big_joined[-200:]!r}",
+        "restore eval N=1000 mixed: capped at two parts, commitments first, answers fill rest, queued parts replaced",
+        len(mixed) == MAX_RESTORE_PARTS
+        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in mixed)
+        and all(f"commit-{i:04d} " in mixed_joined for i in range(25))
+        and "ans0999 " in mixed_joined
+        and "ans0000 " not in mixed_joined
+        and mixed_joined.index("commit-0024 ") < mixed_joined.index("commit-0000 ") < mixed_joined.index("ans0999 ")
+        and 0 < shown_answers < 1000
+        and f"+{1000 - shown_answers} more, `ccn answer search <query>`" in mixed_joined
+        and "stale part" not in mixed_joined,
+        f"sizes={[len(m.encode()) for m in mixed]} shown_answers={shown_answers}",
+    )
+
+    overflow = run("n1000-overflow", 1000, 1000)
+    overflow_joined = "\n".join(overflow)
+    shown_rows = sum(1 for i in range(1000) if f"commit-{i:04d} " in overflow_joined)
+    check(
+        "restore eval N=1000 overflow: capped at two parts with ledger pointer and queued parts replaced",
+        len(overflow) == MAX_RESTORE_PARTS
+        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in overflow)
+        and 0 < shown_rows < 1000
+        and "commit-0999 " in overflow_joined
+        and "commit-0998 " in overflow_joined
+        and "commit-0000 " not in overflow_joined
+        and overflow_joined.index("commit-0999 ") < overflow_joined.index("commit-0998 ")
+        and ("ans0999 " not in overflow_joined or overflow_joined.index("commit-0999 ") < overflow_joined.index("ans0999 "))
+        and f"+{1000 - shown_rows} more, `ccn ledger show led0001`" in overflow_joined
+        and "stale part" not in overflow_joined,
+        f"sizes={[len(m.encode()) for m in overflow]} shown_rows={shown_rows}",
     )
 
 
