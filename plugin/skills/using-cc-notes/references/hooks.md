@@ -17,7 +17,7 @@ See [Answers](answers.md) for the full record shape and lifecycle.
 
 A `PostToolUse` hook watches harness memory writes and mirrors repo-relevant kinds (`feedback`, `project`, and `reference`; `user` memories are skipped) into notes keyed by a `memory:<slug>` label. First write creates the note; later edits update the same note one-to-one, using the memory's description as title and body verbatim, labeled `memory`, `memory:<slug>`, and `memory-type:<type>`.
 
-List mirrored notes with `note_list` (`{"labels": ["memory"]}`; CLI: `cc-notes note list --label memory`). The memory write always lands first and untouched; mirror errors fail silently. Because a memory write is not an auto-sync trigger, run `sync` to publish it immediately (otherwise the `SessionEnd` backstop sweeps it on exit).
+List mirrored notes with `cc-notes note list --label memory`. The memory write always lands first and untouched; mirror errors fail silently. Because a memory write is not an auto-sync trigger, run `cc-notes sync` to publish it immediately (otherwise the `SessionEnd` backstop sweeps it on exit).
 
 ## Auto-sync and auto-reconcile
 
@@ -40,8 +40,8 @@ Both hooks are idempotent and fail-closed: successful syncs, repos with no remot
 After a compaction, `SessionStart` (or the next prompt, on a harness that skips it) restores one fenced block, in this order:
 
 - **Session commitments**, for the root agent: the two commands that record and close one, then every open row of the session's commitments ledger on one line each, `<key> [<status>] <item> | words: … | owner: … | done when: …`. Record a row with `ccn ledger row set --session --key <slug> --field item=… --field words=… --field owner=… --field done=…` whenever you promise something or delegate work, and close it with `--field status=done --field answers=<answer ids it settles>` once an observation proves the check. A row whose status is not `done` or `dropped` stays open.
-- **The owner's answers** recorded this session, newest first, whole.
+- **The owner's answers** recorded this session, newest first.
 - **In-force owner orders** picked from the transcript, then **unsourced restrictions** from the summary to verify against the records.
-- **Touched records**: one line per cc-notes entity the session created, edited or showed, within 1200 bytes. Re-open one with `show`.
+- **Touched records**: one line per cc-notes entity the session created, edited or showed. Re-open one with `show`.
 
-Nothing is cut by count. Claude Code shows only a 2 KB preview of hook context over 10,000 characters, so a restore over 6,000 bytes arrives in numbered parts, one with each following prompt or tool call.
+The whole restore fits into at most two 6,000-byte parts (Claude Code shows only a 2 KB preview of hook context over 10,000 characters, so a second part arrives with the next prompt or tool call). Open commitments keep priority over answers, picked orders, and touched records; any truncated section ends with a `+N more` line naming `ccn ledger show <id>` or `ccn answer search <query>`. A new compaction replaces any undelivered parts left queued from an earlier compaction instead of appending.

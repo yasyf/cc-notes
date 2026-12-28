@@ -114,10 +114,9 @@ still reads it back, and `--clear` undoes the edge.
   kind-agnostic `search` matches their titles, text, and outcomes.
 - `cc-notes show <prefix>` and `cc-notes history <id>` resolve plans like every kind; history
   keeps every draft the body has held, each as a field delta on the commit that wrote it.
-- The MCP server exposes the whole loop as tools: `plan_add`, `plan_list`, `plan_show`,
-  `plan_edit`, `plan_approve`, `plan_start`, `plan_reopen`, `plan_done`, `plan_abandon`,
-  `plan_comment`, `plan_supersede`, `plan_search`, `plan_rm`, plus `plan` on
-  `task_add`/`task_edit`.
+- The MCP server exposes `plan_add`, `plan_comment`, `show`, `search`, and `relevant`, plus
+  `plan` on `task_add`. All other plan transitions and edits (`list`, `edit`, `approve`,
+  `start`, `reopen`, `done`, `abandon`, `supersede`, `rm`) run through the `ccn plan` CLI.
 - `cc-notes viz` draws plans on the timeline with their lifecycle markers.
 
 ## Sharp edges

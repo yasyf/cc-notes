@@ -7,15 +7,12 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// TestFreeTextDashRejected asserts a free-text flag value of exactly "-" is
-// rejected with the stdin-form reservation message across a --body flag, a
-// comment factory, and criterion add.
 func TestFreeTextDashRejected(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
 
-	rb := decode[runbookOut](t, call(t, cs, "runbook_add", map[string]any{"title": "Deploy"}))
-	task := decode[taskOut](t, call(t, cs, "task_add", map[string]any{"title": "Ship it", "no_validation_criteria": true}))
+	planID := ackID(t, call(t, cs, "plan_add", map[string]any{"title": "Deploy", "body": "steps"}))
+	logID := ackID(t, call(t, cs, "log_add", map[string]any{"title": "Rollout"}))
 
 	tests := []struct {
 		name  string
@@ -23,9 +20,9 @@ func TestFreeTextDashRejected(t *testing.T) {
 		field string
 		base  map[string]any
 	}{
-		{"runbook_edit body", "runbook_edit", "body", map[string]any{"id": rb.ID}},
-		{"runbook_comment body", "runbook_comment", "body", map[string]any{"id": rb.ID}},
-		{"task_criterion_add text", "task_criterion_add", "text", map[string]any{"id": task.ID}},
+		{"note_add body", "note_add", "body", map[string]any{"title": "Fact"}},
+		{"plan_comment body", "plan_comment", "body", map[string]any{"id": planID}},
+		{"log_append text", "log_append", "text", map[string]any{"id": logID}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,8 +44,6 @@ func TestFreeTextDashRejected(t *testing.T) {
 	}
 }
 
-// TestFreeTextNonDashPasses proves only the exact literal "-" is caught: a normal
-// value and values that merely contain dashes round-trip into the note body.
 func TestFreeTextNonDashPasses(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -56,7 +51,7 @@ func TestFreeTextNonDashPasses(t *testing.T) {
 	for _, body := range []string{"plain", "a-b", "--x", " - "} {
 		t.Run(body, func(t *testing.T) {
 			ack := call(t, cs, "note_add", map[string]any{"title": "Fact", "body": body})
-			added := show[noteOut](t, cs, "note_show", ackID(t, ack))
+			added := show[noteOut](t, cs, "show", ackID(t, ack))
 			if added.Body != body {
 				t.Fatalf("note body = %q, want %q (value must pass through unchanged)", added.Body, body)
 			}

@@ -11,14 +11,10 @@ import (
 )
 
 var argSynonyms = map[string][]string{
-	"text":      {"body", "note"},
+	"text":      {"body"},
 	"comment":   {"body"},
 	"complaint": {"body"},
 	"title":     {"body"},
-	"evidence":  {"note"},
-	"reason":    {"note"},
-	"outcome":   {"note"},
-	"crit":      {"criterion"},
 	"task":      {"id"},
 	"log_id":    {"id"},
 	"tags":      {"labels"},

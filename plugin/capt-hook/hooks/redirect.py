@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 from captain_hook import (
@@ -22,22 +21,14 @@ from .common import (
 
 
 def param_hint(name: str) -> str:
-    if name.startswith("task_criterion_"):
-        return "key params: id, criterion/text, script"
-    if name.startswith("runbook_step_"):
-        return "key params: id, text, command, placement (first/last/before/after)"
-    if name.startswith("runbook_run_"):
-        return "key params: id, step, note"
     if name.endswith("_comment"):
         return "key params: id, body"
-    if name == "investigation_finding_add":
-        return "key params: id, text"
-    if name == "investigation_finding_edit":
-        return "key params: id, finding, text"
+    if name == "ledger_row_set":
+        return "key params: id, key, fields"
+    if name == "log_append":
+        return "key params: id, text, attach"
     if name.endswith("_add"):
         return "key params: title, body, anchors (commits/paths/dirs/branches), labels"
-    if name.endswith("_edit"):
-        return "key params: id plus the fields to change (title, body, anchors, labels)"
     return "named params in place of the CLI flags"
 
 
@@ -57,6 +48,7 @@ def redirect_target(evt: PostToolUseFailureEvent) -> str | None:
         Input(command="git push origin main", error="Exit code 2\n ! [rejected]"): Allow(),
         Input(command="cc-notes note show abc", error="Exit code 1\nnote not found"): Allow(),
         Input(command="cc-notes gc", error="Exit code 2\nunknown flag: --oops"): Allow(),
+        Input(command="cc-notes runbook add x --oops", error="Exit code 2\nunknown flag: --oops"): Allow(),
         Input(command="cc-notes status | cat", error="Exit code 2\nunknown flag"): Allow(),
         Input(
             command="cc-notes note add --oops",

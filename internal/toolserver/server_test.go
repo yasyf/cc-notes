@@ -2,6 +2,7 @@ package toolserver_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -293,8 +294,8 @@ func TestToolsListMatchesMCPCatalog(t *testing.T) {
 	if byName["note_add"].Annotations.ReadOnly || byName["note_add"].ExecutionMode != "sequential" {
 		t.Errorf("note_add annotations/mode wrong: %+v", byName["note_add"])
 	}
-	if !byName["note_rm"].Annotations.Destructive {
-		t.Errorf("note_rm should be destructive: %+v", byName["note_rm"])
+	if !byName["ledger_row_set"].Annotations.Idempotent || byName["ledger_row_set"].Annotations.ReadOnly {
+		t.Errorf("ledger_row_set annotations wrong: %+v", byName["ledger_row_set"])
 	}
 }
 
@@ -352,20 +353,28 @@ func TestConcurrentMultiRepoToolsCall(t *testing.T) {
 		}
 	}
 
+	noteAID := results["call-a"]["structured_content"].(map[string]any)["id"].(string)
 	c.send(map[string]any{
 		"v": 1, "type": "tools.call", "id": "show-a",
-		"name":      "note_list",
+		"name":      "show",
+		"arguments": map[string]any{"id": noteAID},
+		"context":   map[string]any{"harness": "pi", "session_id": "sess-alpha", "cwd": repoA},
+	})
+	showA := c.recvMap()
+	noteA := showA["structured_content"].(map[string]any)
+	if noteA["title"] != "Note in A" || noteA["author"] != "Override A <override@a.test>" {
+		t.Fatalf("repoA note mismatch: %#v", noteA)
+	}
+
+	c.send(map[string]any{
+		"v": 1, "type": "tools.call", "id": "status-a",
+		"name":      "status",
 		"arguments": map[string]any{},
 		"context":   map[string]any{"harness": "pi", "session_id": "sess-alpha", "cwd": repoA},
 	})
-	listA := c.recvMap()
-	itemsA := listA["structured_content"].([]any)
-	if len(itemsA) != 1 {
-		t.Fatalf("repoA note_list len=%d, want 1: %#v", len(itemsA), listA)
-	}
-	noteA := itemsA[0].(map[string]any)
-	if noteA["title"] != "Note in A" || noteA["author"] != "Override A <override@a.test>" {
-		t.Fatalf("repoA note mismatch: %#v", noteA)
+	statusA := c.recvMap()["structured_content"].(map[string]any)
+	if got := int(statusA["notes"].(map[string]any)["total"].(float64)); got != 1 {
+		t.Fatalf("repoA status notes.total=%d, want 1: %#v", got, statusA)
 	}
 
 	c.send(map[string]any{
@@ -381,36 +390,36 @@ func TestConcurrentMultiRepoToolsCall(t *testing.T) {
 	}
 
 	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "task-create",
-		"name":      "task_add",
-		"arguments": map[string]any{"title": "Daemon cwd check", "no_validation_criteria": true},
+		"v": 1, "type": "tools.call", "id": "note-head",
+		"name":      "note_add",
+		"arguments": map[string]any{"title": "Daemon cwd check", "commits": []string{"HEAD"}},
 		"context":   map[string]any{"harness": "pi", "session_id": "sess-alpha", "cwd": repoA},
 	})
-	taskRes := c.recvMap()
-	taskID := taskRes["structured_content"].(map[string]any)["id"].(string)
+	headRes := c.recvMap()
+	if headRes["is_error"] != false {
+		t.Fatalf("note_add with HEAD commit failed: %#v", headRes)
+	}
+	headNoteID := headRes["structured_content"].(map[string]any)["id"].(string)
 
 	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "task-close",
-		"name":      "task_done",
-		"arguments": map[string]any{"id": taskID},
-		"context":   map[string]any{"harness": "pi", "session_id": "sess-alpha", "cwd": repoA},
-	})
-	doneRes := c.recvMap()
-	if doneRes["is_error"] != false {
-		t.Fatalf("task_done failed: %#v", doneRes)
-	}
-	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "task-show",
-		"name":      "task_show",
-		"arguments": map[string]any{"id": taskID},
+		"v": 1, "type": "tools.call", "id": "note-head-show",
+		"name":      "show",
+		"arguments": map[string]any{"id": headNoteID},
 		"context":   map[string]any{"harness": "pi", "session_id": "sess-alpha", "cwd": repoA},
 	})
 	showRes := c.recvMap()
-	taskDoc := showRes["structured_content"].(map[string]any)
-	commits, _ := taskDoc["commits"].([]any)
+	noteDoc := showRes["structured_content"].(map[string]any)
+	anchors, _ := noteDoc["anchors"].([]any)
 	headSHA := strings.TrimSpace(gittest.Git(t, repoA, "rev-parse", "HEAD"))
-	if len(commits) != 1 || commits[0] != headSHA {
-		t.Fatalf("expected task_done in context.cwd to link HEAD commit %s, got commits=%#v task=%#v", headSHA, commits, taskDoc)
+	foundHead := false
+	for _, rawAnchor := range anchors {
+		anchor, _ := rawAnchor.(map[string]any)
+		if anchor["kind"] == "commit" && anchor["value"] == headSHA {
+			foundHead = true
+		}
+	}
+	if !foundHead {
+		t.Fatalf("expected note_add in context.cwd to resolve HEAD commit %s, got anchors=%#v note=%#v", headSHA, anchors, noteDoc)
 	}
 }
 
@@ -788,26 +797,27 @@ func TestCallEnvCCNRepoOverridesCWDAndRetainedPool(t *testing.T) {
 		t.Fatalf("note_add with cwd=B failed: %#v", res)
 	}
 
-	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "list-a",
-		"name":      "note_list",
-		"arguments": map[string]any{},
-		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoA},
-	})
-	listA := c.recvMap()
-	if itemsA := listA["structured_content"].([]any); len(itemsA) != 0 {
-		t.Fatalf("repoA note_list = %#v, want 0 items", itemsA)
+	noteCount := func(callID, cwd string) int {
+		t.Helper()
+		c.send(map[string]any{
+			"v": 1, "type": "tools.call", "id": callID,
+			"name":      "status",
+			"arguments": map[string]any{},
+			"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": cwd},
+		})
+		res := c.recvMap()
+		if res["is_error"] != false {
+			t.Fatalf("status %s failed: %#v", callID, res)
+		}
+		sc := res["structured_content"].(map[string]any)
+		return int(sc["notes"].(map[string]any)["total"].(float64))
 	}
 
-	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "list-b",
-		"name":      "note_list",
-		"arguments": map[string]any{},
-		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoB},
-	})
-	listB := c.recvMap()
-	if itemsB := listB["structured_content"].([]any); len(itemsB) != 3 {
-		t.Fatalf("repoB note_list len = %d (%#v), want 3", len(itemsB), itemsB)
+	if got := noteCount("status-a", repoA); got != 0 {
+		t.Fatalf("repoA notes.total = %d, want 0", got)
+	}
+	if got := noteCount("status-b", repoB); got != 3 {
+		t.Fatalf("repoB notes.total = %d, want 3", got)
 	}
 
 	retainedA, err := store.Retain(t.Context(), repoA)
@@ -831,23 +841,11 @@ func TestCallEnvCCNRepoOverridesCWDAndRetainedPool(t *testing.T) {
 		t.Fatalf("catalog call with fixed retainedA + CCN_REPO=B failed: found=%v outcome=%+v", found, outcome)
 	}
 
-	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "list-a-after",
-		"name":      "note_list",
-		"arguments": map[string]any{},
-		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoA},
-	})
-	if itemsA := c.recvMap()["structured_content"].([]any); len(itemsA) != 0 {
-		t.Fatalf("repoA note_list after fixed retained call = %#v, want 0", itemsA)
+	if got := noteCount("status-a-after", repoA); got != 0 {
+		t.Fatalf("repoA notes.total after fixed retained call = %d, want 0", got)
 	}
-	c.send(map[string]any{
-		"v": 1, "type": "tools.call", "id": "list-b-after",
-		"name":      "note_list",
-		"arguments": map[string]any{},
-		"context":   map[string]any{"harness": "pi", "session_id": "sess-1", "cwd": repoB},
-	})
-	if itemsB := c.recvMap()["structured_content"].([]any); len(itemsB) != 4 {
-		t.Fatalf("repoB note_list after fixed retained call len = %d, want 4", len(itemsB))
+	if got := noteCount("status-b-after", repoB); got != 4 {
+		t.Fatalf("repoB notes.total after fixed retained call = %d, want 4", got)
 	}
 }
 
@@ -860,22 +858,26 @@ func TestSessionPrecedenceOverDaemonEnv(t *testing.T) {
 
 	historySession := func(noteID string) string {
 		t.Helper()
-		c.send(map[string]any{
-			"v": 1, "type": "tools.call", "id": "hist-" + noteID,
-			"name":      "history",
-			"arguments": map[string]any{"id": noteID},
-			"context":   map[string]any{"harness": "pi", "session_id": "reader-sess", "cwd": repo},
-		})
-		res := c.recvMap()
-		if res["is_error"] != false {
-			t.Fatalf("history %s failed: %#v", noteID, res)
+		ctx, scope := store.WithScope(store.WithWorkdir(t.Context(), repo))
+		defer func() { _ = scope.Close() }()
+		root := cli.NewRootCmd()
+		var out, errBuf bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&errBuf)
+		root.SetArgs([]string{"--repo=" + repo, "history", "--json", noteID})
+		if err := root.ExecuteContext(ctx); err != nil {
+			t.Fatalf("history %s failed: %v (%s)", noteID, err, errBuf.String())
 		}
-		entries := res["structured_content"].([]any)
+		var entries []struct {
+			Session string `json:"session"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &entries); err != nil {
+			t.Fatalf("unmarshal history %s: %v", noteID, err)
+		}
 		if len(entries) == 0 {
 			t.Fatalf("history %s empty", noteID)
 		}
-		sess, _ := entries[0].(map[string]any)["session"].(string)
-		return sess
+		return entries[0].Session
 	}
 
 	c.send(map[string]any{

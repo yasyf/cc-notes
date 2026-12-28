@@ -164,7 +164,7 @@ MCP_READ_TOOLS = frozenset(
         "plan_list", "plan_show", "plan_search",
         "ledger_list", "ledger_show", "ledger_search", "ledger_row_list",
         "papercut_list",
-        "status", "blame", "history", "relevant", "attachment_get", "attachment_path", "sync",
+        "status", "blame", "history", "relevant", "search", "show", "attachment_get", "attachment_path", "sync",
     }
 )
 

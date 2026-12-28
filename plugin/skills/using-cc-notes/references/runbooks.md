@@ -92,13 +92,8 @@ content is `task validate`, behind its own confirmation gate.
 
 ## Where runbooks surface
 
-- `cc-notes show <prefix>` and `cc-notes history <id>` resolve runbooks like every kind.
-- The MCP server exposes the authoring-and-execution loop as tools: `runbook_add`,
-  `runbook_list`, `runbook_show`, `runbook_step_add`, `runbook_run_start`,
-  `runbook_run_done`, `runbook_run_skip`, `runbook_run_fail`, `runbook_run_finish`.
-  Definition micro-editing (`step rm`/`edit`/`move`, `edit`, `archive`) stays on the CLI.
-- Runbook definitions are readable through `cc-notes runbook show`; edits go through the
-  dedicated runbook CLI commands.
+- `cc-notes show <prefix>` (and MCP `show`, `search`, `relevant`) and `cc-notes history <id>` resolve runbooks like every kind.
+- Authoring and executing runbooks (`runbook add`, `list`, `show`, `step *`, `run *`, `edit`, `archive`) go through the `ccn runbook` CLI.
 - `cc-notes viz` draws runbooks on the timeline with run-start and run-finish markers.
 
 The full flag tables live in [cli-reference.md](cli-reference.md); the JSON shapes are
