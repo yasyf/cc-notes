@@ -786,23 +786,12 @@ def parse_answers(out: str | None) -> list[dict[str, Any]]:
     return [a for a in parse_tasks(out) if isinstance(a.get("id"), str) and a["id"]]
 
 
-def _parse_answer(raw: str | None, answer_id: str) -> dict[str, Any] | None:
-    if not raw or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) and parsed.get("id") == answer_id else None
-
-
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
-    if not ids:
-        return []
     rows: dict[str, dict[str, Any] | None] = {}
 
     def fetch(answer_id: str) -> dict[str, Any] | None:
-        return _parse_answer(run_cc_notes(evt, "answer", "show", answer_id, "--json"), answer_id)
+        row = parse_status(run_cc_notes(evt, "answer", "show", answer_id, "--json"))
+        return row if isinstance(row.get("id"), str) and row["id"] else None
 
     frontier = list(dict.fromkeys(ids))
     while frontier:
@@ -813,15 +802,15 @@ def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
                 futures = {aid: pool.submit(contextvars.copy_context().run, fetch, aid) for aid in frontier}
                 for aid, future in futures.items():
                     rows[aid] = future.result()
-        next_ids: list[str] = []
-        for aid in frontier:
-            row = rows[aid]
-            if row is None or row.get("deleted"):
-                continue
-            for nxt in row.get("live_head") or row.get("superseded_by") or ():
-                if isinstance(nxt, str) and nxt and nxt not in rows:
-                    next_ids.append(nxt)
-        frontier = list(dict.fromkeys(next_ids))
+        frontier = list(
+            dict.fromkeys(
+                nxt
+                for aid in frontier
+                if (row := rows[aid]) and not row.get("deleted")
+                for nxt in (row.get("live_head") or row.get("superseded_by") or ())
+                if isinstance(nxt, str) and nxt and nxt not in rows
+            )
+        )
 
     def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
         if answer_id in visited or (row := rows.get(answer_id)) is None or row.get("deleted"):

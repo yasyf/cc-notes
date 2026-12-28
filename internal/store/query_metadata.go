@@ -11,7 +11,7 @@ import (
 
 func queryMetadataVersion(kind model.Kind) int {
 	if kind == model.KindAnswer {
-		return 11
+		return 12
 	}
 	return 8
 }

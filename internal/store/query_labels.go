@@ -117,31 +117,22 @@ func indexedFilteredList[T model.Snapshot](ctx context.Context, s *Store, kind m
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var item rankedTip
-			var rowLabels []string
-			var rowAnchors []model.Anchor
-			var drop bool
 			if useAnswerMatch {
 				row, err := decodeAnswerMatchRow(tx, source, data)
-				if err != nil {
+				if err != nil || (row.Deleted && !opts.IncludeDeleted) || (row.Superseded && !opts.IncludeSuperseded) ||
+					slices.ContainsFunc(uniqLabels, func(l string) bool { return !slices.Contains(row.Labels, l) }) {
 					return err
 				}
-				item, rowLabels = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels
-				drop = (row.Deleted && !opts.IncludeDeleted) || (row.Superseded && !opts.IncludeSuperseded)
-			} else {
-				row, err := decodeStatusMetadata(tx, source, data)
-				if err != nil {
-					return err
-				}
-				item, rowLabels, rowAnchors = rankedTip{row.ID, row.Tip, row.UpdatedAt}, row.Labels, row.Anchors
-				drop = (row.Deleted && !opts.IncludeDeleted) || (len(row.SupersededBy) > 0 && !opts.IncludeSuperseded)
-			}
-			if drop ||
-				slices.ContainsFunc(uniqLabels, func(l string) bool { return !slices.Contains(rowLabels, l) }) ||
-				slices.ContainsFunc(uniqAnchors, func(a model.Anchor) bool { return !slices.Contains(rowAnchors, a) }) {
+				ranked = append(ranked, rankedTip{row.ID, row.Tip, row.UpdatedAt})
 				return nil
 			}
-			ranked = append(ranked, item)
+			row, err := decodeStatusMetadata(tx, source, data)
+			if err != nil || (row.Deleted && !opts.IncludeDeleted) || (len(row.SupersededBy) > 0 && !opts.IncludeSuperseded) ||
+				slices.ContainsFunc(uniqLabels, func(l string) bool { return !slices.Contains(row.Labels, l) }) ||
+				slices.ContainsFunc(uniqAnchors, func(a model.Anchor) bool { return !slices.Contains(row.Anchors, a) }) {
+				return err
+			}
+			ranked = append(ranked, rankedTip{row.ID, row.Tip, row.UpdatedAt})
 			return nil
 		}
 		var err error
