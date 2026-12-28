@@ -1,8 +1,8 @@
 # Answers: the user's reply kept with its question
 
-An answer records a user's reply to an `AskUserQuestion` or Cursor `AskQuestion` question. With the cc-notes
+An answer records a user's reply to an interactive user question. With the cc-notes
 capt-hook pack enabled, `record_user_answers` captures it automatically: a background
-`PostToolUse` hook on `AskUserQuestion` / `AskQuestion`, with no fire cap, whose acknowledgement floats on
+hook on user-question tool calls, with no fire cap, whose acknowledgement floats on
 the next event rather than holding the tool result. Durable answers carry the user's choices into
 later sessions so the next agent can follow them without asking the same question again.
 
@@ -49,8 +49,8 @@ migration procedure that follows from it.
 
 ## The flow
 
-Agents rarely call `answer_add` by hand. `record_user_answers` handles replies through
-`AskUserQuestion`. When a user gives a durable answer in plain chat that should bind future
+Agents rarely call `answer_add` by hand. `record_user_answers` handles replies from
+interactive question tools. When a user gives a durable answer in plain chat that should bind future
 sessions in the same way, call `answer_add`. Keep the question verbatim, put the user's
 reply on the first body line, and supply the scope and anchors.
 
@@ -61,7 +61,7 @@ $ cc-notes answer add --json --label scope:durable --branch main --path internal
 ```
 
 The JSON response includes the answer's `id`. With the Model Context Protocol (MCP) server
-active, call `mcp__plugin_cc-notes_cc-notes__answer_add` with the same fields:
+active, call `answer_add` on the `cc-notes` server with the same fields:
 
 ```json
 {
@@ -144,8 +144,7 @@ The CLI and MCP verbs follow the doc equivalents, without `when`:
 | `answer review` | — (CLI-only) | Find records needing attention |
 | `answer rm ID` | — (CLI-only) | Tombstone a record |
 
-Prefix CLI forms with `cc-notes`; each accepts `--json`. The four read/add MCP tools surface under
-`mcp__plugin_cc-notes_cc-notes__answer_*`. `answer_list` takes `limit` for the CLI's `--limit`.
+Prefix CLI forms with `cc-notes`; each accepts `--json`. The four read/add MCP tools are the `answer_*` tools. `answer_list` takes `limit` for the CLI's `--limit`.
 
 ## Sharp edges
 
@@ -155,7 +154,7 @@ Prefix CLI forms with `cc-notes`; each accepts `--json`. The four read/add MCP t
 - `--limit N` keeps the N most recently updated matches on `note list` and `doc list` too.
 - `scope:ephemeral` and expiration are different: one scopes the user's choice, the other
   flags an answer that no longer holds. Expiration alone does not remove a record from lists.
-- Recording the reply by hand after `AskUserQuestion` duplicates the hook's work. Reserve
+- Recording the reply by hand after an interactive question tool duplicates the hook's work. Reserve
   manual adds for durable answers given in plain chat.
 
 The shared flags live under the doc commands in [cli-reference.md](cli-reference.md).

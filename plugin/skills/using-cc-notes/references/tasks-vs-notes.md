@@ -67,14 +67,14 @@ buffer above for a long body, `--body -` for a short one, and `--attach <file>` 
 **An approved plan about to fan out into tasks.** `cc-notes plan`, then tasks pointing at it. The plan text a human signed off on is neither a fact (note) nor guidance kept fresh (doc) — it is the approved approach, and the record must hold it word for word while typed status tracks what became of it. Record it at approval, link the work, and close it on what actually happened:
 
 ```console
-$ cc-notes plan add "Fix monorepo read performance" --body-file plan.md --approved --path internal/gitobj
-8d2ed23	approved	Fix monorepo read performance
+$ cc-notes plan add "Fix large-repo read performance" --body-file plan.md --approved --path internal/gitobj
+8d2ed23	approved	Fix large-repo read performance
 $ cc-notes task add "Memoize ancestor checks" --plan 8d2ed23 --criterion "status under 2.5s" --backlog
 9a31718	open	P2	-	Memoize ancestor checks
 $ cc-notes plan start 8d2ed23
-8d2ed23	executing	Fix monorepo read performance
-$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on the monorepo"
-8d2ed23	done	Fix monorepo read performance
+8d2ed23	executing	Fix large-repo read performance
+$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on a large repo"
+8d2ed23	done	Fix large-repo read performance
 ```
 
 `plan show` then reads the whole arc back — the approved text, the tasks that executed it, and the outcome. A revision re-approved before work starts is edited into that same plan; a genuine replan once execution has started is its own plan, linked with `plan supersede`. A repeatable procedure you will run again is a runbook, not a plan.
@@ -112,7 +112,7 @@ $ cc-notes task start 3f9a1c2
 3f9a1c2	in_progress	P1	ada <ada@example.com>	Login retries ignore the backoff ceiling
 ```
 
-Now `TaskCreate` the in-session steps (reproduce, patch, test) as private todos. When the fix lands, `cc-notes task done 3f9a1c2` closes the durable record and anchors your HEAD commit onto it; the native todos vanish with the session.
+Track the in-session steps (reproduce, patch, test) privately in your session. When the fix lands, `cc-notes task done 3f9a1c2` closes the durable record and anchors your HEAD commit onto it; the transient steps vanish with the session.
 
 **A multi-agent feature with dependencies.** `cc-notes task --backlog`, with `dep` for ordering. The tasks are durable and shared, so several agents draw ready work from one backlog; the dependency keeps the schema migration ahead of the code that reads it.
 

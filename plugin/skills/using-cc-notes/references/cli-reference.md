@@ -21,7 +21,7 @@ block below gives the summary and the full record separately.
 
 Each command block opens with a machine-readable `MCP:` line — the MCP tool that carries the
 command, with the tool's property names in parentheses, or `MCP: —` plus the reason a command is
-CLI-only. Where the cc-notes MCP server is live (the Claude Code plugin launches it), call the
+CLI-only. Where the cc-notes MCP server is live (an installed plugin launches it), call the
 tool instead of shelling out: a tool result is the command's `--json`, and the properties map
 one-to-one onto the flags documented below.
 
@@ -744,8 +744,8 @@ the 18 high-frequency agent tools (`status`, `relevant`, `search`, `show`, `note
 command stays reachable through the `ccn` / `cc-notes` CLI (`ccn --help`). Every command block in
 this reference marks its tool on the `MCP:` line or `— (CLI-only)`. Each tool drives the CLI
 in-process, so a call validates and behaves exactly like the command; the result carries the
-command's `--json` as its primary content block, with any stderr notices as a separate block. The
-Claude Code and Cursor plugins launch this for you (see the README's MCP-server section); run it by
+command's `--json` as its primary content block, with any stderr notices as a separate block. Installed
+host plugins launch this for you (see the README's MCP-server section); run it by
 hand only to drive cc-notes from another MCP client.
 
 | Flag | Default | Meaning |
@@ -753,7 +753,7 @@ hand only to drive cc-notes from another MCP client.
 | `--dir <path>` | `--repo`, else `$CCN_REPO`, else `$CC_NOTES_PROJECT_DIR`, else `$CURSOR_PROJECT_DIR`, else `$CLAUDE_PROJECT_DIR`, else `$PI_PROJECT_DIR`, else cwd | Repository the server operates on |
 
 Every tool also takes an optional `repo` property, the tool form of `--repo`. A server whose
-directory is not inside a repository, as when Claude Code starts a session in `$HOME`, still
+directory is not inside a repository, as when an agent starts a session in `$HOME`, still
 connects: a call that names its repository through `repo` runs against it, and a call that names
 none returns the repository open error.
 
@@ -2277,8 +2277,8 @@ record is returned with a warning.
 | `--json` | off | Emit JSON |
 
 ```console
-$ cc-notes plan add "Fix monorepo read performance" --body-file plan.md --path internal/gitobj --label perf
-8d2ed23	draft	Fix monorepo read performance
+$ cc-notes plan add "Fix large-repo read performance" --body-file plan.md --path internal/gitobj --label perf
+8d2ed23	draft	Fix large-repo read performance
 ```
 
 ### `cc-notes plan list`
@@ -2312,7 +2312,7 @@ roll-up), then the recorded text verbatim, then the outcome block.
 $ cc-notes plan show 8d2ed23
 id: 8d2ed23de71b3373fe7e9927a3146dacb4ff7334
 status: executing
-title: Fix monorepo read performance
+title: Fix large-repo read performance
 labels: perf
 commits: -
 paths: internal/gitobj
@@ -2328,7 +2328,7 @@ closed_by: -
 tasks: 9a31718
 
 ## Context
-status takes 19.8s in the monorepo.
+status takes 19.8s in a large repo.
 
 ## Approach
 1. Memoize ancestor checks in gitobj.
@@ -2376,9 +2376,9 @@ stamps. Each is legal from exactly the statuses named above; anything else is a 
 
 ```console
 $ cc-notes plan approve 8d2ed23
-8d2ed23	approved	Fix monorepo read performance
+8d2ed23	approved	Fix large-repo read performance
 $ cc-notes plan start 8d2ed23
-8d2ed23	executing	Fix monorepo read performance
+8d2ed23	executing	Fix large-repo read performance
 $ cc-notes plan start 8d2ed23
 conflict: illegal status transition: 8d2ed23 cannot go executing→executing
 ```
@@ -2398,8 +2398,8 @@ executing the plan actually produced, written in the same commit as the status f
 | `--json` | off | Emit JSON |
 
 ```console
-$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on the monorepo"
-8d2ed23	done	Fix monorepo read performance
+$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on a large repo"
+8d2ed23	done	Fix large-repo read performance
 ```
 
 ### `cc-notes plan comment ID [BODY]`

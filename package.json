@@ -1,0 +1,7 @@
+{
+  "name": "cc-notes",
+  "keywords": ["pi-package"],
+  "pi": {
+    "skills": ["./plugin/skills"]
+  }
+}

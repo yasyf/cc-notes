@@ -4,7 +4,7 @@ When the cc-notes capt-hook pack is enabled (installed via `cc-notes init` or `c
 
 ## Answers (automatic capture and recall)
 
-- `record_user_answers` captures replies after every `AskUserQuestion` or Cursor `AskQuestion` in the background; `float_deferred_notices` acknowledges capture on the next event.
+- `record_user_answers` captures replies after every interactive question tool call in the background; `float_deferred_notices` acknowledges capture on the next event.
 - Prompt-time surfacing draws from two sets: live `scope:durable` answers anchored to the current branch (skipped on trunk, whose newest answers are unrelated to the current session) and answers ranked by `cc-notes answer match` for the prompt.
 - On the first prompt, `float_session_answers` surfaces up to 8 recent live durable answers for the branch plus one matched answer judged relevant by a small classifier. Prompts that mostly repeat another session's first prompt (such as a launch template) skip matched answers.
 - On subsequent prompts, `stage_prompt_answers` picks one unseen answer in the background that the prompt clearly bears on or would violate, and `float_prompt_answers` injects that staged pick on the next prompt without a model call.
@@ -44,4 +44,4 @@ After a compaction, `SessionStart` (or the next prompt, on a harness that skips 
 - **In-force owner orders** picked from the transcript, then **unsourced restrictions** from the summary to verify against the records.
 - **Touched records**: one line per cc-notes entity the session created, edited or showed. Re-open one with `show`.
 
-The whole restore fits into at most two 6,000-byte parts (Claude Code shows only a 2 KB preview of hook context over 10,000 characters, so a second part arrives with the next prompt or tool call). Open commitments keep priority over answers, picked orders, and touched records; any truncated section ends with a `+N more` line naming `ccn ledger show <id>` or `ccn answer search <query>`. A new compaction replaces any undelivered parts left queued from an earlier compaction instead of appending.
+The whole restore fits into at most two 6,000-byte parts (some hosts show only a 2 KB preview of hook context over 10,000 characters, so a second part arrives with the next prompt or tool call). Open commitments keep priority over answers, picked orders, and touched records; any truncated section ends with a `+N more` line naming `ccn ledger show <id>` or `ccn answer search <query>`. A new compaction replaces any undelivered parts left queued from an earlier compaction instead of appending.
