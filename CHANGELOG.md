@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **The bundled skills load a short entry and read the rest on demand.** `using-cc-notes` drops from 10,078 to 5,340 bytes and `papercut-triage` from 7,038 to 4,161 bytes, so a compaction that restores a used skill brings back less. The MCP result rules, the record-kind table and the daily workflow move word for word into `using-cc-notes/references/` (`mcp-tools.md`, `record-kinds.md`, `daily-workflow.md`); the row shape, re-run rules, self-check and worked example move into `papercut-triage/references/`. Each entry's table says which reference to read at which step.
+
 ### Removed
 
 - **The cc-notes capt-hook pack no longer tracks written markdown files across compaction.** `record_written_notes`, `backfill_written_notes`, `WrittenNotes`, and the written-notes compaction restore section are removed; tracking the documents a session writes moved to ccx's capt-hook pack. The cc-notes restore keeps commitments, recorded owner answers, picked owner orders, unsourced summary restrictions, and touched cc-notes records.
