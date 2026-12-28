@@ -179,15 +179,24 @@ func (c *Client) statusFromSnapshots(ctx context.Context, branch model.Branch, n
 		return StatusReport{}, err
 	}
 	judge := memoAncestry(c.judgeVia(c.s.Git.ResolveCommit))
-	noteReviews, err := reviewDocuments(ctx, c, noteSet, head, staleAfter, judge, freshFromNote, func(_ model.Note, v Verdict) Verdict { return v })
+	noteReviews, err := reviewDocuments(
+		ctx, c, noteSet, head, staleAfter, judge, freshFromNote,
+		func(_ model.Note, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	docReviews, err := reviewDocuments(ctx, c, docSet, head, staleAfter, judge, freshFromDoc, func(_ model.Doc, v Verdict) Verdict { return v })
+	docReviews, err := reviewDocuments(
+		ctx, c, docSet, head, staleAfter, judge, freshFromDoc,
+		func(_ model.Doc, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	answerReviews, err := reviewDocuments(ctx, c, answerSet, head, staleAfter, judge, freshFromAnswer, func(_ model.Answer, v Verdict) Verdict { return v })
+	answerReviews, err := reviewDocuments(
+		ctx, c, answerSet, head, staleAfter, judge, freshFromAnswer,
+		func(_ model.Answer, v Verdict) Verdict { return v },
+	)
 	if err != nil {
 		return StatusReport{}, err
 	}
