@@ -38,6 +38,7 @@ from .common import (
     CC_NOTES_EXECUTABLES,
     COMPACT_DIGEST_BUDGET,
     LLM_INPUT_CAP,
+    RULING_WORDS_CAP,
     SECRET_RE,
     SessionAnswers,
     agent_key,
@@ -50,6 +51,7 @@ from .common import (
     extract_owner_text,
     first_user_prompt_index,
     fit_lines,
+    flat_clip,
     ids_match,
     is_single_command,
     keep_session_answers,
@@ -850,9 +852,22 @@ def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> 
 
 
 def _owner_answer_line(answer: dict[str, Any]) -> str:
-    line = ruling_line(answer, words_cap=None)
-    notes = " ".join(answer_notes(answer).split())
+    line = ruling_line(answer)
+    notes = flat_clip(answer_notes(answer), RULING_WORDS_CAP)
     return f"{line} (Notes: {notes})" if notes else line
+
+
+def _owner_answer_more(hidden: int) -> str:
+    return f"+{hidden} more, `ccn answer show <id>`"
+
+
+def _owner_answer_section(answers: Sequence[dict[str, Any]]) -> list[str]:
+    lines = [_owner_answer_line(a) for a in answers]
+    if len(fit_lines(lines, RESTORE_PART_BUDGET)) == len(lines):
+        return lines
+    reserved = utf8_len(_owner_answer_more(len(lines))) + 1
+    kept = fit_lines(lines, RESTORE_PART_BUDGET - reserved)
+    return [*kept, _owner_answer_more(len(lines) - len(kept))]
 
 
 def _recorded_owner_answers(evt: BaseHookEvent, agent: str) -> list[dict[str, Any]]:
@@ -942,7 +957,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
         sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
     if include_full and recorded_owners:
-        sections.append([_owner_answer_line(a) for a in recorded_owners])
+        sections.append(_owner_answer_section(recorded_owners))
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
         sections.append(order_lines)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
@@ -1095,6 +1110,18 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
         Input(prompt="continue", decide={"error": AssertionError("UserPromptSubmit restore must not decide")}): Allow(),
         Input(
             prompt="continue",
+            env={"CAPT_HOOK_PROVIDER": "claude"},
+            state=[PendingCompactRestore(entities=["main"])],
+            commands={"cc-notes ledger list": "[]"},
+        ): Allow(),
+        Input(
+            prompt="continue",
+            env={"CAPT_HOOK_PROVIDER": "pi"},
+            state=[PendingCompactRestore(entities=["main"])],
+            commands={"cc-notes ledger list": "[]"},
+        ): Warn(pattern=r"Record a commitment: ccn ledger row set --session "),
+        Input(
+            prompt="continue",
             decide={"error": AssertionError("UserPromptSubmit restore must not decide")},
             state=[
                 PendingCompactRestore(
@@ -1112,7 +1139,14 @@ def restore_after_compact(evt: SessionStartEvent) -> HookResult | None:
     },
 )
 def restore_after_precompact(evt: UserPromptSubmitEvent) -> HookResult | None:
-    if PendingCompactEntities().check(evt):
+    agent = agent_key(evt)
+    pending = evt.ctx.s.load(PendingCompactRestore)
+    if agent in pending.entities:
+        if reqenv.provider() == "claude":
+            return None
+        return _restore_entities_digest(evt, from_session_start=False)
+    orders = pending.owner_orders.get(agent)
+    if orders is not None and orders.pending:
         return _restore_entities_digest(evt, from_session_start=False)
     return _next_restore_part(evt)
 

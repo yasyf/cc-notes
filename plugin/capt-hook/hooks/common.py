@@ -750,14 +750,13 @@ def answer_line(answer: dict[str, Any]) -> str:
     return f"{short_id(answer.get('id', ''))} {answer_question(answer)} → {answer_text(answer)}"
 
 
-def ruling_line(answer: dict[str, Any], words_cap: int | None = RULING_WORDS_CAP) -> str:
+def ruling_line(answer: dict[str, Any]) -> str:
     body = answer.get("body", "")
     said = next((line.removeprefix("Time: ") for line in body.split("\n") if line.startswith("Time: ")), None)
     updated = answer.get("updated_at")
     when = said or (f"{datetime.fromisoformat(updated).astimezone(PACIFIC):%Y-%m-%d %H:%M %Z}" if updated else "")
     asked = "" if said is not None or "source:chat" in answer.get("tags", []) else f"{flat_clip(answer_question(answer), RULING_QUESTION_CAP)} → "
-    words = " ".join(answer_text(answer).split()) if words_cap is None else flat_clip(answer_text(answer), words_cap)
-    return f"{short_id(answer['id'])}{f' {when}' if when else ''} {asked}{words}"
+    return f"{short_id(answer['id'])}{f' {when}' if when else ''} {asked}{flat_clip(answer_text(answer), RULING_WORDS_CAP)}"
 
 
 def render_answer_line(entry: dict[str, Any]) -> str:
