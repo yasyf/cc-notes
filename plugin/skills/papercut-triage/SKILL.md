@@ -74,78 +74,11 @@ still rows, because the count is what crosses the threshold later.
 
 **6. Re-run.** The rules are in § Re-running.
 
-## Row shape
+## References
 
-| field | holds |
-|---|---|
-| `cluster` | the cluster's title in ordinary words |
-| `count` | member count |
-| `indices` | member indices, comma-separated, ascending |
-| `newest` | `ts` of the newest member, as `YYYY-MM-DD` |
-| `state` | `open`, `triaged`, `fixed` or `stale` |
-| `root_cause` | one sentence: the thing that would close every member |
-| `disposition` | `task <id>`, `doc <file>:<line>`, or empty |
-| `evidence` | the `papercut show` call reading the clearest member |
-
-Two kinds of row live in one ledger, distinguished by key prefix.
-`cluster:<slug>` is a cluster. `entry:<index>` is a single papercut whose
-disposition is its own, which is how one entry gets marked without a cluster
-around it.
-
-## Re-running
-
-The row key is the cluster slug, so a second run updates a cluster already in the
-ledger instead of appending it. Slugs drift between runs, though, and a run that
-renames a cluster opens a second row for it. Before minting a new slug, read the
-existing rows and compare index sets: a new cluster sharing half or more of its
-indices with an existing row **is** that row, and takes its key. Mint a slug only
-when nothing overlaps.
-
-A refresh writes `count`, `indices` and `newest` and nothing else.
-`ledger_row_set` leaves fields the call omits standing, so `state`, `disposition`
-and `root_cause` survive untouched; `replace` drops them and discards the triage.
-A refresh that finds a cluster's count unchanged still rewrites the row, which is
-free.
-
-## Self-check
-
-A clustering run has no answer key, so it has to falsify itself. Two tests do
-that, and both run before the ledger is reported.
-
-**The clusters partition the journal.** Sum the member counts, subtract one for
-each entry deliberately placed in two clusters under step 2's overlap rule, and
-the result equals the journal's entry count. A shortfall means entries were
-dropped — usually the unclusterable singletons, which are rows too, one member
-each. An excess the overlap list does not account for means an entry was filed
-twice on a hunch, not because its text reports two independent failures. Report
-both numbers, not the verdict alone.
-
-**Every row the previous ledger held is still accounted for.** Read the prior
-rows before writing any. For each one, name where it went this run: the same key,
-a key it merged into under § Re-running's index-set rule, or a state that retired
-it. A row that stopped appearing is a clustering bug — the entries behind it did
-not go anywhere.
-
-A cluster this run found that the previous one missed is expected; the journal
-grows. Report the new ones.
-
-## Worked example: an entry that was already fixed
-
-The shape recurs often enough to check for first. To illustrate: a papercut says
-some skill's reference file documents a subsystem the repo has since migrated
-away from. The doc was rewritten days after the complaint was filed, and a later
-papercut records the re-read that proves it — grepping the skill's directory for
-the old subsystem's names returns nothing.
-
-So the first entry needed no action from the day after it was filed, and the
-second exists only because there was nowhere to say so. In the ledger that is one
-row, not a cluster:
-
-```sh
-cc-notes ledger row set <ledger-id> --key entry:<n> \
-  --field state=stale \
-  --field disposition="none - superseded by papercut idx <m>, which verified the fix"
-```
-
-Check for this before routing any cluster. An entry naming a file settles in one
-read.
+| When | Read |
+|------|------|
+| Step 3, writing any row: field meanings and the `cluster:` / `entry:` key prefixes (§ Row shape) | [references/row-shape.md](references/row-shape.md) |
+| Step 3 when the ledger already holds rows, and step 6 (§ Re-running) | [references/re-running.md](references/re-running.md) |
+| Step 5, before reporting any run (§ Self-check) | [references/self-check.md](references/self-check.md) |
+| Step 4, before routing any cluster: checking for an entry that was already fixed | [references/worked-example.md](references/worked-example.md) |
