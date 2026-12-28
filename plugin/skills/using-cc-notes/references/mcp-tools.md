@@ -21,11 +21,8 @@ The full surface — docs, investigations, runbooks, sprints, projects, sync, re
 - **Properties:** Anchored kinds take `commits`, `paths`, `dirs`, `branches` on
   add; `--label` is `labels`. Pass long text inline in `body` (literal `"-"` is
   rejected over MCP).
-- **CLI-only commands:** Every other operation — docs, investigations,
-  runbooks, sprints, projects, edits, lifecycle transitions, deletes, `sync`,
-  `reconcile`, `blame`, `history`, attachments, machine/repo setup (`package
-  install`, `service install`/`uninstall`, `init`, `storage bind`,
+- **CLI-only commands:** Deletes, machine/repo setup (`package install`,
+  `service install`/`uninstall`, `init`, `storage bind`,
   `skills`/`hooks`/`workflows install`), `gc`, `compact`, `viz`, `version`, and
-  `--checkout`/`--apply` buffer edits — stays on the `ccn` / `cc-notes` CLI.
-  Use `-R`/`--repo PATH` (or `$CCN_REPO`) on the CLI to target another repo
-  from any cwd.
+  `--checkout`/`--apply` buffer edits also stay on the `ccn` / `cc-notes` CLI.
+  Use `-R`/`--repo PATH` (or `$CCN_REPO`) to target another repo from any cwd.
