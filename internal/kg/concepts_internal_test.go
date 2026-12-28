@@ -70,7 +70,7 @@ func TestDiscriminatingDropsSingletonsAndHubs(t *testing.T) {
 		id := NodeID("note:" + string(rune('a'+i%26)) + string(rune('a'+i/26)))
 		terms := []string{"cc-notes"}
 		if i < 10 {
-			terms = append(terms, "sandsql")
+			terms = append(terms, "postgres")
 		}
 		if i == 0 {
 			terms = append(terms, "mentioned-once")
@@ -84,7 +84,7 @@ func TestDiscriminatingDropsSingletonsAndHubs(t *testing.T) {
 	if _, ok := df["mentioned-once"]; ok {
 		t.Error("kept a singleton, which can create no edge")
 	}
-	if got := df["sandsql"]; got != 10 {
-		t.Errorf("sandsql df = %d, want 10", got)
+	if got := df["postgres"]; got != 10 {
+		t.Errorf("postgres df = %d, want 10", got)
 	}
 }

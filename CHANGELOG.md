@@ -135,7 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still shortens either wait.
 - **A read in a fresh clone answers at once.** With no managed authority, a
   read takes entity tips from the Git refs and folds only what it reads,
-  instead of waiting for the import of every record. On a Sprite holding the monorepo's 18,782 refs, the first
+  instead of waiting for the import of every record. On a thin worker holding a large repository's 18,782 refs, the first
   `answer search` took 4.6 s instead of 158 s, and `plan show` 2.3 s, both
   byte-identical to the output after the import. Writes still wait for the
   import, which now folds its records on eight readers: 49.5 s instead of 158 s.
@@ -197,7 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reindex` rebuilds an existing authority, reads answer from that authority, so
   `list` never names a record `show` cannot load.
 - **`--commit` anchors a full sha this clone has not fetched.** A shallow clone,
-  such as a Sprite's, lacks a PR head it never fetched, so `note add --commit
+  such as a thin worker's, lacks a PR head it never fetched, so `note add --commit
   <sha>` refused with "no commit". A full sha the clone lacks is now fetched
   from the derived remote first, and only a sha the remote lacks too is
   refused. An abbreviated sha or a revision still has to name a local commit.
@@ -237,7 +237,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writes came from short-lived connections whose passive auto-checkpoint
   always raced a concurrent reader, and read-only connections cannot
   checkpoint, so in a clone with many live MCP servers the log never reset:
-  one monorepo store reached a 12 GB log beside a 4.7 GB database, and every
+  one large-repo store reached a 12 GB log beside a 4.7 GB database, and every
   `doc list` took over a minute. A write that leaves the log at 64 MiB or
   more now waits up to five seconds for older readers and truncates it, and
   `journal_size_limit` caps what a reset leaves behind. Reindexing also
@@ -600,7 +600,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A repeated `relevant` answers from a cache.** The surface hooks run
   `relevant` on every `Read` and every `Edit`. The result is cached per
   worktree, target, filter, and output shape under `.git/cc-notes/relevant-v1`.
-  On the monorepo, a repeated call drops from 2.1–2.5s to 0.07–0.09s.
+  On a large repository, a repeated call drops from 2.1–2.5s to 0.07–0.09s.
 
   The key covers every input. It includes the binary, `HEAD`, and the commit
   a `--base` revision resolves to. It also covers every symbolic ref's target,

@@ -270,7 +270,7 @@ func TestPlanTasksInvertsTaskPointers(t *testing.T) {
 func TestPlansFilterAndSearch(t *testing.T) {
 	c, _ := newClient(t)
 	ctx := t.Context()
-	perf := mustPlan(t, c, notes.PlanSpec{Title: "monorepo read performance", Body: "walk the pack once", Labels: []string{"perf"}})
+	perf := mustPlan(t, c, notes.PlanSpec{Title: "large-repo read performance", Body: "walk the pack once", Labels: []string{"perf"}})
 	kind := mustPlan(t, c, notes.PlanSpec{Title: "the plan kind", Body: "a ninth entity kind", Status: model.PlanApproved})
 
 	all, err := c.Plans(ctx, notes.PlanFilter{})

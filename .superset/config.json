@@ -4,9 +4,7 @@
     "echo 'DEBUG=1' >> .env",
     "direnv allow",
     "go build ./...",
-    "jj git init --git-repo .",
-    "jj config set --user user.name \"Yasyf Mohamedali\"",
-    "jj config set --user user.email \"yasyfm@gmail.com\""
+    "jj git init --git-repo ."
   ],
   "teardown": [],
   "run": []

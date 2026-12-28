@@ -10,11 +10,7 @@ import (
 // dynamic program, no pruning, and no shared code with this package.
 const tol = 5e-10
 
-// monorepoMarginal is the graph lane's per-question NDCG marginal over the
-// lexical lane on the monorepo question set, 2026-07-29: twelve questions
-// moved, twenty-three did not. It is the vector the kill test turned on, and
-// the one where the three tests disagree most.
-func monorepoMarginal() []float64 {
+func graphMarginal() []float64 {
 	return append([]float64{0.148, 0.021, 0.631, 0.118, -0.261, -0.080, -0.018, 0.259, -0.043, 0.333, 0.080, 0.327},
 		make([]float64, 23)...)
 }
@@ -28,8 +24,8 @@ func TestSignFlipWeightedMatchesExhaustiveEnumeration(t *testing.T) {
 		method  Method
 	}{
 		{
-			name:   "the monorepo graph marginal",
-			values: monorepoMarginal(),
+			name:   "the graph lane marginal",
+			values: graphMarginal(),
 			want:   0.0849609375,
 			method: Exact,
 		},
@@ -124,7 +120,7 @@ func TestWilcoxonTestMatchesExhaustiveEnumeration(t *testing.T) {
 		values []float64
 		want   float64
 	}{
-		{"the monorepo graph marginal", monorepoMarginal(), 0.0961914062},
+		{"the graph lane marginal", graphMarginal(), 0.0961914062},
 		{"five large wins against four negligible losses", append(append([]float64{0.5, 0.5, 0.5, 0.5, 0.5}, -0.001, -0.001, -0.001, -0.001), make([]float64, 10)...), 0.16015625},
 		{"tied magnitudes share a midrank", []float64{0.2, 0.2, 0.2, -0.1, 0.05}, 0.1875},
 		{"tied magnitudes on both signs", []float64{0.2, -0.2, 0.2, 0.1, -0.05, 0}, 0.625},
@@ -148,7 +144,7 @@ func TestSignTest(t *testing.T) {
 	}{
 		{"nothing moved", 0, 0, 1},
 		{"one win", 1, 0, 1},
-		{"the monorepo graph marginal", 8, 4, 0.3876953125},
+		{"the graph lane marginal", 8, 4, 0.3876953125},
 		{"five wins against four losses", 5, 4, 1},
 		{"six clean wins", 6, 0, 0.03125},
 	}

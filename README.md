@@ -123,13 +123,13 @@ Status moves `open → root_caused → fixed → confirmed`; `exonerate` closes 
 The plan a human signs off on evaporates with the session: the tasks that implement it carry no pointer back, and nobody can later say whether the approach was executed or dropped. A plan holds the approved text verbatim, the tasks point at it, and typed status tracks what became of it:
 
 ```bash
-cc-notes plan add "Fix monorepo read performance" --body-file plan.md --approved --path internal/gitobj
+cc-notes plan add "Fix large-repo read performance" --body-file plan.md --approved --path internal/gitobj
 cc-notes task add "Memoize ancestor checks" --plan 8d2ed23 --criterion "status under 2.5s" --backlog
 cc-notes plan start 8d2ed23
-cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on the monorepo"
+cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on a large repo"
 ```
 
-`plan show` reads the arc back whole — the text as approved, the derived task roll-up, and the outcome. A plan revised and re-approved before work starts is still that plan — the body is last-writer-wins and each earlier draft stays readable through `cc-notes history` — while a genuine replan once execution has started becomes its own plan, linked with `plan supersede`. With the capt-hook pack enabled, exiting Claude Code's plan mode records the approved plan for you and revises it in place on every later round.
+`plan show` reads the arc back whole — the text as approved, the derived task roll-up, and the outcome. A plan revised and re-approved before work starts is still that plan — the body is last-writer-wins and each earlier draft stays readable through `cc-notes history` — while a genuine replan once execution has started becomes its own plan, linked with `plan supersede`. With the capt-hook pack enabled, exiting plan mode records the approved plan for you and revises it in place on every later round.
 
 ---
 

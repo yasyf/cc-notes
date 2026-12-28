@@ -43,8 +43,8 @@ const (
 	// nothing. Measured 2026-07-27, 0.20 is both the loosest cap that still
 	// suppresses a repository's own name (in cc-notes, "cc-notes" df=60 % and
 	// "capt-hook" df=22 % carry 68 % of all concept pair mass) and the
-	// tightest that costs no real signal (in monorepo it suppresses nothing;
-	// 0.15 cuts the genuine topic term "test-sandsql" and 0.04 pair F1).
+	// tightest that costs no real signal (in a large multi-package repository
+	// it suppresses nothing; 0.15 cuts a genuine topic term and 0.04 pair F1).
 	conceptDFCapFraction = 0.20
 )
 

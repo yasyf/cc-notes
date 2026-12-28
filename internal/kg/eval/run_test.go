@@ -143,7 +143,7 @@ func (s sessionRetriever) Retrieve(context.Context, string, int) ([]Result, erro
 // the agent's actual branch and paths.
 func TestRunBuildsEachRetrieverFromItsQuestionsSession(t *testing.T) {
 	questions := []Question{
-		{ID: "seated", Query: "a", Category: "mechanism", Session: Session{Branch: "yasyf/pulumi"}, GoldEntityIDs: []model.EntityID{"g"}},
+		{ID: "seated", Query: "a", Category: "mechanism", Session: Session{Branch: "feature/infra"}, GoldEntityIDs: []model.EntityID{"g"}},
 		{ID: "unseated", Query: "b", Category: "mechanism", GoldEntityIDs: []model.EntityID{"g"}},
 	}
 	seen := map[string]Session{}
@@ -155,7 +155,7 @@ func TestRunBuildsEachRetrieverFromItsQuestionsSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if seen["seated"].Branch != "yasyf/pulumi" || !seen["unseated"].Empty() {
+	if seen["seated"].Branch != "feature/infra" || !seen["unseated"].Empty() {
 		t.Fatalf("Build saw sessions %+v, want the seated question's branch and the unseated question's zero session", seen)
 	}
 	if got := report.Summaries[0].Overall.NDCG.Mean; got != 0.5 {

@@ -681,8 +681,8 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                     "message": {
                         "role": "user",
                         "content": (
-                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-                            '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,"text":"cut GHA usage by 90% and switch to cheaper runners ","thread_card":"gh-billing-1","operator":true}\n'
+                            '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","user":"U0123456789","user_name":"Owner","from_claude":false,"text":"move build jobs onto smaller linux runners ","thread_card":"gh-billing-1","operator":true}\n'
                             "</channel>"
                         ),
                     },
@@ -699,8 +699,8 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                     "message": {
                         "role": "user",
                         "content": (
-                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-                            '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,"text":"did the index fix the query plan?"}\n'
+                            '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0123456789","user":"U0987654321","user_name":"Sam","from_claude":false,"text":"did the index fix the query plan?"}\n'
                             "</channel>"
                         ),
                     },
@@ -712,8 +712,8 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
                     "message": {
                         "role": "user",
                         "content": (
-                            '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-                            '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","user":"","user_name":"B0C58CC0BLY","from_claude":true,"text":"The Mac app cut."}\n'
+                            '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+                            '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0123456789","user":"","user_name":"B0123456789","from_claude":true,"text":"The Mac app cut."}\n'
                             "</channel>"
                         ),
                     },
@@ -1288,7 +1288,7 @@ _OPEN_COMMITMENT_COMMANDS = {
         {
             "rows": [
                 {"key": "dashboard", "fields": {"item": "ship dashboard fix", "owner": "lane-meta", "done": "installed"}},
-                {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                {"key": "db-drive", "fields": {"item": "start storage drive", "status": "owner"}},
                 {"key": "old-task", "fields": {"item": "finished task", "status": "done"}},
             ]
         }
@@ -1299,7 +1299,7 @@ _OWNER_ONLY_COMMANDS = {
     "cc-notes ledger show": json.dumps(
         {
             "rows": [
-                {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                {"key": "db-drive", "fields": {"item": "start storage drive", "status": "owner"}},
                 {"key": "old-task", "fields": {"item": "finished task", "status": "done"}},
                 {"key": "abandoned", "fields": {"item": "dropped task", "status": "dropped"}},
             ]

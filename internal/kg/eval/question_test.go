@@ -113,7 +113,7 @@ func TestLoadQuestions(t *testing.T) {
 // the session-free one.
 func TestDecodeQuestionsReadsSessionContext(t *testing.T) {
 	const set = `{"version":1,"questions":[` +
-		`{"id":"seated","query":"q","session":{"branch":"yasyf/pulumi","paths":[".buildkite/pipeline.yml","svc/cache/warmer.go"]},"gold_entity_ids":["aaaa"]},` +
+		`{"id":"seated","query":"q","session":{"branch":"feature/infra","paths":[".ci/pipeline.yml","svc/cache/warmer.go"]},"gold_entity_ids":["aaaa"]},` +
 		`{"id":"branch only","query":"q","session":{"branch":"dev"},"gold_entity_ids":["aaaa"]},` +
 		`{"id":"unseated","query":"q","gold_entity_ids":["aaaa"]}]}`
 	qs, err := DecodeQuestions([]byte(set))
@@ -121,10 +121,10 @@ func TestDecodeQuestionsReadsSessionContext(t *testing.T) {
 		t.Fatalf("DecodeQuestions: %v", err)
 	}
 	seated := qs.Questions[0].Session
-	if seated.Branch != "yasyf/pulumi" {
-		t.Errorf("Session.Branch = %q, want yasyf/pulumi", seated.Branch)
+	if seated.Branch != "feature/infra" {
+		t.Errorf("Session.Branch = %q, want feature/infra", seated.Branch)
 	}
-	if !slices.Equal(seated.Paths, []string{".buildkite/pipeline.yml", "svc/cache/warmer.go"}) {
+	if !slices.Equal(seated.Paths, []string{".ci/pipeline.yml", "svc/cache/warmer.go"}) {
 		t.Errorf("Session.Paths = %v, want both paths in file order", seated.Paths)
 	}
 	if seated.Empty() || qs.Questions[1].Session.Empty() {

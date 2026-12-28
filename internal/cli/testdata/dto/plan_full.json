@@ -1,6 +1,6 @@
 {
   "id": "plan-full-000000000000000000000000000000",
-  "title": "fix monorepo read performance",
+  "title": "fix large-repo read performance",
   "body": "## Context\nthe plan, verbatim\n",
   "status": "done",
   "outcome": "status 19.8s to 2.1s",

@@ -92,42 +92,42 @@ RETRIEVAL_TEXT_TIMEOUT = 30
 REPLIED_TO_CAP = 1200
 INLINE_REPO_ENV = {"CCN_REPO": "/nonexistent", "CC_NOTES_HOME": "/dev/null"}
 _SLACK_OWNER_DM = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
-    '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
-    '"permalink":"https://poetic-technology.slack.com/archives/D0C4HQWPLCC/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0C4HQWPLCC",'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
+    '"text":"move build jobs onto smaller linux runners ",'
+    '"permalink":"https://example.slack.com/archives/D0123456789/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0123456789",'
     '"thread_card":"gh-billing-1","operator":true}\n'
     "</channel>"
 )
 _SLACK_OTHER_THREAD = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
-    '"ts":"1796752464.167549","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,'
-    '"text":"\\u003c@U05FTPXU8PP\\u003e did the index fix the query plan?",'
-    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0909AD1458"}\n'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0123456789","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"U0987654321","user_name":"Sam","from_claude":false,'
+    '"text":"\\u003c@U0123456789\\u003e did the index fix the query plan?",'
+    '"permalink":"https://example.slack.com/archives/C0123456789/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0123456789"}\n'
     "</channel>"
 )
 _SLACK_FROM_CLAUDE = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
-    '"ts":"1796752464.167549","user":"","user_name":"B0C58CC0BLY","from_claude":true,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0123456789","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"","user_name":"B0123456789","from_claude":true,'
     '"text":"The Mac app cut.","files":[{"id":"F01"}],'
-    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549"}\n'
+    '"permalink":"https://example.slack.com/archives/C0123456789/p1796752464167549"}\n'
     "</channel>"
 )
 _SLACK_THREAD_OWNER_ACTIVE = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
     '"text":"cancel the billing rollout","thread_card":"gh-billing-1","operator":true,'
     '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing"}}\n'
     "</channel>"
 )
 _SLACK_THREAD_OWNER_ENDED = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
     '"text":"hold off until billing drops","thread_card":"gh-billing-1","operator":true,'
     '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing","ended":true}}\n'
     "</channel>"
@@ -628,7 +628,7 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
             decide={"answer": LabelAnswer(choice="ans0001aaaa", probabilities={"ans0001aaaa": 0.95}, confidence=0.95)},
         ): Allow(),
         Input(
-            prompt="cut GHA usage by 90% and switch to cheaper runners",
+            prompt="move build jobs onto smaller linux runners",
             env=INLINE_REPO_ENV,
             state=[PromptAnswerPicks()],
             commands={"cc-notes answer match": _PROMPT_MATCH_ROW, "git rev-parse": ""},
@@ -1687,7 +1687,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                 }
             ],
             decide={"order": BinaryAnswer(p_yes=0.95, confidence=0.95), "durable": BinaryAnswer(p_yes=0.95, confidence=0.95)},
-            llm={"retrieval_text": "CI runners: cut GHA usage by 90% and switch to cheaper runners."},
+            llm={"retrieval_text": "CI runners: move build jobs onto smaller linux runners."},
             commands={
                 "cc-notes answer add --json --label from:owner --label source:chat --label scope:durable --branch feat/x --retrieval-text": '{"id":"slk0001aaaa"}',
                 "git rev-parse": "feat/x\n",
@@ -1765,7 +1765,7 @@ def stage_chat_orders(evt: UserPromptSubmitEvent) -> None:
                     seen_prompt=True,
                     pending=[
                         StagedChatOrder(
-                            text="cut GHA usage by 90% and switch to cheaper runners",
+                            text="move build jobs onto smaller linux runners",
                             at="2026-12-08T22:57:15+00:00",
                             prompt_id="17b957bc-f27f-445c-b635-e396044067f2",
                         )

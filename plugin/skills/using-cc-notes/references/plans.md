@@ -55,12 +55,12 @@ note or doc — the plan stays as the record of what was approved and what happe
 
 Record the plan at the moment it is approved — `--approved` skips the draft gate, and
 `--body-file` carries the text without shell quoting (where the cc-notes capt-hook pack is
-enabled, `ExitPlanMode` records the approved plan for you and revises it in place on every
+enabled, exiting plan mode records the approved plan for you and revises it in place on every
 later round):
 
 ```console
-$ cc-notes plan add "Fix monorepo read performance" --body-file plan.md --approved --path internal/gitobj --label perf
-8d2ed23	approved	Fix monorepo read performance
+$ cc-notes plan add "Fix large-repo read performance" --body-file plan.md --approved --path internal/gitobj --label perf
+8d2ed23	approved	Fix large-repo read performance
 ```
 
 A plan revised and re-approved before work starts is still that plan. Edit the body in place:
@@ -69,13 +69,13 @@ one record stays in flight, and each earlier draft is still readable through
 
 ```console
 $ cc-notes plan edit 8d2ed23 --body - < plan.md
-8d2ed23	approved	Fix monorepo read performance
+8d2ed23	approved	Fix large-repo read performance
 ```
 
 What mints a second plan is a change of work, not a change of text, and the title is the
 signal. Same title, revised text: another draft of one approach, edited in. A changed title
 means a session reused for different work, so that plan gets its own record and no edge joins
-the two — they are unrelated, not successive drafts. The `ExitPlanMode` capture applies
+the two — they are unrelated, not successive drafts. The automatic plan-exit capture applies
 exactly that rule, keying on the plan file and its first heading.
 
 Point the implementing tasks at it, start executing, and close on the outcome:
@@ -84,9 +84,9 @@ Point the implementing tasks at it, start executing, and close on the outcome:
 $ cc-notes task add "Memoize ancestor checks" --plan 8d2ed23 --criterion "status under 2.5s" --backlog
 9a31718	open	P2	-	Memoize ancestor checks
 $ cc-notes plan start 8d2ed23
-8d2ed23	executing	Fix monorepo read performance
-$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on the monorepo"
-8d2ed23	done	Fix monorepo read performance
+8d2ed23	executing	Fix large-repo read performance
+$ cc-notes plan done 8d2ed23 --outcome "status 19.8s -> 2.1s on a large repo"
+8d2ed23	done	Fix large-repo read performance
 ```
 
 `plan show` reads the arc back whole — the header with the lifecycle stamps and the derived
@@ -98,7 +98,7 @@ standing while a new plan takes over:
 
 ```console
 $ cc-notes plan supersede 8d2ed23 --by 357f361
-8d2ed23	done	Fix monorepo read performance
+8d2ed23	done	Fix large-repo read performance
 ```
 
 Supersession is an edge, never a status: the old plan keeps the lifecycle status it closed

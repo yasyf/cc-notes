@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	planTitle    = "fix monorepo read performance"
-	planFileBody = "## Context\ncc-notes is slow in a monorepo.\n\n## Approach\n1. stop reopening the pack\n"
+	planTitle    = "fix large-repo read performance"
+	planFileBody = "## Context\ncc-notes is slow in a large repo.\n\n## Approach\n1. stop reopening the pack\n"
 )
 
 // planFile writes body to a file under t.TempDir() and returns its path, the

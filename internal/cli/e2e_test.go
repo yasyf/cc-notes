@@ -1012,13 +1012,13 @@ type planJSON struct {
 func TestPlanLifecycleViaBinary(t *testing.T) {
 	dir := initRepo(t)
 	commitFile(t, dir, "internal/gitobj/walk.go", "package gitobj\n")
-	body := "## Context\ncc-notes is slow in a monorepo.\n\n## Approach\n1. stop reopening the pack\n"
+	body := "## Context\ncc-notes is slow in a large repo.\n\n## Approach\n1. stop reopening the pack\n"
 	file := filepath.Join(t.TempDir(), "plan.md")
 	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 		t.Fatalf("write plan file: %v", err)
 	}
 
-	ack := mustBin(t, dir, actorA, "plan", "add", "fix monorepo read performance",
+	ack := mustBin(t, dir, actorA, "plan", "add", "fix large-repo read performance",
 		"--body-file", file, "--path", "internal/gitobj/walk.go", "--label", "perf", "--json")
 	plan := showBinJSON[planJSON](t, dir, actorA, ack)
 	if plan.Status != "draft" {
@@ -1029,7 +1029,7 @@ func TestPlanLifecycleViaBinary(t *testing.T) {
 	}
 
 	leanOf := func(status string) string {
-		return plan.ID[:7] + "\t" + status + "\tfix monorepo read performance\n"
+		return plan.ID[:7] + "\t" + status + "\tfix large-repo read performance\n"
 	}
 	if out := mustBin(t, dir, actorA, "plan", "list"); out != leanOf("draft") {
 		t.Fatalf("plan list = %q, want %q", out, leanOf("draft"))
@@ -1057,7 +1057,7 @@ func TestPlanLifecycleViaBinary(t *testing.T) {
 	if out := mustBin(t, dir, actorA, "status"); !strings.Contains(out, "plans: 1 in flight") {
 		t.Fatalf("status = %q, want the in-flight plan counted", out)
 	}
-	if out := mustBin(t, dir, actorA, "search", "monorepo"); !strings.Contains(out, plan.ID[:7]) {
+	if out := mustBin(t, dir, actorA, "search", "large-repo"); !strings.Contains(out, plan.ID[:7]) {
 		t.Fatalf("search = %q, want the plan %s", out, plan.ID[:7])
 	}
 	relevant := mustBin(t, dir, actorA, "relevant", "internal/gitobj/walk.go")

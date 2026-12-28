@@ -195,7 +195,7 @@ func TestAnswerSearchPhrase(t *testing.T) {
 		"--body", "keep it running",
 		"--", "Stop the and for daemon?"))
 	bodyHit := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
-		"--body", "restart com.yasyf.cc-unichat at /Users/yasyf/repos/cc-notes with the and for check",
+		"--body", "restart com.example.worker at /Users/example/repos/cc-notes with the and for check",
 		"--", "Daemon restart policy"))
 	splitOnly := mustJSON[answerSummaryJSON](t, mustRun(t, dir, "answer", "add", "--json",
 		"--body", "keep spend separate from cap",
@@ -219,12 +219,12 @@ func TestAnswerSearchPhrase(t *testing.T) {
 		t.Fatalf("answer search --phrase stop words = %v, want %v", gotStop, want)
 	}
 
-	gotDotted := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "com.yasyf.cc-unichat", "--json")))
+	gotDotted := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "com.example.worker", "--json")))
 	if want := []string{bodyHit.ID}; !slices.Equal(gotDotted, want) {
 		t.Fatalf("answer search --phrase dotted id = %v, want %v", gotDotted, want)
 	}
 
-	gotPath := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "/Users/yasyf/repos/cc-notes", "--json")))
+	gotPath := answerSummaryIDs(mustJSON[[]answerSummaryJSON](t, mustRun(t, dir, "answer", "search", "--phrase", "/Users/example/repos/cc-notes", "--json")))
 	if want := []string{bodyHit.ID}; !slices.Equal(gotPath, want) {
 		t.Fatalf("answer search --phrase path = %v, want %v", gotPath, want)
 	}

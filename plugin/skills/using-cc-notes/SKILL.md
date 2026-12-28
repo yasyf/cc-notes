@@ -15,13 +15,12 @@ cc-notes stores durable agent records as append-only event-log CRDTs on hidden
 invisible in checkouts and diffs. Plain `git push` publishes refs; `cc-notes sync`
 union-merges incoming refs and covers both directions under jj (whose git bridge
 skips `refs/cc-notes/*`). Use cc-notes for anything that outlives this session
-or reaches another agent; keep in-session steps in native todos. Writes sign as
+or reaches another agent; keep transient in-session steps local to the session. Writes sign as
 `CC_NOTES_ACTOR` (`"Name <email>"`), else git `user.name`/`user.email`.
 
 ## MCP tools and CLI
 
-Prefer the `cc-notes` MCP server (`mcp__plugin_cc-notes_cc-notes__` in Claude
-Code, `MCP:cc-notes:` / `user-cc-notes-` in Cursor) for its 18 high-frequency
+Prefer the `cc-notes` MCP server when one is connected, for its 18 high-frequency
 tools; use the `ccn` CLI (`ccn --help`) for everything else. Each MCP tool
 drives the CLI in-process and returns `--json`:
 
@@ -38,11 +37,11 @@ after merges. The "Read a reference" table says which file holds each in full.
 ## Automatic hooks
 
 When the cc-notes capt-hook pack is enabled, four behaviors run automatically:
-`AskUserQuestion`/`AskQuestion` answers capture and float on prompts; `feedback`,
+user question answers capture and float on prompts; `feedback`,
 `project`, and `reference` harness memories mirror to `memory:<slug>` notes;
 git/jj/cc-notes writes trigger background auto-sync (plus auto-reconcile on
-git merges/fetches and a `SessionEnd` sweep); and open session commitments, the
-owner's answers and touched entities restore after context compaction. See [references/hooks.md](references/hooks.md).
+git merges/fetches and a `SessionEnd` sweep); and open session commitments,
+recorded answers and touched entities restore after context compaction. See [references/hooks.md](references/hooks.md).
 
 ## Read a reference when you need it
 
