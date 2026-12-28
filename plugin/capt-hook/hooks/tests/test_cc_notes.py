@@ -190,6 +190,7 @@ from hooks.compact import (
     COMMITMENT_OWNER,
     CompactResume,
     MAX_ENTRIES,
+    MAX_RESTORE_PARTS,
     OwnerOrderRestore,
     PRECOMPACT_STEERING,
     PendingCompactEntities,
@@ -5817,7 +5818,7 @@ def test_compact_restore_owner_answers_cap_and_budget(monkeypatch, tmp_path) -> 
         and "ans0039 " in joined
         and "ans0000 " not in joined
         and joined.index("ans0039 ") < joined.index("ans0038 ")
-        and f"+{hidden} more, `ccn answer show <id>`" in joined,
+        and f"+{hidden} more, `ccn answer search <query>`" in joined,
         f"shown={shown} tail={joined[-200:]!r}",
     )
 
@@ -8540,14 +8541,23 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
         parts.append(more)
     messages = [p.message for p in parts if p]
     joined = "\n".join(messages)
-    check("compact orders parts: several parts", len(messages) > 1, str(len(messages)))
+    shown = sum(1 for i in range(60) if f"order-{i:02d} " in joined)
+    hidden = 60 - shown
+    check("compact orders parts: capped to two parts", 1 < len(messages) <= MAX_RESTORE_PARTS, str(len(messages)))
     check(
         "compact orders parts: each part well under the harness preview limit",
         all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
         str([len(m.encode()) for m in messages]),
     )
-    check("compact orders parts: every order arrives once", all(joined.count(f"order-{i:02d} ") == 1 for i in range(60)), joined)
-    check("compact orders parts: newest first", joined.index("order-59 ") < joined.index("order-00 "), joined)
+    check(
+        "compact orders parts: keeps newest, drops oldest, and names ccn answer search",
+        0 < shown < 60
+        and "order-59 " in joined
+        and "order-00 " not in joined
+        and joined.index("order-59 ") < joined.index("order-58 ")
+        and f"+{hidden} more, `ccn answer search <query>`" in joined,
+        f"shown={shown} tail={joined[-200:]!r}",
+    )
     check(
         "compact orders parts: numbered",
         messages[0].startswith(COMPACT_RESTORE_HEADER) and f"Part {len(messages)} of {len(messages)}." in messages[-1],
@@ -8598,7 +8608,14 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
 
 def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dict]):
     evt = restore_event(monkeypatch, tmp_path, answers)
-    ledger = json.dumps({"rows": [{"key": row.pop("key"), "fields": row} for row in rows]})
+    ledger = json.dumps(
+        {
+            "rows": [
+                {"key": row.pop("key"), **({"updated_at": row.pop("updated_at")} if "updated_at" in row else {}), "fields": row}
+                for row in rows
+            ]
+        }
+    )
     monkeypatch.setattr(
         evt.ctx,
         "call_cli",
@@ -8654,20 +8671,152 @@ def test_compact_commitments_failed_read_and_subagents(monkeypatch, tmp_path) ->
 
 
 def test_compact_restore_parts_drain_on_prompt_and_tool_use(monkeypatch, tmp_path) -> None:
-    """A restore over the part budget goes out one part per event, through the next prompt and tool calls, until every line arrived."""
-    rows = [{"key": f"row-{i:02d}", "item": "x" * 300} for i in range(40)]
+    """A restore over the part budget fits in at most two parts newest first and drains across the next prompt or tool call."""
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    rows = [
+        {"key": f"row-{i:02d}", "item": "x" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+        for i in range(40)
+    ]
     first = restore_after_compact(commitments_event(monkeypatch, tmp_path, rows, []))
     prompt = mock_event("UserPromptSubmit", session_dir=tmp_path)
     second = restore_after_precompact(prompt)
     rest = []
     while (part := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=tmp_path))) is not None:
         rest.append(part)
-    messages = [first.message, second.message, *(p.message for p in rest)]
+    messages = [m.message for m in [first, second, *rest] if m is not None]
     joined = "\n".join(messages)
+    shown = sum(1 for i in range(40) if f"row-{i:02d} " in joined)
+    hidden = 40 - shown
+    check("parts: capped at two parts", len(messages) == MAX_RESTORE_PARTS, str(len(messages)))
     check("parts: each part under the budget", all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages), str([len(m.encode()) for m in messages]))
-    check("parts: every row once, in order", [joined.index(f"row-{i:02d} ") for i in range(40)] == sorted(joined.index(f"row-{i:02d} ") for i in range(40)) and all(joined.count(f"row-{i:02d} ") == 1 for i in range(40)), joined[:300])
+    check(
+        "parts: newest commitments kept and tail names ccn ledger show",
+        0 < shown < 40
+        and "row-39 " in joined
+        and "row-00 " not in joined
+        and joined.index("row-39 ") < joined.index("row-38 ")
+        and f"+{hidden} more, `ccn ledger show led0001`" in joined,
+        f"shown={shown} tail={joined[-200:]!r}",
+    )
     check("parts: later parts say they continue", all(m.startswith("Compaction restore continued") for m in messages[1:]), messages[1][:120])
     check("parts: drained", not check_condition(PendingRestoreParts(), prompt))
+
+
+def test_compact_restore_two_part_cap_and_commitment_priority(monkeypatch, tmp_path) -> None:
+    """Across commitments, owner answers, picked orders, and touched records, the restore stays within two parts and prioritizes open commitments."""
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    prio_dir = tmp_path / "priority"
+    rows = [
+        {"key": f"commit-{i:02d}", "item": "c" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+        for i in range(25)
+    ]
+    answers = [
+        owner_answer(
+            f"ans{i:04d}aaaa",
+            title=f"Rule {i:02d}",
+            body=f"ruling-{i:02d} " + "a" * 200,
+            updated_at=(base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+        )
+        for i in range(30)
+    ]
+    picks = [
+        PickedOwnerOrder(text=f"order-{i:02d} " + "o" * 180, at=(base + timedelta(minutes=i)).isoformat())
+        for i in range(30)
+    ]
+    evt = commitments_event(monkeypatch, prio_dir, rows, answers)
+    evt.ctx.s[PendingCompactRestore].set(
+        PendingCompactRestore(
+            owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
+        )
+    )
+    _seed_touched(evt, [TouchedEntity(id=f"rec{i:04d}", kind="note", title="t" * 200, verbs=["read"], seq=i) for i in range(20)])
+    parts = [restore_after_compact(evt)]
+    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=prio_dir))) is not None:
+        parts.append(more)
+    messages = [p.message for p in parts if p]
+    joined = "\n".join(messages)
+    shown_answers = sum(1 for i in range(30) if f"ans{i:04d} " in joined)
+    check(
+        "two-part cap: total parts <= 2 and each within budget",
+        len(messages) == MAX_RESTORE_PARTS and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
+        str([len(m.encode()) for m in messages]),
+    )
+    check(
+        "two-part cap: open commitments keep priority over answers and orders",
+        all(f"commit-{i:02d} " in joined for i in range(25))
+        and joined.index("commit-24 ") < joined.index("commit-00 "),
+        joined[:300],
+    )
+    check(
+        "two-part cap: answers fill remaining space with +N more pointer",
+        0 < shown_answers < 30
+        and "ans0029 " in joined
+        and "ans0000 " not in joined
+        and f"+{30 - shown_answers} more, `ccn answer search <query>`" in joined,
+        f"shown_answers={shown_answers} tail={joined[-200:]!r}",
+    )
+
+    overflow_dir = tmp_path / "overflow"
+    big_rows = [
+        {"key": f"big-{i:02d}", "item": "b" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+        for i in range(50)
+    ]
+    big_evt = commitments_event(monkeypatch, overflow_dir, big_rows, answers)
+    big_evt.ctx.s[PendingCompactRestore].set(
+        PendingCompactRestore(
+            owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)}
+        )
+    )
+    big_parts = [restore_after_compact(big_evt)]
+    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=overflow_dir))) is not None:
+        big_parts.append(more)
+    big_messages = [p.message for p in big_parts if p]
+    big_joined = "\n".join(big_messages)
+    shown_rows = sum(1 for i in range(50) if f"big-{i:02d} " in big_joined)
+    check(
+        "two-part cap overflow: commitments alone cap at two parts with ledger pointer",
+        len(big_messages) == MAX_RESTORE_PARTS
+        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in big_messages)
+        and 0 < shown_rows < 50
+        and "big-49 " in big_joined
+        and "big-00 " not in big_joined
+        and f"+{50 - shown_rows} more, `ccn ledger show led0001`" in big_joined,
+        f"parts={len(big_messages)} shown_rows={shown_rows} tail={big_joined[-200:]!r}",
+    )
+
+
+def test_precompact_restore_replaces_queued_parts(monkeypatch, tmp_path) -> None:
+    """On the pi precompact path, a new compaction replaces parts still queued from an earlier compaction instead of appending."""
+    pi_dir = tmp_path / "pi"
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CAPT_HOOK_PROVIDER": "pi"}, cwd=str(tmp_path), client_ppid=0, session_id="s-pi")):
+        seed = mock_event("PreCompact", session_dir=pi_dir)
+        seed.ctx.s[PendingCompactRestore].set(PendingCompactRestore(parts={"main": ["stale part 2", "stale part 3"]}))
+        mark_pending_compact_restore(seed)
+        check("pi precompact: clears queued parts on PreCompact", seed.ctx.s.load(PendingCompactRestore).parts.get("main") is None, repr(seed.ctx.s.load(PendingCompactRestore)))
+
+        seed.ctx.s[PendingCompactRestore].set(PendingCompactRestore(entities=["main"], parts={"main": ["stale part from earlier compaction"]}))
+        with seed.ctx.s[SessionAnswers].mutate() as st:
+            st.lines = {"ans0009aaaa": "line"}
+            st.owners = {"ans0009aaaa": "main"}
+        prompt = mock_event("UserPromptSubmit", session_dir=pi_dir)
+        prompt._raw["session_id"] = "s-pi"
+        monkeypatch.setattr(
+            prompt.ctx,
+            "call_cli",
+            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
+        )
+        parts = [restore_after_precompact(prompt)]
+        while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=pi_dir))) is not None:
+            parts.append(more)
+        messages = [p.message for p in parts if p]
+        joined = "\n".join(messages)
+        check(
+            "pi precompact: UserPromptSubmit restore replaces leftover queued parts instead of appending",
+            len(messages) == 1
+            and "Fresh ruling" in joined
+            and "stale part from earlier compaction" not in joined,
+            repr(messages),
+        )
 
 
 def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:
