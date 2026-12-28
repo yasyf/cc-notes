@@ -3,7 +3,6 @@ package notes
 import (
 	"context"
 	"encoding/json"
-	"slices"
 	"time"
 
 	"github.com/yasyf/cc-notes/internal/refs"
@@ -180,13 +179,10 @@ func (c *Client) appendAnswer(ctx context.Context, id model.EntityID, ops []mode
 // UpdatedAt-desc, id-asc order. A repeat call over unchanged answer refs and
 // the same filter reads the stored result instead of folding every answer.
 func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer, error) {
-	if len(f.Labels) > 0 {
-		answers, hit, err := c.s.IndexedAnswers(ctx, f.Labels, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredAnswers(answers, f), nil
+	anchors := requestedAnchors(f.Anchor)
+	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
+		if answers, hit, err := c.s.IndexedAnchoredAnswers(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+			return filteredAnswers(answers, f), err
 		}
 	}
 	variant, err := json.Marshal(f)
@@ -203,11 +199,7 @@ func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer,
 }
 
 func filteredAnswers(answers []model.Answer, f DocumentFilter) []model.Answer {
-	answers = slices.DeleteFunc(answers, func(a model.Answer) bool {
-		return !matchesFilter(a.Tags, a.Anchors, f)
-	})
-	sortDocuments(answers)
-	return answers
+	return filteredDocuments(answers, func(a model.Answer) []model.Anchor { return a.Anchors }, f)
 }
 
 // SearchAnswers ranks the live answer set against query, mirroring SearchNotes:

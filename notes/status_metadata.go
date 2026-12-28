@@ -9,17 +9,10 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
-	byKind := make(map[model.Kind][]store.StatusRecord, len(statusKinds))
-	for _, row := range rows {
-		if row.Deleted {
-			continue
-		}
-		byKind[row.Kind] = append(byKind[row.Kind], row)
-	}
-	report := StatusReport{Branch: branch, Blocking: make(map[model.EntityID][]model.EntityID)}
-	states := make(map[model.EntityID]model.Status, len(byKind[model.KindTask]))
-	for _, row := range byKind[model.KindTask] {
+func (c *Client) fillTaskMetadata(ctx context.Context, report *StatusReport, taskRows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) error {
+	report.Blocking = make(map[model.EntityID][]model.EntityID)
+	states := make(map[model.EntityID]model.Status, len(taskRows))
+	for _, row := range taskRows {
 		states[row.ID] = row.TaskStatus
 		for _, dep := range row.BlockedBy {
 			report.Blocking[dep] = append(report.Blocking[dep], row.ID)
@@ -29,14 +22,14 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 		slices.Sort(report.Blocking[id])
 	}
 	var tasks, ready []model.Task
-	for _, row := range byKind[model.KindTask] {
+	for _, row := range taskRows {
 		if row.TaskStatus != model.StatusInProgress &&
 			(row.TaskStatus != model.StatusOpen || row.Branch != "" && (branch == "" || row.Branch != branch)) {
 			continue
 		}
 		snapshot, err := c.s.LoadAt(ctx, row.Tip)
 		if err != nil {
-			return StatusReport{}, err
+			return err
 		}
 		task := snapshot.(model.Task)
 		tasks = append(tasks, task)
@@ -47,6 +40,44 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 			}) {
 			ready = append(ready, task)
 		}
+	}
+	fillTaskBuckets(report, tasks, ready, now, ttl)
+	return nil
+}
+
+func (c *Client) taskStatusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
+	report := StatusReport{Branch: branch}
+	live := make([]store.StatusRecord, 0, len(rows))
+	for _, row := range rows {
+		if row.Deleted {
+			continue
+		}
+		report.SkippedOps += row.SkippedOps
+		live = append(live, row)
+	}
+	if err := c.fillTaskMetadata(ctx, &report, live, branch, now, ttl); err != nil {
+		return StatusReport{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return StatusReport{}, err
+	}
+	if err := c.s.CheckRecords(); err != nil {
+		return StatusReport{}, err
+	}
+	return report, nil
+}
+
+func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusRecord, branch model.Branch, now time.Time, ttl time.Duration) (StatusReport, error) {
+	byKind := make(map[model.Kind][]store.StatusRecord, len(statusKinds))
+	for _, row := range rows {
+		if row.Deleted {
+			continue
+		}
+		byKind[row.Kind] = append(byKind[row.Kind], row)
+	}
+	report := StatusReport{Branch: branch}
+	if err := c.fillTaskMetadata(ctx, &report, byKind[model.KindTask], branch, now, ttl); err != nil {
+		return StatusReport{}, err
 	}
 	var runbooks []model.Runbook
 	for _, row := range byKind[model.KindRunbook] {
@@ -109,7 +140,6 @@ func (c *Client) statusFromMetadata(ctx context.Context, rows []store.StatusReco
 		}
 	}
 	report.Runs = inFlightRuns(runbooks, now, ttl)
-	fillTaskBuckets(&report, tasks, ready, now, ttl)
 	if err := ctx.Err(); err != nil {
 		return StatusReport{}, err
 	}

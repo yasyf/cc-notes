@@ -290,10 +290,13 @@ func (s *Store) HasNotes(ctx context.Context) (bool, error) {
 // ListOpts are the inclusion knobs the List methods honor. A kind that does not
 // model a lifecycle leaves the matching Meta field zero, so one set of options
 // serves every kind: IncludeSuperseded is inert for logs and the coarse kinds,
-// IncludeDeleted inert for the kinds with no delete tombstone.
+// IncludeDeleted inert for the kinds with no delete tombstone. Limit, when
+// positive, caps indexed lists to the top entries by UpdatedAt descending then
+// id ascending before folding bodies.
 type ListOpts struct {
 	IncludeDeleted    bool
 	IncludeSuperseded bool
+	Limit             int
 }
 
 // keepInList reports whether a snapshot with meta survives the list filter under

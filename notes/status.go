@@ -238,11 +238,19 @@ func (c *Client) TaskStatus(ctx context.Context) (StatusReport, error) {
 	if err != nil {
 		return StatusReport{}, err
 	}
-	tasks, err := c.s.ListTasks(ctx)
+	metadata, hit, err := c.s.StatusMetadata(ctx, model.KindTask)
 	if err != nil {
 		return StatusReport{}, err
 	}
-	ready, err := c.readyAmongUnsorted(ctx, tasks, ScopeBacklog, "")
+	v := &Client{s: metadata.Captured}
+	if hit {
+		return v.taskStatusFromMetadata(ctx, metadata.Records, branch, now, ttl)
+	}
+	tasks, err := v.s.ListTasks(ctx)
+	if err != nil {
+		return StatusReport{}, err
+	}
+	ready, err := v.readyAmongUnsorted(ctx, tasks, ScopeBacklog, "")
 	if err != nil {
 		return StatusReport{}, err
 	}

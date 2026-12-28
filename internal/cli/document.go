@@ -456,12 +456,10 @@ func (spec documentSpec[T]) listVerb() *cobra.Command {
 				Anchor:            anchorFiltersToNotes(filters),
 				IncludeTombstoned: all,
 				IncludeSuperseded: includeSuperseded,
+				Limit:             limit,
 			})
 			if err != nil {
 				return err
-			}
-			if limit > 0 && len(items) > limit {
-				items = items[:limit]
 			}
 			newDTO := spec.listDTO
 			if full {

@@ -135,12 +135,13 @@ type DocReview struct {
 // DocumentFilter narrows a note or doc listing. The zero value matches every
 // live, non-superseded entity. Labels are ANDed; Anchor constrains to entries
 // carrying the given anchor. IncludeTombstoned and IncludeSuperseded widen the
-// set to deleted and superseded entities.
+// set to deleted and superseded entities. Limit, when positive, caps the result.
 type DocumentFilter struct {
 	Labels            []string
 	Anchor            AnchorFilter
 	IncludeTombstoned bool
 	IncludeSuperseded bool
+	Limit             int
 }
 
 // SearchFilter narrows a ranked note or doc search. Labels are ANDed; Author,
@@ -538,42 +539,37 @@ func (c *Client) UnexpireDoc(ctx context.Context, id model.EntityID) (model.Doc,
 // Notes folds the note set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Notes(ctx context.Context, f DocumentFilter) ([]model.Note, error) {
+	anchors := requestedAnchors(f.Anchor)
+	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
+		if notes, hit, err := c.s.IndexedAnchoredNotes(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+			return filteredDocuments(notes, func(n model.Note) []model.Anchor { return n.Anchors }, f), err
+		}
+	}
 	notes, err := c.s.ListNotes(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
 	if err != nil {
 		return nil, err
 	}
-	notes = slices.DeleteFunc(notes, func(n model.Note) bool {
-		return !matchesFilter(n.Tags, n.Anchors, f)
-	})
-	sortDocuments(notes)
-	return notes, nil
+	return filteredDocuments(notes, func(n model.Note) []model.Anchor { return n.Anchors }, f), nil
 }
 
 // Docs folds the doc set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Docs(ctx context.Context, f DocumentFilter) ([]model.Doc, error) {
-	if anchors := requestedAnchors(f.Anchor); len(anchors) > 0 {
-		docs, hit, err := c.s.IndexedAnchoredDocs(ctx, f.Labels, anchors, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredDocs(docs, f), nil
-		}
-	} else if len(f.Labels) > 0 {
-		docs, hit, err := c.s.IndexedDocs(ctx, f.Labels, store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded})
-		if err != nil {
-			return nil, err
-		}
-		if hit {
-			return filteredDocs(docs, f), nil
+	anchors := requestedAnchors(f.Anchor)
+	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
+		if docs, hit, err := c.s.IndexedAnchoredDocs(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+			return filteredDocuments(docs, func(d model.Doc) []model.Anchor { return d.Anchors }, f), err
 		}
 	}
 	docs, err := c.s.ListDocs(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
 	if err != nil {
 		return nil, err
 	}
-	return filteredDocs(docs, f), nil
+	return filteredDocuments(docs, func(d model.Doc) []model.Anchor { return d.Anchors }, f), nil
+}
+
+func listOpts(f DocumentFilter) store.ListOpts {
+	return store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded, Limit: f.Limit}
 }
 
 func requestedAnchors(f AnchorFilter) []model.Anchor {
@@ -591,12 +587,15 @@ func requestedAnchors(f AnchorFilter) []model.Anchor {
 	return anchors
 }
 
-func filteredDocs(docs []model.Doc, f DocumentFilter) []model.Doc {
-	docs = slices.DeleteFunc(docs, func(d model.Doc) bool {
-		return !matchesFilter(d.Tags, d.Anchors, f)
+func filteredDocuments[T model.Snapshot](items []T, anchorsOf func(T) []model.Anchor, f DocumentFilter) []T {
+	items = slices.DeleteFunc(items, func(it T) bool {
+		return !matchesFilter(it.Meta().Labels, anchorsOf(it), f)
 	})
-	sortDocuments(docs)
-	return docs
+	sortDocuments(items)
+	if f.Limit > 0 && len(items) > f.Limit {
+		items = items[:f.Limit]
+	}
+	return items
 }
 
 // matchesFilter reports whether an entity's tags and anchors satisfy the filter.
