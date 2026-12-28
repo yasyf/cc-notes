@@ -786,14 +786,48 @@ def parse_answers(out: str | None) -> list[dict[str, Any]]:
     return [a for a in parse_tasks(out) if isinstance(a.get("id"), str) and a["id"]]
 
 
+def _parse_answer(raw: str | None, answer_id: str) -> dict[str, Any] | None:
+    if not raw or not raw.strip():
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and parsed.get("id") == answer_id else None
+
+
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
-    rows = {a["id"]: a for a in parse_answers(run_cc_notes(evt, "answer", "list", "--json", "--include-superseded"))}
+    if not ids:
+        return []
+    rows: dict[str, dict[str, Any] | None] = {}
+
+    def fetch(answer_id: str) -> dict[str, Any] | None:
+        return _parse_answer(run_cc_notes(evt, "answer", "show", answer_id, "--json"), answer_id)
+
+    frontier = list(dict.fromkeys(ids))
+    while frontier:
+        if len(frontier) == 1:
+            rows[frontier[0]] = fetch(frontier[0])
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(frontier), 8)) as pool:
+                futures = {aid: pool.submit(contextvars.copy_context().run, fetch, aid) for aid in frontier}
+                for aid, future in futures.items():
+                    rows[aid] = future.result()
+        next_ids: list[str] = []
+        for aid in frontier:
+            row = rows[aid]
+            if row is None or row.get("deleted"):
+                continue
+            for nxt in row.get("live_head") or row.get("superseded_by") or ():
+                if isinstance(nxt, str) and nxt and nxt not in rows:
+                    next_ids.append(nxt)
+        frontier = list(dict.fromkeys(next_ids))
 
     def heads(answer_id: str, visited: set[str]) -> list[dict[str, Any]]:
-        if answer_id in visited or (row := rows.get(answer_id)) is None:
+        if answer_id in visited or (row := rows.get(answer_id)) is None or row.get("deleted"):
             return []
         visited.add(answer_id)
-        if replacements := row.get("superseded_by"):
+        if replacements := row.get("live_head") or row.get("superseded_by"):
             return [head for by in replacements for head in heads(by, visited)]
         return [] if row.get("stale_at") else [row]
 
@@ -964,13 +998,7 @@ def _show_answer(
             "--json",
         ]
         raw = evt.ctx.call_cli(argv, timeout=timeout or 10, env=env or {"PATH": cc_notes_search_path()}, throw=False)
-    if not raw or not raw.strip():
-        return None
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) and parsed.get("id") == answer_id else None
+    return _parse_answer(raw, answer_id)
 
 
 def _hydrate_dense_answers(
