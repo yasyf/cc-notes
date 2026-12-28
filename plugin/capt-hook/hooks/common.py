@@ -786,12 +786,16 @@ def parse_answers(out: str | None) -> list[dict[str, Any]]:
     return [a for a in parse_tasks(out) if isinstance(a.get("id"), str) and a["id"]]
 
 
+def _parse_answer(raw: str | None, answer_id: str) -> dict[str, Any] | None:
+    row = parse_status(raw)
+    return row if isinstance(row.get("id"), str) and row["id"] and ids_match(row["id"], answer_id) else None
+
+
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
     rows: dict[str, dict[str, Any] | None] = {}
 
     def fetch(answer_id: str) -> dict[str, Any] | None:
-        row = parse_status(run_cc_notes(evt, "answer", "show", answer_id, "--json"))
-        return row if isinstance(row.get("id"), str) and row["id"] else None
+        return _parse_answer(run_cc_notes(evt, "answer", "show", answer_id, "--json"), answer_id)
 
     frontier = list(dict.fromkeys(ids))
     while frontier:
