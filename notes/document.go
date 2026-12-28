@@ -683,36 +683,33 @@ func (c *Client) Search(ctx context.Context, query string, f SearchFilter) ([]mo
 	words := searchTerms(query, f.Phrase)
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	fns := []func() ([]searchHit, error){
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindNote, words, f, noteRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindDoc, words, f, docRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindTask, words, f, taskRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindLog, words, f, logRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindRunbook, words, f, runbookRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindInvestigation, words, f, investigationRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindPlan, words, f, planRanker) },
-		func() ([]searchHit, error) { return scoreKind(gctx, c.s, model.KindAnswer, words, f, answerRanker) },
-	}
-	perKind := make([][]searchHit, len(fns))
-	for i, fn := range fns {
-		g.Go(func() error {
-			var err error
-			perKind[i], err = fn()
-			return err
-		})
-	}
+	var perKind [8][]searchHit
+	goScore(gctx, g, &perKind[0], c.s, model.KindNote, words, f, noteRanker)
+	goScore(gctx, g, &perKind[1], c.s, model.KindDoc, words, f, docRanker)
+	goScore(gctx, g, &perKind[2], c.s, model.KindTask, words, f, taskRanker)
+	goScore(gctx, g, &perKind[3], c.s, model.KindLog, words, f, logRanker)
+	goScore(gctx, g, &perKind[4], c.s, model.KindRunbook, words, f, runbookRanker)
+	goScore(gctx, g, &perKind[5], c.s, model.KindInvestigation, words, f, investigationRanker)
+	goScore(gctx, g, &perKind[6], c.s, model.KindPlan, words, f, planRanker)
+	goScore(gctx, g, &perKind[7], c.s, model.KindAnswer, words, f, answerRanker)
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	return orderHits(slices.Concat(perKind...), f.Limit), nil
+	return orderHits(slices.Concat(perKind[:]...), f.Limit), nil
 }
 
-func scoreKind[T model.Snapshot](ctx context.Context, s *store.Store, kind model.Kind, words []string, f SearchFilter, r documentRanker[T]) ([]searchHit, error) {
-	items, err := store.SearchCandidates[T](ctx, s, kind, words)
-	if err != nil {
-		return nil, err
-	}
-	return scoreDocuments(nil, items, words, f, r), nil
+func goScore[T model.Snapshot](
+	ctx context.Context, g *errgroup.Group, dst *[]searchHit, s *store.Store,
+	kind model.Kind, words []string, f SearchFilter, r documentRanker[T],
+) {
+	g.Go(func() error {
+		items, err := store.SearchCandidates[T](ctx, s, kind, words)
+		if err != nil {
+			return err
+		}
+		*dst = scoreDocuments(nil, items, words, f, r)
+		return nil
+	})
 }
 
 // searchHit is one record a search keeps: how many of the query's words it
