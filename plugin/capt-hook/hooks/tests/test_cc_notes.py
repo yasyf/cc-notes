@@ -84,6 +84,7 @@ from hooks.common import (
     COMPACT_DIGEST_BUDGET,
     LLM_INPUT_CAP,
     PROMPT_ANSWER_BUDGET,
+    RULING_WORDS_CAP,
     dedup_tasks,
     drift_suffix,
     entry_payload,
@@ -5649,7 +5650,7 @@ def restore_event(monkeypatch, tmp_path, rows: list[dict], *, transcript=None):
 
 
 def test_restore_answers_after_compact(monkeypatch, tmp_path) -> None:
-    """A compaction re-injects this agent's from:owner answers newest first as <id> <title>: <first 160 chars of body>."""
+    """A compaction re-injects this agent's from:owner answers newest first."""
     evt, _ = answer_event(monkeypatch, tmp_path, [question("Which language?")], {"answers": {"Which language?": "Go"}})
     floated(record_user_answers, evt)
     float_session_answers(prompt_event(monkeypatch, tmp_path, [owner_answer("dig0001aaaa", title="Tabs?", body="yes")]))
@@ -5710,7 +5711,7 @@ def test_restore_answers_after_compact_scopes_to_the_agent(monkeypatch, tmp_path
 
 
 def test_restore_after_compact_ordered_owner_records(monkeypatch, tmp_path) -> None:
-    """Unified restore emits the commitment commands, whole owner answers newest first, then touched records, and repeats no summary line."""
+    """Unified restore emits the commitment commands, owner answers newest first, then touched records, and repeats no summary line."""
     rows = [
         owner_answer("old1111aaaa", title="Older order", body="Keep branch clean", updated_at="2026-12-05T10:00:00Z"),
         owner_answer("new2222bbbb", title="Newer order", body="B" * 200, updated_at="2026-12-05T12:00:00Z"),
@@ -5739,7 +5740,7 @@ def test_restore_after_compact_ordered_owner_records(monkeypatch, tmp_path) -> N
     result = restore_after_compact(evt)
     lines = result.message.split("\n") if result else []
     check(
-        "ordered restore: whole owner answers newest-first, then touched records",
+        "ordered restore: owner answers newest-first, then touched records",
         lines
         == [
             COMPACT_RESTORE_HEADER,
@@ -5754,6 +5755,70 @@ def test_restore_after_compact_ordered_owner_records(monkeypatch, tmp_path) -> N
             "```",
         ],
         repr(lines),
+    )
+
+
+def test_compact_restore_owner_answers_cap_and_budget(monkeypatch, tmp_path) -> None:
+    """Owner answers clip words and notes to RULING_WORDS_CAP and fit RESTORE_PART_BUDGET newest first behind a +N more pointer."""
+    long_words = "w" * (RULING_WORDS_CAP + 80)
+    long_notes = "n" * (RULING_WORDS_CAP + 80)
+    clipped_row = {
+        "id": "cap0001aaaa",
+        "title": "Rollout policy?",
+        "body": f"{long_words}\nOptions: Fast | Slow\nNotes: {long_notes}",
+        "tags": ["from:owner", "source:askuserquestion", "scope:durable"],
+        "updated_at": "2026-12-05T12:00:00Z",
+    }
+    clip_evt = restore_event(monkeypatch, tmp_path / "clip", [clipped_row])
+    with clip_evt.ctx.s[SessionAnswers].mutate() as state:
+        state.lines = {"cap0001aaaa": "line"}
+        state.owners = {"cap0001aaaa": "main"}
+    clip_res = restore_after_compact(clip_evt)
+    clip_msg = clip_res.message if clip_res else ""
+    expected_words = "w" * (RULING_WORDS_CAP - 1) + "…"
+    expected_notes = "n" * (RULING_WORDS_CAP - 1) + "…"
+    expected_line = f"cap0001 2026-12-05 04:00 PST Rollout policy? → {expected_words} (Notes: {expected_notes})"
+    check(
+        "answer cap: clips words and notes to RULING_WORDS_CAP while keeping answer id",
+        expected_line in clip_msg and long_words not in clip_msg and long_notes not in clip_msg,
+        clip_msg,
+    )
+
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    many = [
+        owner_answer(
+            f"ans{i:04d}aaaa",
+            title=f"Order {i:02d}",
+            body=f"ruling-{i:02d} " + "x" * 210,
+            updated_at=(base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+        )
+        for i in range(40)
+    ]
+    budget_dir = tmp_path / "budget"
+    budget_evt = restore_event(monkeypatch, budget_dir, many)
+    with budget_evt.ctx.s[SessionAnswers].mutate() as state:
+        state.lines = {a["id"]: "line" for a in many}
+        state.owners = dict.fromkeys(state.lines, "main")
+    parts = [restore_after_compact(budget_evt)]
+    while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=budget_dir))) is not None:
+        parts.append(more)
+    messages = [p.message for p in parts if p]
+    joined = "\n".join(messages)
+    shown = sum(1 for i in range(40) if f"ans{i:04d} " in joined)
+    hidden = 40 - shown
+    check(
+        "answer budget: fits within one or two restore parts",
+        1 <= len(messages) <= 2 and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
+        str([len(m.encode()) for m in messages]),
+    )
+    check(
+        "answer budget: keeps newest, drops oldest, and emits +N more pointer",
+        0 < shown < 40
+        and "ans0039 " in joined
+        and "ans0000 " not in joined
+        and joined.index("ans0039 ") < joined.index("ans0038 ")
+        and f"+{hidden} more, `ccn answer show <id>`" in joined,
+        f"shown={shown} tail={joined[-200:]!r}",
     )
 
 
@@ -6026,60 +6091,86 @@ def test_cursor_ask_question_schema(monkeypatch, tmp_path) -> None:
 
 
 def test_cursor_precompact_restore_flow(monkeypatch, tmp_path) -> None:
-    """PreCompact arms UserPromptSubmit restoration for Cursor; SessionStart(compact) clears it on Claude Code."""
+    """PreCompact arms UserPromptSubmit restoration on hosts without compact SessionStart; Claude Code leaves the build to SessionStart."""
     monkeypatch.setattr(common.shutil, "which", lambda _name, **_: "/usr/bin/cc-notes")
 
-    # Cursor path: PreCompact -> UserPromptSubmit restores entities + answers once, then clears.
     cur_dir = tmp_path / "cursor"
-    pre = mock_event("PreCompact", session_dir=cur_dir)
-    _seed_touched(pre, [TouchedEntity(id="aaa0001", kind="note", title="Cursor Note", verbs=["create"], seq=0)])
-    with pre.ctx.s[SessionAnswers].mutate() as st:
-        st.lines = {"ans0001aaaa": "line"}
-        st.owners = {"ans0001aaaa": "main"}
-    pre_res = mark_pending_compact_restore(pre)
-    check("precompact: returns fenced steering text", pre_res is not None and pre_res.message == PRECOMPACT_STEERING, repr(pre_res))
-    check("precompact: format_output emits plain stdout text", format_output(Event.PreCompact, pre_res) == PRECOMPACT_STEERING, repr(format_output(Event.PreCompact, pre_res)))
-    pending = pre.ctx.s.load(PendingCompactRestore)
-    check("precompact: sets pending entities", "main" in pending.entities, repr(pending))
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CAPT_HOOK_PROVIDER": "cursor"}, cwd=str(tmp_path), client_ppid=0, session_id="s-cursor")):
+        pre = mock_event("PreCompact", session_dir=cur_dir)
+        _seed_touched(pre, [TouchedEntity(id="aaa0001", kind="note", title="Cursor Note", verbs=["create"], seq=0)])
+        with pre.ctx.s[SessionAnswers].mutate() as st:
+            st.lines = {"ans0001aaaa": "line"}
+            st.owners = {"ans0001aaaa": "main"}
+        pre_res = mark_pending_compact_restore(pre)
+        check("precompact: returns fenced steering text", pre_res is not None and pre_res.message == PRECOMPACT_STEERING, repr(pre_res))
+        check("precompact: format_output emits a cursor user_message", format_output(Event.PreCompact, pre_res) == {"user_message": PRECOMPACT_STEERING}, repr(format_output(Event.PreCompact, pre_res)))
+        pending = pre.ctx.s.load(PendingCompactRestore)
+        check("precompact: sets pending entities", "main" in pending.entities, repr(pending))
 
-    prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
-    prompt._raw["session_id"] = "s-cursor"
-    monkeypatch.setattr(
-        prompt.ctx,
-        "call_cli",
-        stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")]), ledger_list(prompt): "[]"}),
-    )
-    monkeypatch.setattr(prompt.ctx, "git", lambda *a: None)
-    check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
-    ent_res = restore_after_precompact(prompt)
-    check(
-        "precompact: restores owner answers before touched entities on next prompt",
-        ent_res is not None
-        and "ans0001 2026-09-14 17:00 PDT Yes" in ent_res.message
-        and "Cursor Note" in ent_res.message
-        and ent_res.message.index("ans0001 2026-09-14 17:00 PDT Yes") < ent_res.message.index("Cursor Note"),
-        repr(ent_res),
-    )
-    check("precompact: clears pending state", not check_condition(PendingCompactEntities(), prompt))
+        prompt = mock_event("UserPromptSubmit", session_dir=cur_dir)
+        prompt._raw["session_id"] = "s-cursor"
+        monkeypatch.setattr(
+            prompt.ctx,
+            "call_cli",
+            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0001aaaa", title="Use Go?", body="Yes")]), ledger_list(prompt): "[]"}),
+        )
+        monkeypatch.setattr(prompt.ctx, "git", lambda *a: None)
+        check("precompact: PendingCompactEntities matches", check_condition(PendingCompactEntities(), prompt))
+        ent_res = restore_after_precompact(prompt)
+        check(
+            "precompact: restores owner answers before touched entities on next prompt",
+            ent_res is not None
+            and "ans0001 2026-09-14 17:00 PDT Yes" in ent_res.message
+            and "Cursor Note" in ent_res.message
+            and ent_res.message.index("ans0001 2026-09-14 17:00 PDT Yes") < ent_res.message.index("Cursor Note"),
+            repr(ent_res),
+        )
+        check("precompact: clears pending state", not check_condition(PendingCompactEntities(), prompt))
 
     cc_dir = tmp_path / "claude"
-    cc_pre = mock_event("PreCompact", session_dir=cc_dir)
-    _seed_touched(cc_pre, [TouchedEntity(id="bbb0002", kind="task", title="CC Task", verbs=["create"], seq=0)])
-    with cc_pre.ctx.s[SessionAnswers].mutate() as st:
-        st.lines = {"ans0002bbbb": "line"}
-        st.owners = {"ans0002bbbb": "main"}
-    mark_pending_compact_restore(cc_pre)
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CAPT_HOOK_PROVIDER": "claude"}, cwd=str(tmp_path), client_ppid=0, session_id="s-restore")):
+        cc_pre = mock_event("PreCompact", session_dir=cc_dir)
+        _seed_touched(cc_pre, [TouchedEntity(id="bbb0002", kind="task", title="CC Task", verbs=["create"], seq=0)])
+        with cc_pre.ctx.s[SessionAnswers].mutate() as st:
+            st.lines = {"ans0002bbbb": "line"}
+            st.owners = {"ans0002bbbb": "main"}
+        mark_pending_compact_restore(cc_pre)
+        with cc_pre.ctx.s[PendingCompactRestore].mutate() as pending:
+            pending.owner_orders["main"] = OwnerOrderRestore(
+                generation=1,
+                done=True,
+                picks=[PickedOwnerOrder(text="Never force push to main", at="2026-12-05T11:00:00+00:00")],
+                pending=True,
+            )
 
-    cc_compact = restore_event(monkeypatch, cc_dir, [owner_answer("ans0002bbbb", title="Keep CC?", body="Yes")])
-    cc_res = restore_after_compact(cc_compact)
-    check(
-        "precompact cc: SessionStart(compact) restores owner answers and entities",
-        cc_res is not None and "ans0002 2026-09-14 17:00 PDT Yes" in cc_res.message and "CC Task" in cc_res.message,
-        repr(cc_res),
-    )
-    cc_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
-    check("precompact cc: the next prompt repeats nothing", restore_after_precompact(cc_prompt) is None)
-    check("precompact cc: pending state cleared on the next prompt", not check_condition(PendingCompactEntities(), cc_prompt))
+        mid_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
+        mid_prompt._raw["session_id"] = "s-restore"
+        mid_calls: list[tuple[str, ...]] = []
+        monkeypatch.setattr(mid_prompt.ctx, "call_cli", lambda args, **_kw: mid_calls.append(tuple(args)) or "[]")
+        mid_res = restore_after_precompact(mid_prompt)
+        mid_pending = mid_prompt.ctx.s.load(PendingCompactRestore)
+        check(
+            "precompact cc: prompt during compaction does not build or clear pending state",
+            mid_res is None
+            and mid_calls == []
+            and "main" in mid_pending.entities
+            and mid_pending.owner_orders["main"].pending,
+            repr((mid_res, mid_calls, mid_pending)),
+        )
+
+        cc_compact = restore_event(monkeypatch, cc_dir, [owner_answer("ans0002bbbb", title="Keep CC?", body="Yes")])
+        cc_res = restore_after_compact(cc_compact)
+        check(
+            "precompact cc: SessionStart(compact) restores owner answers, orders, and entities once",
+            cc_res is not None
+            and "ans0002 2026-09-14 17:00 PDT Yes" in cc_res.message
+            and "Never force push to main" in cc_res.message
+            and "CC Task" in cc_res.message,
+            repr(cc_res),
+        )
+        cc_prompt = mock_event("UserPromptSubmit", session_dir=cc_dir)
+        check("precompact cc: the next prompt repeats nothing", restore_after_precompact(cc_prompt) is None)
+        check("precompact cc: pending state cleared on the next prompt", not check_condition(PendingCompactEntities(), cc_prompt))
 
 
 def _prompt_id(text: str) -> str:
