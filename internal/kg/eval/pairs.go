@@ -10,7 +10,7 @@ import (
 
 // Cluster is one labelled topic: its name and the pattern that identifies a
 // member by mention. The pattern is the weak ground truth — an entity that
-// says "sandsql" is about sandsql — so it must be specific enough that a
+// says "postgres" is about postgres — so it must be specific enough that a
 // mention is not a coincidence.
 type Cluster struct {
 	Name    string

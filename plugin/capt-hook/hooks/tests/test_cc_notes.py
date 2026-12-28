@@ -2046,7 +2046,7 @@ def test_durable_internal_write_scoped_to_session_worktree(tmp_path) -> None:
         check(
             "session tree: Claude Code auto-memory outside the repo is silent",
             not fires(
-                "/Users/yasyf/.claude/projects/-Users-yasyf-Code-monorepo-old/memory/when-the-owner-says-it-exists-find-it.md",
+                "/Users/example/.claude/projects/-Users-example-Code-app/memory/when-the-owner-says-it-exists-find-it.md",
                 memory_body,
             ),
         )
@@ -2539,7 +2539,7 @@ def memory_summary(note_id: str, title: str, slug: str) -> dict:
         "id": note_id,
         "title": title,
         "tags": ["memory", f"memory:{slug}", "memory-type:feedback"],
-        "author": "yasyf",
+        "author": "alex",
         "updated_at": "2026-07-24T18:03:11Z",
     }
 
@@ -2696,7 +2696,7 @@ def test_mirror_changed_title_skips_show(monkeypatch, tmp_path) -> None:
 def test_mirror_skips_user_type(monkeypatch, tmp_path) -> None:
     """A user (who-you-are) memory is repo-irrelevant — no note, and not even a lookup."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
-    mem = write_memory(tmp_path, "who-i-am", "user", "Yasyf prefers Go", "Some user fact.")
+    mem = write_memory(tmp_path, "who-i-am", "user", "Alex prefers Go", "Some user fact.")
     evt = mock_event("PostToolUse", tool="Write", file=str(mem), session_dir=tmp_path)
     call, calls = mirror_cli()
     monkeypatch.setattr(evt.ctx, "call_cli", call)
@@ -5383,8 +5383,8 @@ def test_first_prompt_lists_no_branch_answers_on_the_trunk(monkeypatch, tmp_path
     check("trunk: a feature branch still lists its answers", float_session_answers(prompt_event(monkeypatch, tmp_path / "feature", rows, trunk="origin/dev\n")) is not None)
 
 
-LAUNCH = """You are working inside Orca, a multi-agent IDE. You are a dispatched worker.
-Report the task outcome exactly once with orca orchestration send --type worker_done --task-id {task}
+LAUNCH = """You are working inside a multi-agent worker harness. You are a dispatched worker.
+Report the task outcome exactly once with harness orchestration send --type worker_done --task-id {task}
 Send a heartbeat every 5 minutes while actively working on the task.
 === TASK ===
 Lane {lane}: read the whole brief and follow it exactly."""
@@ -8829,7 +8829,7 @@ def test_require_commitment_wake(tmp_path) -> None:
             {
                 "rows": [
                     {"key": "dashboard", "fields": {"item": "ship dashboard fix", "owner": "lane-meta", "done": "installed"}},
-                    {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": "owner"}},
+                    {"key": "db-drive", "fields": {"item": "start storage drive", "status": "owner"}},
                 ]
             }
         ),
@@ -8839,7 +8839,7 @@ def test_require_commitment_wake(tmp_path) -> None:
         "cc-notes ledger show": json.dumps(
             {
                 "rows": [
-                    {"key": "sand-drive", "fields": {"item": "start SandSQL drive", "status": " Owner "}},
+                    {"key": "db-drive", "fields": {"item": "start storage drive", "status": " Owner "}},
                     {"key": "old-task", "fields": {"item": "finished", "status": "DONE"}},
                     {"key": "abandoned", "fields": {"item": "dropped", "status": "dropped"}},
                 ]
@@ -9939,47 +9939,47 @@ def test_relay_trims_message_and_drops_duplicate_chat_text(monkeypatch, tmp_path
 
 
 _TEST_SLACK_OWNER_DM = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
     '"text":"cut GHA usage by 90% and switch to cheaper runners ",'
-    '"permalink":"https://poetic-technology.slack.com/archives/D0C4HQWPLCC/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0C4HQWPLCC",'
+    '"permalink":"https://example.slack.com/archives/D0123456789/p1796770634977219?thread_ts=1796770606.027019\\u0026cid=D0123456789",'
     '"thread_card":"gh-billing-1","operator":true}\n'
     "</channel>"
 )
 _TEST_SLACK_OTHER_THREAD = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
-    '"ts":"1796752464.167549","user":"U0BQ3K0V35W","user_name":"Aviv","from_claude":false,'
-    '"text":"\\u003c@U05FTPXU8PP\\u003e did the index fix the query plan?",'
-    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0909AD1458"}\n'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12913,"kind":"thread","channel_id":"C0123456789","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"U0987654321","user_name":"Sam","from_claude":false,'
+    '"text":"\\u003c@U0123456789\\u003e did the index fix the query plan?",'
+    '"permalink":"https://example.slack.com/archives/C0123456789/p1796752464167549?thread_ts=1796749291.017919\\u0026cid=C0123456789"}\n'
     "</channel>"
 )
 _TEST_SLACK_ACTION = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.action">\n'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.action">\n'
     '{"type":"slack.action","id":"ccu-budget","label":"Raise to 7,050","operator":true}\n'
     "</channel>"
 )
 _TEST_SLACK_FROM_CLAUDE = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0909AD1458","thread_ts":"1796749291.017919",'
-    '"ts":"1796752464.167549","user":"","user_name":"B0C58CC0BLY","from_claude":true,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12852,"kind":"thread","channel_id":"C0123456789","thread_ts":"1796749291.017919",'
+    '"ts":"1796752464.167549","user":"","user_name":"B0123456789","from_claude":true,'
     '"text":"The Mac app cut.","files":[{"id":"F01"}],'
-    '"permalink":"https://poetic-technology.slack.com/archives/C0909AD1458/p1796752464167549"}\n'
+    '"permalink":"https://example.slack.com/archives/C0123456789/p1796752464167549"}\n'
     "</channel>"
 )
 _TEST_SLACK_THREAD_OWNER_ACTIVE = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
     '"text":"cancel the billing rollout","thread_card":"gh-billing-1","operator":true,'
     '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing"}}\n'
     "</channel>"
 )
 _TEST_SLACK_THREAD_OWNER_ENDED = (
-    '<channel source="plugin:cc-slack:channel" subject_id="e42da0e464786a59a7a7a6bd9992753a" type="slack.message">\n'
-    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0C4HQWPLCC","thread_ts":"1796770606.027019",'
-    '"ts":"1796770634.977219","user":"U05FTPXU8PP","user_name":"Yasyf","from_claude":false,'
+    '<channel source="plugin:cc-slack:channel" subject_id="00000000000000000000000000000001" type="slack.message">\n'
+    '{"type":"slack.message","watch_id":12911,"kind":"dm","channel_id":"D0123456789","thread_ts":"1796770606.027019",'
+    '"ts":"1796770634.977219","user":"U0123456789","user_name":"Owner","from_claude":false,'
     '"text":"hold off until billing drops","thread_card":"gh-billing-1","operator":true,'
     '"thread_owner":{"session":"other-session","card":"gh-billing-1","title":"GH billing","ended":true}}\n'
     "</channel>"

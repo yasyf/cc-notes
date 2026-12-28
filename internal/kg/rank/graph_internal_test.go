@@ -38,7 +38,7 @@ func TestQuerySeedsOnlyResolveAddresses(t *testing.T) {
 	g := &kg.Graph{Nodes: []kg.Node{
 		{ID: kg.PathNode("a/b.go"), Kind: kg.NodePath, Value: "a/b.go"},
 		{ID: kg.DirNode("build"), Kind: kg.NodeDir, Value: "build"},
-		{ID: kg.ConceptNode("escape-hatch"), Kind: kg.NodeConcept, Value: "escape-hatch"},
+		{ID: kg.ConceptNode("rate-limiter"), Kind: kg.NodeConcept, Value: "rate-limiter"},
 		{ID: kg.CommitNode("8c07cba23a652b7129a0b77fd403801ef1661bd6"), Kind: kg.NodeCommit, Value: "8c07cba23a652b7129a0b77fd403801ef1661bd6"},
 	}}
 	l := newGraphLane(g)
@@ -50,7 +50,7 @@ func TestQuerySeedsOnlyResolveAddresses(t *testing.T) {
 		{"bare word is not an address", "how do I build the thing?", 0},
 		{"path is", "what covers a/b.go?", 1},
 		{"path inside a longer token is not", "what covers xa/b.gox?", 0},
-		{"kebab identifier is", "the escape-hatch fence", 1},
+		{"kebab identifier is", "the rate-limiter fence", 1},
 		{"sha prefix is", "who landed 8c07cba?", 1},
 		{"short hex run is not", "issue 8c07cb", 0},
 	}

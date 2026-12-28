@@ -10,19 +10,19 @@ import (
 )
 
 var testClusters = []eval.Cluster{
-	{Name: "sandsql", Pattern: regexp.MustCompile(`(?i)\bsandsql\b`)},
+	{Name: "postgres", Pattern: regexp.MustCompile(`(?i)\bpostgres\b`)},
 	{Name: "pulumi", Pattern: regexp.MustCompile(`(?i)\bpulumi\b`)},
 }
 
 func TestLabelKeepsOnlySingleTopicEntities(t *testing.T) {
 	corpus := []eval.Entity{
-		{ID: "a", Kind: model.KindNote, Title: "sandsql planner", Body: "notes"},
+		{ID: "a", Kind: model.KindNote, Title: "postgres planner", Body: "notes"},
 		{ID: "b", Kind: model.KindNote, Title: "deploy", Body: "the pulumi stack"},
-		{ID: "c", Kind: model.KindNote, Title: "both", Body: "sandsql behind pulumi"},
+		{ID: "c", Kind: model.KindNote, Title: "both", Body: "postgres behind pulumi"},
 		{ID: "d", Kind: model.KindNote, Title: "unrelated", Body: "nothing here"},
 	}
 	labels := eval.Label(corpus, testClusters)
-	want := map[model.EntityID]string{"a": "sandsql", "b": "pulumi"}
+	want := map[model.EntityID]string{"a": "postgres", "b": "pulumi"}
 	if len(labels) != len(want) {
 		t.Fatalf("labels = %v, want %v", labels, want)
 	}
@@ -33,12 +33,9 @@ func TestLabelKeepsOnlySingleTopicEntities(t *testing.T) {
 	}
 }
 
-// TestLabelIgnoresTags pins the ground truth against leakage: a topic term that
-// appears only as a tag must not label the entity, or the tag signal is scored
-// against a ground truth it wrote itself.
 func TestLabelIgnoresTags(t *testing.T) {
 	corpus := []eval.Entity{
-		{ID: "a", Kind: model.KindNote, Title: "opaque", Body: "no topic in the prose", Tags: []string{"sandsql"}},
+		{ID: "a", Kind: model.KindNote, Title: "opaque", Body: "no topic in the prose", Tags: []string{"postgres"}},
 	}
 	if labels := eval.Label(corpus, testClusters); len(labels) != 0 {
 		t.Fatalf("labelled %v from a tag alone", labels)
@@ -47,7 +44,7 @@ func TestLabelIgnoresTags(t *testing.T) {
 
 func TestScorePairsCountsEveryPair(t *testing.T) {
 	labels := map[model.EntityID]string{
-		"a": "sandsql", "b": "sandsql", "c": "sandsql", "d": "pulumi",
+		"a": "postgres", "b": "postgres", "c": "postgres", "d": "pulumi",
 	}
 	// Links a-b (same topic), a-d (cross topic); leaves a-c and b-c unlinked.
 	links := map[[2]model.EntityID]bool{{"a", "b"}: true, {"a", "d"}: true}

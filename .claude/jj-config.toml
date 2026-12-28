@@ -1,7 +1,3 @@
-[user]
-name = "Yasyf Mohamedali"
-email = "yasyfm@gmail.com"
-
 [ui]
 editor = "cat"
 diff-formatter = "difft"

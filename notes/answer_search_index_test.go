@@ -104,13 +104,13 @@ func TestSearchAnswersIndexDifferential(t *testing.T) {
 		Tags:  []string{"scope:ephemeral"},
 	})
 	daemonAns := mustCreate(AnswerSpec{
-		Title: "Which launchd service owns unichat?",
-		Body:  `Allow com.yasyf.cc-unichat at /Users/yasyf/repos/claude/worktrees/cc-notes with "strict" NOT OR flag`,
+		Title: "Which launchd service owns worker?",
+		Body:  `Allow com.example.worker at /Users/example/repos/worktrees/cc-notes with "strict" NOT OR flag`,
 		Tags:  []string{"scope:durable", "header:daemon"},
 	})
 	mustCreate(AnswerSpec{
-		Title: "Separate com yasyf unichat words",
-		Body:  "Mentioning com and yasyf and cc-unichat apart without the dotted label",
+		Title: "Separate com example worker words",
+		Body:  "Mentioning com and example and worker apart without the dotted label",
 		Tags:  []string{"scope:durable"},
 	})
 	mustCreate(AnswerSpec{
@@ -195,9 +195,9 @@ func TestSearchAnswersIndexDifferential(t *testing.T) {
 		{name: "tombstoned excluded", query: "tombstone-only-sentinel", f: SearchFilter{Limit: -1}},
 		{name: "superseded excluded", query: "superseded-only-sentinel", f: SearchFilter{Limit: -1}},
 		{name: "expired included", query: "memcached", f: SearchFilter{Limit: -1}},
-		{name: "phrase dotted identifier", query: "com.yasyf.cc-unichat", f: SearchFilter{Limit: -1, Phrase: true}},
-		{name: "non-phrase dotted identifier", query: "com.yasyf.cc-unichat", f: SearchFilter{Limit: -1}},
-		{name: "phrase path", query: "/Users/yasyf/repos/claude/worktrees/cc-notes", f: SearchFilter{Limit: -1, Phrase: true}},
+		{name: "phrase dotted identifier", query: "com.example.worker", f: SearchFilter{Limit: -1, Phrase: true}},
+		{name: "non-phrase dotted identifier", query: "com.example.worker", f: SearchFilter{Limit: -1}},
+		{name: "phrase path", query: "/Users/example/repos/worktrees/cc-notes", f: SearchFilter{Limit: -1, Phrase: true}},
 		{name: "phrase quotes and fts operators", query: `"strict" NOT OR`, f: SearchFilter{Limit: -1, Phrase: true}},
 		{name: "phrase spaced", query: "  Spend Cap  ", f: SearchFilter{Limit: -1, Phrase: true}},
 		{name: "empty query", query: "", f: SearchFilter{Limit: -1}},
@@ -211,7 +211,7 @@ func TestSearchAnswersIndexDifferential(t *testing.T) {
 		})
 	}
 
-	if hits := assertSearchAnswersMatchOracle(t, c, "verify dotted hit", "com.yasyf.cc-unichat", SearchFilter{Limit: -1, Phrase: true}); len(hits) != 1 || hits[0].ID != daemonAns.ID {
+	if hits := assertSearchAnswersMatchOracle(t, c, "verify dotted hit", "com.example.worker", SearchFilter{Limit: -1, Phrase: true}); len(hits) != 1 || hits[0].ID != daemonAns.ID {
 		t.Fatalf("dotted phrase hits = %+v, want [%s]", hits, daemonAns.ID)
 	}
 	if hits := assertSearchAnswersMatchOracle(t, c, "verify cache label hit", "redis", SearchFilter{Labels: []string{"scope:durable", "header:cache"}, Limit: -1}); len(hits) != 1 || hits[0].ID != cacheDurable.ID {
@@ -227,7 +227,7 @@ func TestSearchAnswersIndexDifferential(t *testing.T) {
 	_, genBeforeEdit, rowsBeforeEdit := readAnswerSearchIndexMeta(t, indexPath)
 
 	clearClientCache(t, c, "folds-v7")
-	warmHits, err := c.SearchAnswers(ctx, "com.yasyf.cc-unichat", SearchFilter{Limit: -1, Phrase: true})
+	warmHits, err := c.SearchAnswers(ctx, "com.example.worker", SearchFilter{Limit: -1, Phrase: true})
 	if err != nil {
 		t.Fatalf("warm SearchAnswers after clearing folds-v7: %v", err)
 	}

@@ -90,7 +90,7 @@ func TestSplitLeavesAFoldEmptyWhenTheSetIsTooSmall(t *testing.T) {
 		wantHoldout   []string
 	}{
 		{"cc-notes' only question is held out", "q049", nil, []string{"q049"}},
-		{"the monorepo's second question selects", "q002", []string{"q002"}, nil},
+		{"a single question that hashes to selection", "q002", []string{"q002"}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -107,7 +107,7 @@ func TestGradedAndSessioned(t *testing.T) {
 	questions := []Question{
 		{ID: "graded", GoldEntityIDs: []model.EntityID{"g"}},
 		{ID: "abstain", ExpectAbstain: true},
-		{ID: "graded on a branch", GoldEntityIDs: []model.EntityID{"g"}, Session: Session{Branch: "yasyf/pulumi"}},
+		{ID: "graded on a branch", GoldEntityIDs: []model.EntityID{"g"}, Session: Session{Branch: "feature/infra"}},
 		{ID: "graded on a path", GoldEntityIDs: []model.EntityID{"g"}, Session: Session{Paths: []string{"a/b.go"}}},
 	}
 	if got := splitIDs(Graded(questions)); !slices.Equal(got, []string{"graded", "graded on a branch", "graded on a path"}) {

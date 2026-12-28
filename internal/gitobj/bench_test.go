@@ -66,10 +66,6 @@ func benchChain(b *testing.B, repo *gitobj.Repo, depth int) []model.SHA {
 	return chain
 }
 
-// BenchmarkIsAncestorShallowMiss measures the verdict a shallow monorepo pays
-// most for: an ancestor unreachable from the descendant, so the walk cannot
-// early-terminate and runs the history out. Honoring the graft bounds it at
-// benchGraftDepth commits instead of benchChainDepth.
 func BenchmarkIsAncestorShallowMiss(b *testing.B) {
 	dir := gittest.InitRepo(b)
 	writer := benchOpen(b, dir)

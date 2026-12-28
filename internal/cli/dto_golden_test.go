@@ -270,7 +270,7 @@ func TestDTOGoldens(t *testing.T) {
 
 	planFull := model.Plan{
 		ID:           "plan-full-000000000000000000000000000000",
-		Title:        "fix monorepo read performance",
+		Title:        "fix large-repo read performance",
 		Body:         "## Context\nthe plan, verbatim\n",
 		Status:       model.PlanDone,
 		Outcome:      "status 19.8s to 2.1s",

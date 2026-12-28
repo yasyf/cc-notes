@@ -179,7 +179,7 @@ def durable_kind(evt: PostToolUseEvent) -> str | None:
         ): Allow(),
         Input(
             tool="Write",
-            file="/Users/yasyf/.claude/plans/gateway-plan-memo.md",
+            file="/Users/example/.claude/plans/gateway-plan-memo.md",
             content="## Decision\n## Approach\n1. do it\n",
             decide={"durable": BinaryAnswer(p_yes=0.9, confidence=0.8), "kind": LabelAnswer(choice="plan", probabilities={"plan": 0.9}, confidence=0.9)},
         ): Allow(),
