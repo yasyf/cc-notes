@@ -39,18 +39,12 @@ from .common import (
     remember_answer_lines,
     ruling_line,
     seen_answer_ids,
-    utf8_len,
 )
 
 RELAY_POOL = 10
 RELAY_MATCH_TIMEOUT = 2
 RELAY_HEADER_SCOPE = "relay-header"
-RELAY_NOTICE_BUDGET = 600
-RELAY_FOLLOWUP_BUDGET = 420
-RELAY_HEADER_LEAD = (
-    "Before relaying what the owner wants, check his recorded answers that bear on this message and pass on his words, "
-    "never your framing."
-)
+RELAY_HEADER_LEAD = "Relay the owner's recorded words, not your framing."
 RELAY_HEADER = f"{RELAY_HEADER_LEAD} `cc-notes answer show <id>` reads one:"
 RELAY_PICK_QUESTION = PROMPT_ANSWER_INSTRUCTIONS
 CCU_RELAY_VERBS = frozenset({"steer", "ask", "decide", "task"})
@@ -113,37 +107,14 @@ def relay_header(repo: str | None) -> str:
     return f"{RELAY_HEADER_LEAD} `cc-notes --repo {shlex.quote(repo)} answer show <id>` reads one:"
 
 
-def _clip_utf8(text: str, max_bytes: int) -> str:
-    if max_bytes <= 0:
-        return ""
-    if utf8_len(text) <= max_bytes:
-        return text
-    ellipsis = "…"
-    ell_bytes = utf8_len(ellipsis)
-    if max_bytes <= ell_bytes:
-        return text.encode()[:max_bytes].decode(errors="ignore")
-    return text.encode()[: max_bytes - ell_bytes].decode(errors="ignore").rstrip() + ellipsis
-
-
-def relay_notice_header(evt: BaseHookEvent, repo: str | None) -> tuple[str | None, int]:
+def relay_notice_header(evt: BaseHookEvent, repo: str | None) -> str | None:
     first = evt.ctx.s.once("header", scope=RELAY_HEADER_SCOPE)
     repo_first = bool(repo) and evt.ctx.s.once(f"repo:{repo}", scope=RELAY_HEADER_SCOPE)
     if first:
-        return relay_header(repo), RELAY_NOTICE_BUDGET
+        return relay_header(repo)
     if repo_first and repo:
-        return f"`cc-notes --repo {shlex.quote(repo)} answer show <id>`:", RELAY_FOLLOWUP_BUDGET
-    return None, RELAY_FOLLOWUP_BUDGET
-
-
-def format_relay_notice(header: str | None, line: str, budget: int) -> tuple[str, ...]:
-    fence_overhead = 8
-    if header is not None:
-        header_cap = max(0, budget - fence_overhead - 1 - 64)
-        if utf8_len(header) > header_cap:
-            header = _clip_utf8(header, header_cap)
-        line_budget = budget - utf8_len(header) - 1 - fence_overhead
-        return (header, "```", _clip_utf8(line, line_budget), "```")
-    return ("```", _clip_utf8(line, budget - fence_overhead), "```")
+        return f"`cc-notes --repo {shlex.quote(repo)} answer show <id>`:"
+    return None
 
 
 def configured_repos() -> tuple[str, ...]:
@@ -656,6 +627,6 @@ def surface_owner_rulings_before_relay(evt: BaseHookEvent) -> HookResult | None:
             line = ruling_line(answer)
             if not remember_answer_lines(evt, {choice: line}):
                 return None
-            header, budget = relay_notice_header(evt, repo)
-            return evt.warn(*format_relay_notice(header, line, budget))
+            header = relay_notice_header(evt, repo)
+            return evt.warn(header, "```", line, "```") if header else evt.warn("```", line, "```")
     return None

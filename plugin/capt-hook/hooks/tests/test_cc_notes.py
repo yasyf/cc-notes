@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -216,10 +217,8 @@ from hooks.compact import (
 from hooks.relay import (
     CcuMcpRelay,
     OTHER_RULING,
-    RELAY_FOLLOWUP_BUDGET,
     RELAY_HEADER,
     RELAY_HEADER_LEAD,
-    RELAY_NOTICE_BUDGET,
     RELAY_PICK_QUESTION,
     SLOWER_RULING,
     relayed_text,
@@ -9079,131 +9078,65 @@ def test_relay_hooks_ccn_repos_pooling(monkeypatch, tmp_path) -> None:
 
 def test_relay_session_dedupe_header_and_byte_bounds(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
-    slower_rows = json.loads(SLOWER_RULING)
-    other_rows = json.loads(OTHER_RULING)
-    slower_only = json.dumps([slower_rows[0]])
-    mixed_rows = json.dumps([slower_rows[0], other_rows[0]])
-    slower_id = slower_rows[0]["id"]
-    other_id = other_rows[0]["id"]
-    replica_id = slower_rows[1]["id"]
+    slower_rows, other_rows = json.loads(SLOWER_RULING), json.loads(OTHER_RULING)
+    slower_only, mixed_rows = json.dumps([slower_rows[0]]), json.dumps([slower_rows[0], other_rows[0]])
+    slower_id, replica_id, other_id = slower_rows[0]["id"], slower_rows[1]["id"], other_rows[0]["id"]
 
     def run_turn(session_name: str, outputs: dict[str | None, str | None], choice: str, env: dict[str, str] | None = None):
-        evt = mock_tool_event(
-            tool="SendMessage",
-            tool_input={"to": "worker", "message": "He ruled the slower option out."},
-            cwd=str(tmp_path),
-            session_dir=tmp_path / session_name,
-        )
+        evt = mock_tool_event(tool="SendMessage", tool_input={"to": "worker", "message": "He ruled the slower option out."}, cwd=str(tmp_path), session_dir=tmp_path / session_name)
         decide_options: list[list[str]] = []
-
-        def fake_cli(argv, **_kwargs):
-            repo = argv[argv.index("--repo") + 1] if "--repo" in argv else None
-            return outputs.get(repo)
-
-        def fake_decide(_state, questions, **_kwargs):
-            decide_options.append(list(questions["answer"].options))
-            return Decision({"answer": LabelAnswer(choice=choice, probabilities={choice: 0.9}, confidence=0.9)}, "stub", 0, 0.0)
-
-        monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
-        monkeypatch.setattr(evt.ctx, "decide", fake_decide)
-        overrides = reqenv.RequestOverrides(env=env or {}, cwd=str(tmp_path), client_ppid=0, session_id=session_name)
-        with reqenv.use_request(overrides):
+        monkeypatch.setattr(evt.ctx, "call_cli", lambda argv, **_kw: outputs.get(argv[argv.index("--repo") + 1] if "--repo" in argv else None))
+        monkeypatch.setattr(evt.ctx, "decide", lambda _s, qs, **_kw: decide_options.append(list(qs["answer"].options)) or Decision({"answer": LabelAnswer(choice=choice, probabilities={choice: 0.9}, confidence=0.9)}, "stub", 0, 0.0))
+        with reqenv.use_request(reqenv.RequestOverrides(env=env or {}, cwd=str(tmp_path), client_ppid=0, session_id=session_name)):
             return surface_owner_rulings_before_relay(evt), decide_options
 
     first, first_opts = run_turn("sess-a", {None: slower_only}, slower_id)
-    check(
-        "relay dedupe: first firing emits full header within RELAY_NOTICE_BUDGET",
-        first is not None
-        and first.message.startswith(RELAY_HEADER)
-        and "02550b0" in first.message
-        and len(first.message.encode()) <= RELAY_NOTICE_BUDGET
-        and first_opts == [[NO_ANSWER, slower_id]],
-        repr((first, first_opts)),
-    )
-
     repeat, repeat_opts = run_turn("sess-a", {None: slower_only}, slower_id)
-    check(
-        "relay dedupe: repeat of seen answer emits nothing and skips decide",
-        repeat is None and repeat_opts == [],
-        repr((repeat, repeat_opts)),
-    )
-
     mixed, mixed_opts = run_turn("sess-a", {None: mixed_rows}, other_id)
-    check(
-        "relay dedupe: mixed old/new excludes seen id, omits repeated header, fits RELAY_FOLLOWUP_BUDGET",
-        mixed is not None
-        and mixed_opts == [[NO_ANSWER, other_id]]
-        and "a1b2c3d" in mixed.message
-        and "02550b0" not in mixed.message
-        and RELAY_HEADER_LEAD not in mixed.message
-        and len(mixed.message.encode()) <= RELAY_FOLLOWUP_BUDGET
-        and len(mixed.message.encode()) < len(first.message.encode()),
-        repr((mixed, mixed_opts)),
-    )
-
     empty_delta, empty_opts = run_turn("sess-a", {None: mixed_rows}, other_id)
-    check(
-        "relay dedupe: all-seen delta emits nothing and skips decide",
-        empty_delta is None and empty_opts == [],
-        repr((empty_delta, empty_opts)),
-    )
-
     other_sess, other_sess_opts = run_turn("sess-b", {None: slower_only}, slower_id)
     check(
-        "relay dedupe: separate session sees fresh answer with full header",
-        other_sess is not None
-        and other_sess.message.startswith(RELAY_HEADER)
-        and "02550b0" in other_sess.message
-        and other_sess_opts == [[NO_ANSWER, slower_id]],
-        repr((other_sess, other_sess_opts)),
+        "relay dedupe: first/repeat/mixed/empty-delta/new-session and byte bounds",
+        len(RELAY_HEADER.encode()) <= 100
+        and first is not None and first.message.startswith(RELAY_HEADER) and "02550b0" in first.message
+        and len(first.message.encode()) <= 200 and first_opts == [[NO_ANSWER, slower_id]]
+        and repeat is None and repeat_opts == []
+        and mixed is not None and mixed_opts == [[NO_ANSWER, other_id]] and "a1b2c3d" in mixed.message
+        and "02550b0" not in mixed.message and RELAY_HEADER_LEAD not in mixed.message
+        and len(mixed.message.encode()) <= 100 and len(mixed.message.encode()) < len(first.message.encode())
+        and empty_delta is None and empty_opts == []
+        and other_sess is not None and other_sess.message.startswith(RELAY_HEADER) and other_sess_opts == [[NO_ANSWER, slower_id]],
+        repr((first, repeat, mixed, empty_delta, other_sess)),
     )
 
-    repos_env = {"HOOKS_CCN_REPOS": os.pathsep.join(("/repos/one", "/repos/two"))}
-    repo_t1, _ = run_turn("sess-repo", {"/repos/one": slower_only, "/repos/two": OTHER_RULING}, slower_id, env=repos_env)
-    repo_t2, _ = run_turn("sess-repo", {"/repos/one": slower_only, "/repos/two": OTHER_RULING}, other_id, env=repos_env)
-    repo_t3, _ = run_turn("sess-repo", {"/repos/one": slower_only, "/repos/two": json.dumps([slower_rows[1]])}, replica_id, env=repos_env)
+    long_repo = "/repos/" + "owner path/" * 32 + "notes repo"
+    repos_env = {"HOOKS_CCN_REPOS": os.pathsep.join(("/repos/one", long_repo))}
+    repo_t1, _ = run_turn("sess-repo", {"/repos/one": slower_only, long_repo: OTHER_RULING}, slower_id, env=repos_env)
+    repo_t2, _ = run_turn("sess-repo", {"/repos/one": slower_only, long_repo: OTHER_RULING}, other_id, env=repos_env)
+    repo_t3, _ = run_turn("sess-repo", {"/repos/one": slower_only, long_repo: json.dumps([slower_rows[1]])}, replica_id, env=repos_env)
+    quoted_cmd = f"`cc-notes --repo {shlex.quote(long_repo)} answer show <id>`:"
     check(
-        "relay dedupe: multi-repo follow-up omits prose lead, names new repo once, omits repeated repo",
-        repo_t1 is not None
-        and RELAY_HEADER_LEAD in repo_t1.message
-        and "--repo /repos/one" in repo_t1.message
-        and repo_t2 is not None
-        and RELAY_HEADER_LEAD not in repo_t2.message
-        and "--repo /repos/two" in repo_t2.message
-        and len(repo_t2.message.encode()) <= RELAY_FOLLOWUP_BUDGET
-        and repo_t3 is not None
-        and RELAY_HEADER_LEAD not in repo_t3.message
-        and "--repo /repos/two" not in repo_t3.message
-        and "1882534" in repo_t3.message
-        and len(repo_t3.message.encode()) <= RELAY_FOLLOWUP_BUDGET,
+        "relay repos: preserves full quoted lookup path once and drops repeated header",
+        repo_t1 is not None and RELAY_HEADER_LEAD in repo_t1.message and "--repo /repos/one" in repo_t1.message
+        and repo_t2 is not None and RELAY_HEADER_LEAD not in repo_t2.message
+        and quoted_cmd in repo_t2.message and "keep the retry loop bounded to three tries" in repo_t2.message
+        and repo_t3 is not None and RELAY_HEADER_LEAD not in repo_t3.message
+        and long_repo not in repo_t3.message and "1882534" in repo_t3.message and len(repo_t3.message.encode()) <= 180,
         repr((repo_t1, repo_t2, repo_t3)),
     )
 
-    long_a = {
-        "id": "cjk1000000000000000000000000000000000001",
-        "title": "包" * 160,
-        "body": "語" * 240,
-        "tags": ["from:owner", "scope:durable"],
-        "updated_at": "2026-12-09T05:55:33Z",
-    }
-    long_b = {
-        "id": "cjk2000000000000000000000000000000000002",
-        "title": "案" * 160,
-        "body": "答" * 240,
-        "tags": ["from:owner", "scope:durable"],
-        "updated_at": "2026-12-09T05:56:33Z",
-    }
+    long_a = {"id": "cjk1000000000000000000000000000000000001", "title": "包" * 160, "body": "語" * 240, "tags": ["from:owner", "scope:durable"], "updated_at": "2026-12-09T05:55:33Z"}
+    long_b = {"id": "cjk2000000000000000000000000000000000002", "title": "案" * 160, "body": "答" * 240, "tags": ["from:owner", "scope:durable"], "updated_at": "2026-12-09T05:56:33Z"}
     big_t1, _ = run_turn("sess-bounds", {None: json.dumps([long_a])}, long_a["id"])
     big_t2, _ = run_turn("sess-bounds", {None: json.dumps([long_a, long_b])}, long_b["id"])
+    cjk_ans_bytes = len(("語" * 240).encode())
     check(
-        "relay bounds: multibyte first and follow-up notices stay within UTF-8 byte caps",
-        big_t1 is not None
-        and len(big_t1.message.encode()) <= RELAY_NOTICE_BUDGET
-        and big_t1.message.endswith("…\n```")
-        and big_t2 is not None
-        and RELAY_HEADER_LEAD not in big_t2.message
-        and len(big_t2.message.encode()) <= RELAY_FOLLOWUP_BUDGET
-        and big_t2.message.endswith("…\n```"),
+        "relay CJK: preserves full answer words while bounding question and header overhead",
+        big_t1 is not None and "語" * 240 in big_t1.message and "包" * 160 not in big_t1.message
+        and len(big_t1.message.encode()) <= 1120 and len(big_t1.message.encode()) - cjk_ans_bytes <= 390
+        and big_t2 is not None and RELAY_HEADER_LEAD not in big_t2.message and "答" * 240 in big_t2.message
+        and len(big_t2.message.encode()) <= 1020 and len(big_t2.message.encode()) - cjk_ans_bytes <= 300
+        and len(big_t2.message.encode()) < len(big_t1.message.encode()),
         repr((big_t1 and len(big_t1.message.encode()), big_t2 and len(big_t2.message.encode()))),
     )
 
