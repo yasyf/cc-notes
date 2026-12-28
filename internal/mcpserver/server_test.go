@@ -340,10 +340,11 @@ func TestListToolsInventory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list tools: %v", err)
 	}
-	names := map[string]bool{}
-	for _, tool := range res.Tools {
-		names[tool.Name] = true
+	got := make([]string, len(res.Tools))
+	for i, tool := range res.Tools {
+		got[i] = tool.Name
 	}
+	slices.Sort(got)
 
 	want := []string{
 		"answer_add",
@@ -365,19 +366,17 @@ func TestListToolsInventory(t *testing.T) {
 		"status",
 		"task_add",
 	}
-	got := sortedKeys(names)
 	if !slices.Equal(got, want) {
 		t.Errorf("registered tools = %v (%d), want %v (%d)", got, len(got), want, len(want))
 	}
-	for _, absent := range []string{
-		"doc_add", "note_edit", "note_show", "task_done", "task_claim",
-		"investigation_open", "runbook_add", "ledger_add", "ledger_list",
-		"papercut_list", "plan_done", "plan_show", "sync", "attachment_get",
-		"mcp", "init", "service", "gc",
-	} {
-		if names[absent] {
-			t.Errorf("excluded tool %q was registered", absent)
-		}
+
+	const maxToolListBytes = 19_000
+	wire, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal tools/list: %v", err)
+	}
+	if len(wire) > maxToolListBytes {
+		t.Errorf("tools/list payload = %d bytes, want <= %d", len(wire), maxToolListBytes)
 	}
 
 	cat := mcpserver.NewCatalog(mcpserver.Config{})
@@ -542,15 +541,6 @@ func reapedPID(t *testing.T) int {
 	pid := cmd.Process.Pid
 	_ = cmd.Wait()
 	return pid
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }
 
 func TestRetainedStoreServesToolCalls(t *testing.T) {
