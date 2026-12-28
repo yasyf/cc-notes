@@ -1,10 +1,14 @@
 # MCP tool results, properties, and CLI-only commands
 
-- **Exposed MCP tools (18):** `status`, `relevant`, `search`, `show`,
-  `note_add`, `task_add`, `log_add`, `log_append`, `plan_add`, `plan_comment`,
-  `answer_add`, `answer_list`, `answer_show`, `answer_search`, `ledger_show`,
-  `ledger_row_list`, `ledger_row_set`, and `papercut`. Run `ccn --help` (or
-  `ccn <noun> --help`) for the full CLI surface.
+MCP exposes the frequent operations directly:
+
+- Orient and read: status, relevant (run on a path before editing unfamiliar code), search (ranked across every kind), show (full record for any id prefix).
+- User answers and decisions: answer_add (question verbatim as title, chosen answer in body), answer_list, answer_search, answer_show.
+- Notes, tasks, plans: note_add, task_add (backlog: true for the shared backlog), plan_add (whole plan verbatim in body; approved: true when signed off), plan_comment.
+- Ledgers and logs: ledger_show, ledger_row_list, ledger_row_set; log_add, log_append; papercut (one-paragraph friction complaint).
+
+The full surface — docs, investigations, runbooks, sprints, projects, sync, reconcile, history, blame, attachments, and edits/transitions not listed above — is available through the ccn CLI; run `ccn --help` (or `ccn <noun> --help`).
+
 - **Summaries vs. full records:** Listings and write acks return compact
   summaries without bodies/entries/comments/criteria/steps/runs (answer
   summaries include `body`). `show`, `answer_show`, and `ledger_show` return
