@@ -1,10 +1,10 @@
 ---
 name: papercut-triage
 description: >-
-  Triage a repo's cc-notes papercut journal: cluster entries on root cause in a
-  triage ledger and route each recurring cluster to a backlog task or the doc
-  line that should carry the fix. Use to triage, cluster, sweep or act on
-  papercuts, pick friction to fix, or mark or list resolved or stale ones.
+  Use to triage, cluster, sweep or act on cc-notes papercuts, pick friction to
+  fix, or mark or list resolved or stale ones. Clusters on root cause in a
+  ledger and routes recurring clusters to a backlog task or the doc line that
+  should carry the fix.
 allowed-tools: Bash(cc-notes:*), Read
 ---
 
