@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 
 	bolt "go.etcd.io/bbolt"
@@ -128,13 +127,8 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 			if err != nil {
 				return err
 			}
-			if row.Deleted || row.Superseded || row.StaleAt != 0 {
+			if row.Deleted || row.Superseded || row.StaleAt != 0 || !containsAll(row.Labels, labels) {
 				return nil
-			}
-			for _, label := range labels {
-				if !slices.Contains(row.Labels, label) {
-					return nil
-				}
 			}
 			selected[row.ID] = len(corpus.Answers)
 			corpus.Answers = append(corpus.Answers, row)
@@ -219,17 +213,7 @@ func (s *Store) unindexedAnswerMatches(ctx context.Context, labels, asked []stri
 		if err := ctx.Err(); err != nil {
 			return AnswerMatchCorpus{}, err
 		}
-		if answer.StaleAt != 0 {
-			continue
-		}
-		matched := true
-		for _, label := range labels {
-			if !slices.Contains(answer.Tags, label) {
-				matched = false
-				break
-			}
-		}
-		if !matched {
+		if answer.StaleAt != 0 || !containsAll(answer.Tags, labels) {
 			continue
 		}
 		row := projectQueryMetadata(binding, answer.Head, answer)

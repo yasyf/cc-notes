@@ -470,7 +470,7 @@ func (c *Client) relevantVerdicts(ctx context.Context, scored []RelevantEntry, i
 }
 
 func anchorsNear(anchors []model.Anchor, p string) bool {
-	return hasAnchorIn(anchors, model.AnchorPath, p) || deepestDirAnchor(anchors, p) != ""
+	return hasAnchor(anchors, model.AnchorPath, p) || deepestDirAnchor(anchors, p) != ""
 }
 
 func (c *Client) relevantPath(ctx context.Context, target string) (string, error) {
@@ -570,13 +570,11 @@ func (c *Client) entryVerdict(ctx context.Context, e RelevantEntry, in *relevant
 // (ids are unique across kinds), so the ranking is fully deterministic
 // regardless of the sort's stability.
 func compareScored(a, b RelevantEntry) int {
-	if c := cmp.Compare(b.Score, a.Score); c != 0 {
-		return c
-	}
-	if c := cmp.Compare(b.updatedAt(), a.updatedAt()); c != 0 {
-		return c
-	}
-	return cmp.Compare(a.id(), b.id())
+	return cmp.Or(
+		cmp.Compare(b.Score, a.Score),
+		cmp.Compare(b.updatedAt(), a.updatedAt()),
+		cmp.Compare(a.id(), b.id()),
+	)
 }
 
 // crossAuthorSet returns the set of paths in the range base..head touched by a
@@ -639,7 +637,7 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 		reasons = append(reasons, reason)
 	}
 
-	if hasAnchorIn(anchors, model.AnchorPath, p) {
+	if hasAnchor(anchors, model.AnchorPath, p) {
 		add(scorePath, reasonPath)
 		nearPaths = append(nearPaths, p)
 	}
@@ -647,7 +645,7 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 		add(scoreDir, reasonDir)
 		nearPaths = append(nearPaths, d)
 	}
-	if branch != "" && hasAnchorIn(anchors, model.AnchorBranch, string(branch)) {
+	if branch != "" && hasAnchor(anchors, model.AnchorBranch, string(branch)) {
 		add(scoreBranch, reasonBranch)
 	}
 	if head != "" {
@@ -687,12 +685,6 @@ func (c *Client) scoreAnchors(ctx context.Context, anchors []model.Anchor, p str
 	}
 	sortReasons(reasons)
 	return score, reasons, nil
-}
-
-// hasAnchorIn reports whether anchors contains an anchor of the given kind and
-// value.
-func hasAnchorIn(anchors []model.Anchor, kind model.AnchorKind, value string) bool {
-	return slices.Contains(anchors, model.Anchor{Kind: kind, Value: value})
 }
 
 // sortReasons orders the matched reasons into the fixed priority order.
