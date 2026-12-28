@@ -292,8 +292,12 @@ COMMITMENT_FIELDS = (("words", "words: "), ("owner", "owner: "), ("done", "done 
 UNSOURCED_RESTRICTION_PREFIX = "Unsourced restriction from the summary, verify it against the records before relying on it or dropping it: "
 PRECOMPACT_STEERING = (
     "```\n"
-    "Carry every owner order and permission verbatim, with its time and cc-notes answer id. "
-    "Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`. "
+    "After this compaction a hook brings back every open session commitment and recorded owner answer, "
+    "so leave their text out of the summary and name an answer only by its cc-notes id. "
+    "Quote an owner order or permission, with its time, only when no cc-notes answer records it. "
+    "Give each restriction that still binds open work one line in your own words with its source: "
+    "an answer id, a `cci` seq or a `path:line`. "
+    "Drop finished work, even when the previous summary carries it. "
     'Never write "standing constraints", "all in force" or "verbatim from prior summary".\n'
     "```"
 )
@@ -555,16 +559,14 @@ def _select_in_force_orders(evt: BaseHookEvent, turns: Sequence[_OwnerTurn]) -> 
     tests={
         Input(): Warn(
             pattern=(
-                r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
-                r"Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`\. "
-                r'Never write "standing constraints", "all in force" or "verbatim from prior summary"\.'
+                r"leave their text out of the summary and name an answer only by its cc-notes id\. "
+                r"Quote an owner order or permission, with its time, only when no cc-notes answer records it\."
             )
         ),
         Input(env={"CAPT_HOOK_PROVIDER": "pi"}): Warn(
             pattern=(
-                r"Carry every owner order and permission verbatim, with its time and cc-notes answer id\. "
-                r"Carry every restriction with its source: an answer id, a `cci` seq or a `path:line`\. "
-                r'Never write "standing constraints", "all in force" or "verbatim from prior summary"\.'
+                r"leave their text out of the summary and name an answer only by its cc-notes id\. "
+                r"Quote an owner order or permission, with its time, only when no cc-notes answer records it\."
             )
         ),
     },
