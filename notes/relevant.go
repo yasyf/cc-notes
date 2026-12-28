@@ -13,7 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
-	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -163,16 +163,30 @@ type relevantReachability struct {
 	in        *relevantInputs
 	loaded    bool
 	ancestors map[model.SHA]struct{}
+	memo      map[model.SHA]bool
 }
 
 func (r *relevantReachability) contains(ctx context.Context, sha model.SHA) (bool, error) {
+	if !r.in.gitHistory {
+		if ok, seen := r.memo[sha]; seen {
+			return ok, nil
+		}
+		ok, err := r.client.s.ContextRepo.IsAncestor(ctx, sha, r.in.head)
+		if err != nil && !errors.Is(err, gitobj.ErrCommitNotFound) {
+			return false, err
+		}
+		if r.memo == nil {
+			r.memo = make(map[model.SHA]bool)
+		}
+		r.memo[sha] = ok
+		return ok, nil
+	}
 	if !r.loaded {
 		ancestors, err := r.client.s.Git.AncestorSet(ctx, r.in.head)
 		if err != nil {
 			return false, err
 		}
-		r.ancestors = ancestors
-		r.loaded = true
+		r.ancestors, r.loaded = ancestors, true
 	}
 	_, ok := r.ancestors[sha]
 	return ok, nil
@@ -224,11 +238,10 @@ func (c *Client) Relevant(ctx context.Context, target string, filter RelevantFil
 func (c *Client) relevantScored(ctx context.Context, in *relevantInputs, filter RelevantFilter) ([]RelevantEntry, error) {
 	p := in.path
 	pinned := &Client{s: c.s.Pinned(in.tips)}
-	metadata, indexed, err := c.s.StatusMetadata(ctx, relevantKinds...)
+	metadata, indexed, err := c.s.AnchoredStatusMetadata(ctx, in.tips, relevantKinds...)
 	if err != nil {
 		return nil, err
 	}
-	indexed = indexed && capturedTips(metadata.Records, in.tips)
 	var candidates []RelevantEntry
 	if indexed {
 		candidates = relevantStubs(metadata.Records)
@@ -396,22 +409,6 @@ func relevantStubs(rows []store.StatusRecord) []RelevantEntry {
 		stubs = append(stubs, e)
 	}
 	return stubs
-}
-
-// capturedTips reports whether rows describe exactly the entities, at exactly
-// the tips, that the relevance inputs captured: the index refreshes only from
-// a capture of its own, so a ref that moved between the two leaves the
-// snapshot listing to answer for the inputs' universe.
-func capturedTips(rows []store.StatusRecord, tips map[string]model.SHA) bool {
-	if len(rows) != len(tips) {
-		return false
-	}
-	for _, row := range rows {
-		if tips[refs.For(row.Kind, row.ID)] != row.Tip {
-			return false
-		}
-	}
-	return true
 }
 
 // loadRelevant replaces each scored stub with its entity folded at the
@@ -582,24 +579,6 @@ func compareScored(a, b RelevantEntry) int {
 	return cmp.Compare(a.id(), b.id())
 }
 
-// resolveRelevantBranch returns the branch to weigh against: flag verbatim when
-// set (assumed already validated), otherwise the current branch, or "" on a
-// detached HEAD with no resolvable branch (branch signals are then skipped
-// rather than an error).
-func (c *Client) resolveRelevantBranch(ctx context.Context, flag string) (model.Branch, error) {
-	if flag != "" {
-		return model.Branch(flag), nil
-	}
-	branch, err := c.s.Git.CurrentBranch(ctx)
-	if errors.Is(err, ErrDetachedHead) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return branch, nil
-}
-
 // crossAuthorSet returns the set of paths in the range base..head touched by a
 // teammate but never by me — the files whose recent changes I have not seen. It
 // is empty when head is unborn or the two share no merge base, and an error
@@ -643,23 +622,6 @@ func hasOther(emails []string, me string) bool {
 		}
 	}
 	return false
-}
-
-// resolveRelevantBase returns the base reference for cross-author detection: the
-// flag verbatim when set, otherwise the remote default branch, falling back to
-// "main" when origin/HEAD is unset.
-func (c *Client) resolveRelevantBase(ctx context.Context, flag string) (model.Branch, error) {
-	if flag != "" {
-		return model.Branch(flag), nil
-	}
-	base, err := c.s.Git.DefaultBranch(ctx)
-	if errors.Is(err, gitcmd.ErrNoDefaultBranch) {
-		return "main", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return base, nil
 }
 
 // scoreAnchors sums every relevance signal the anchors match against the target
