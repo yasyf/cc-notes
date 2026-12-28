@@ -8819,7 +8819,7 @@ def test_precompact_restore_replaces_queued_parts(monkeypatch, tmp_path) -> None
         monkeypatch.setattr(
             prompt.ctx,
             "call_cli",
-            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
+            stub_cli({**restore_show_stubs([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
         )
         parts = [restore_after_precompact(prompt)]
         while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=pi_dir))) is not None:
