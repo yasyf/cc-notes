@@ -86,14 +86,18 @@ func (q queryMetadataSource) matchValues(tx *bolt.Tx, index, prefix []byte, visi
 	return nil
 }
 
-func (q queryMetadataSource) rowBytes(tx *bolt.Tx, bucket []byte, id model.EntityID) ([]byte, error) {
+func (q queryMetadataSource) rowBytes(
+	tx *bolt.Tx, bucket []byte, id model.EntityID,
+) ([]byte, error) {
 	if q.retained != nil {
 		return q.retained.get(queryPostingKey(bucket, []byte(id)))
 	}
 	return queryMetadataBinding(tx, q.binding).Bucket(bucket).Get([]byte(id)), nil
 }
 
-func decodeAnswerMatchRow(tx *bolt.Tx, source queryMetadataSource, data []byte) (AnswerMatchRow, error) {
+func decodeAnswerMatchRow(
+	tx *bolt.Tx, source queryMetadataSource, data []byte,
+) (AnswerMatchRow, error) {
 	var row AnswerMatchRow
 	if err := json.Unmarshal(data, &row); err != nil {
 		return AnswerMatchRow{}, err
@@ -102,8 +106,11 @@ func decodeAnswerMatchRow(tx *bolt.Tx, source queryMetadataSource, data []byte) 
 	if err != nil {
 		return AnswerMatchRow{}, err
 	}
-	if row.Version != queryMetadataVersion(source.kind) || row.Binding != source.binding || row.Tip == "" || row.Tip != tip {
-		return AnswerMatchRow{}, fmt.Errorf("answer ranking metadata differs from captured %s", row.ID)
+	if row.Version != queryMetadataVersion(source.kind) ||
+		row.Binding != source.binding || row.Tip == "" || row.Tip != tip {
+		return AnswerMatchRow{}, fmt.Errorf(
+			"answer ranking metadata differs from captured %s", row.ID,
+		)
 	}
 	return row, nil
 }
@@ -140,7 +147,9 @@ func (s *Store) IndexedAnswerMatches(ctx context.Context, labels, asked []string
 		} else {
 			prefix := append(queryMetadataLabelPrefix(model.KindAnswer, labels[0]), 0)
 			err = source.matchValues(tx, queryMetadataLabelsBucket, prefix, func(id []byte) error {
-				data, err := source.rowBytes(tx, queryMetadataAnswerRankingBucket, model.EntityID(id))
+				data, err := source.rowBytes(
+					tx, queryMetadataAnswerRankingBucket, model.EntityID(id),
+				)
 				if err != nil {
 					return err
 				}

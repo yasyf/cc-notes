@@ -181,7 +181,9 @@ func (c *Client) appendAnswer(ctx context.Context, id model.EntityID, ops []mode
 func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer, error) {
 	anchors := requestedAnchors(f.Anchor)
 	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
-		if answers, hit, err := c.s.IndexedAnchoredAnswers(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+		if answers, hit, err := c.s.IndexedAnchoredAnswers(
+			ctx, f.Labels, anchors, listOpts(f),
+		); err != nil || hit {
 			return filteredAnswers(answers, f), err
 		}
 	}
@@ -199,7 +201,7 @@ func (c *Client) Answers(ctx context.Context, f DocumentFilter) ([]model.Answer,
 }
 
 func filteredAnswers(answers []model.Answer, f DocumentFilter) []model.Answer {
-	return filteredDocuments(answers, func(a model.Answer) []model.Anchor { return a.Anchors }, f)
+	return filteredDocuments(answers, answerRanker.anchors, f)
 }
 
 // SearchAnswers ranks the live answer set against query, mirroring SearchNotes:

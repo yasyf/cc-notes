@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import datetime
@@ -788,7 +788,20 @@ def parse_answers(out: str | None) -> list[dict[str, Any]]:
 
 def _parse_answer(raw: str | None, answer_id: str) -> dict[str, Any] | None:
     row = parse_status(raw)
-    return row if isinstance(row.get("id"), str) and row["id"] and ids_match(row["id"], answer_id) else None
+    rid = row.get("id")
+    return row if isinstance(rid, str) and rid and ids_match(rid, answer_id) else None
+
+
+def _fetch_answer_map(
+    ids: list[str],
+    fetch: Callable[[str], dict[str, Any] | None],
+    max_workers: int,
+) -> dict[str, dict[str, Any] | None]:
+    if len(ids) == 1:
+        return {ids[0]: fetch(ids[0])}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        jobs = [(aid, pool.submit(contextvars.copy_context().run, fetch, aid)) for aid in ids]
+        return {aid: fut.result() for aid, fut in jobs}
 
 
 def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
@@ -799,13 +812,7 @@ def current_answers(evt: BaseHookEvent, ids: list[str]) -> list[dict[str, Any]]:
 
     frontier = list(dict.fromkeys(ids))
     while frontier:
-        if len(frontier) == 1:
-            rows[frontier[0]] = fetch(frontier[0])
-        else:
-            with ThreadPoolExecutor(max_workers=min(len(frontier), 8)) as pool:
-                futures = {aid: pool.submit(contextvars.copy_context().run, fetch, aid) for aid in frontier}
-                for aid, future in futures.items():
-                    rows[aid] = future.result()
+        rows.update(_fetch_answer_map(frontier, fetch, min(len(frontier), 8)))
         frontier = list(
             dict.fromkeys(
                 nxt
@@ -1002,26 +1009,14 @@ def _hydrate_dense_answers(
     timeout: int | None = None,
     env: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    missing = [a for a in answers if not (a.get("retrieval_text") or "").strip()]
+    missing = [a["id"] for a in answers if not (a.get("retrieval_text") or "").strip()]
     if not missing:
         return answers
-    if len(missing) == 1:
-        hydrated = {missing[0]["id"]: _show_answer(evt, missing[0]["id"], repo=repo, timeout=timeout, env=env)}
-    else:
-        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
-            futures = {
-                a["id"]: pool.submit(
-                    contextvars.copy_context().run,
-                    _show_answer,
-                    evt,
-                    a["id"],
-                    repo=repo,
-                    timeout=timeout,
-                    env=env,
-                )
-                for a in missing
-            }
-            hydrated = {aid: future.result() for aid, future in futures.items()}
+    hydrated = _fetch_answer_map(
+        missing,
+        lambda aid: _show_answer(evt, aid, repo=repo, timeout=timeout, env=env),
+        len(missing),
+    )
     return [hydrated.get(a["id"]) or a for a in answers]
 
 

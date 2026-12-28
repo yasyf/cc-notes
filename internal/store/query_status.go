@@ -60,11 +60,15 @@ func (s *Store) StatusMetadata(ctx context.Context, kinds ...model.Kind) (Status
 }
 
 // AnchoredStatusMetadata reads live, anchored metadata rows whose tips match expectedTips.
-func (s *Store) AnchoredStatusMetadata(ctx context.Context, expectedTips map[string]model.SHA, kinds ...model.Kind) (StatusMetadata, bool, error) {
+func (s *Store) AnchoredStatusMetadata(
+	ctx context.Context, expectedTips map[string]model.SHA, kinds ...model.Kind,
+) (StatusMetadata, bool, error) {
 	return s.statusMetadata(ctx, expectedTips, true, kinds...)
 }
 
-func (s *Store) statusMetadata(ctx context.Context, expectedTips map[string]model.SHA, anchoredOnly bool, kinds ...model.Kind) (StatusMetadata, bool, error) {
+func (s *Store) statusMetadata(
+	ctx context.Context, expectedTips map[string]model.SHA, anchoredOnly bool, kinds ...model.Kind,
+) (StatusMetadata, bool, error) {
 	var result StatusMetadata
 	var hit bool
 	read := func(tx *bolt.Tx) error {

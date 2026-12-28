@@ -707,29 +707,32 @@ func dwimCandidates(name string) []string {
 }
 
 func (in *relevantInputs) prestampConfig() map[string]fileStamp {
-	paths := []string{joinPath(in.commonDir, "config"), joinPath(in.gitDir, "config.worktree")}
+	pre := make(map[string]fileStamp, 8)
+	add := func(p string) {
+		if _, seen := pre[p]; p != "" && !seen {
+			pre[p] = stampOf(p)
+		}
+	}
+	add(joinPath(in.commonDir, "config"))
+	add(joinPath(in.gitDir, "config.worktree"))
 	if sys := os.Getenv("GIT_CONFIG_SYSTEM"); sys != "" {
-		paths = append(paths, sys)
+		add(sys)
 	} else {
-		paths = append(paths, "/etc/gitconfig", filepath.Join(filepath.Dir(filepath.Dir(in.git)), "etc", "gitconfig"))
+		add("/etc/gitconfig")
+		add(filepath.Join(filepath.Dir(filepath.Dir(in.git)), "etc", "gitconfig"))
 		if resolved, err := filepath.EvalSymlinks(in.git); err == nil {
-			paths = append(paths, filepath.Join(filepath.Dir(filepath.Dir(resolved)), "etc", "gitconfig"))
+			add(filepath.Join(filepath.Dir(filepath.Dir(resolved)), "etc", "gitconfig"))
 		}
 	}
 	if global := os.Getenv("GIT_CONFIG_GLOBAL"); global != "" {
-		paths = append(paths, global)
+		add(global)
 	} else {
 		if home := os.Getenv("HOME"); home != "" {
-			paths = append(paths, joinPath(home, ".gitconfig"), joinPath(home, ".config/git/config"))
+			add(joinPath(home, ".gitconfig"))
+			add(joinPath(home, ".config/git/config"))
 		}
 		if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-			paths = append(paths, joinPath(xdg, "git/config"))
-		}
-	}
-	pre := make(map[string]fileStamp, len(paths))
-	for _, p := range paths {
-		if _, seen := pre[p]; !seen {
-			pre[p] = stampOf(p)
+			add(joinPath(xdg, "git/config"))
 		}
 	}
 	return pre
@@ -804,7 +807,8 @@ func (in *relevantInputs) watchConfig(ctx context.Context) error {
 		in.revalidate = true
 	}
 	in.staleAfter = defaultNoteStaleAfter
-	if _, ok := os.LookupEnv(noteStaleAfterEnv); ok || in.configured(strings.ToLower(noteStaleAfterConfig)) {
+	_, envSet := os.LookupEnv(noteStaleAfterEnv)
+	if envSet || in.configured(strings.ToLower(noteStaleAfterConfig)) {
 		if in.staleAfter, err = in.client.NoteStaleAfter(ctx); err != nil {
 			return err
 		}
@@ -1013,18 +1017,18 @@ func (in *relevantInputs) watchBranch(ctx context.Context) error {
 	}
 	branch := model.Branch(in.filter.Branch)
 	if branch == "" && !in.noCache {
-		if target := in.symrefs["HEAD"]; target != "" && in.symrefs[target] == "" {
-			if short, ok := strings.CutPrefix(target, "refs/heads/"); ok && short != "" && short != ".invalid" {
-				branch = model.Branch(short)
-			}
+		target := in.symrefs["HEAD"]
+		short, ok := strings.CutPrefix(target, "refs/heads/")
+		if ok && in.symrefs[target] == "" && short != "" && short != ".invalid" {
+			branch = model.Branch(short)
 		}
 	}
 	if branch == "" {
-		b, err := in.client.s.Git.CurrentBranch(ctx)
-		if err != nil && !errors.Is(err, ErrDetachedHead) {
+		var err error
+		if branch, err = in.client.s.Git.CurrentBranch(ctx); err != nil &&
+			!errors.Is(err, ErrDetachedHead) {
 			return err
 		}
-		branch = b
 	}
 	in.branch = branch
 	in.record("branch %s", branch)
@@ -1043,17 +1047,20 @@ func (in *relevantInputs) watchBase(ctx context.Context) error {
 			for _, candidate := range []string{"refs/" + short, "refs/tags/" + short, "refs/heads/" + short} {
 				in.watchDep(candidate, 0)
 				in.fixed = append(in.fixed, candidate)
-				if unambiguous {
-					if _, err := in.client.s.ContextRepo.Tip(ctx, candidate); !errors.Is(err, gitobj.ErrRefNotFound) {
+				if !unambiguous {
+					continue
+				}
+				_, err := in.client.s.ContextRepo.Tip(ctx, candidate)
+				if !errors.Is(err, gitobj.ErrRefNotFound) {
+					unambiguous = false
+				} else if f, ok := in.refFile(candidate); ok {
+					if _, err := os.Lstat(f); err == nil {
 						unambiguous = false
-					} else if f, ok := in.refFile(candidate); ok {
-						if _, err := os.Lstat(f); err == nil {
-							unambiguous = false
-						}
 					}
 				}
 			}
-			if name, ok := strings.CutPrefix(short, "origin/"); unambiguous && ok && name != "" && !strings.HasPrefix(name, "/") {
+			if name, ok := strings.CutPrefix(short, "origin/"); unambiguous && ok &&
+				name != "" && !strings.HasPrefix(name, "/") {
 				baseRef = model.Branch(name)
 			}
 		}

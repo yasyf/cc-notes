@@ -44,7 +44,7 @@ var answerSearchSchemaDDL = []string{
 type answerSearchState struct {
 	binding    string
 	epoch      string
-	generation uint64
+	generation string
 	tips       map[model.EntityID]model.SHA
 }
 
@@ -62,17 +62,11 @@ type answerSearchRow struct {
 	live  bool
 }
 
-func (s *Store) searchIndexPath(kind model.Kind) string {
-	return filepath.Join(s.recordsCommonDir, "cc-notes", string(kind)+"-search-v1.sqlite")
-}
-
-// SearchAnswerCandidates returns live answers matching at least one term from a per-store SQLite FTS5 trigram index.
-func (s *Store) SearchAnswerCandidates(ctx context.Context, terms []string) ([]model.Answer, error) {
-	return SearchCandidates[model.Answer](ctx, s, model.KindAnswer, terms)
-}
-
-// SearchCandidates returns live snapshots of kind matching at least one term from a per-kind SQLite FTS5 trigram index.
-func SearchCandidates[T model.Snapshot](ctx context.Context, s *Store, kind model.Kind, terms []string) ([]T, error) {
+// SearchCandidates returns live snapshots of kind matching at least one term
+// from a per-kind SQLite FTS5 trigram index.
+func SearchCandidates[T model.Snapshot](
+	ctx context.Context, s *Store, kind model.Kind, terms []string,
+) ([]T, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -95,7 +89,9 @@ func SearchCandidates[T model.Snapshot](ctx context.Context, s *Store, kind mode
 	if err != nil {
 		return nil, err
 	}
-	path, err := filepath.Abs(s.searchIndexPath(kind))
+	path, err := filepath.Abs(filepath.Join(
+		s.recordsCommonDir, "cc-notes", string(kind)+"-search-v1.sqlite",
+	))
 	if err != nil {
 		return nil, err
 	}
@@ -124,13 +120,16 @@ func searchableLive(snap model.Snapshot) bool {
 	return keepInList(snap.Meta(), ListOpts{}) && (!isRB || rb.Status == model.RunbookActive)
 }
 
-func (s *Store) readSearchState(ctx context.Context, kind model.Kind, withTips bool) (answerSearchState, error) {
-	state, hit, err := indexedMetadataQuery(ctx, s, kind, func(tx *bolt.Tx, source queryMetadataSource) (answerSearchState, error) {
+func (s *Store) readSearchState(
+	ctx context.Context, kind model.Kind, withTips bool,
+) (answerSearchState, error) {
+	read := func(tx *bolt.Tx, source queryMetadataSource) (answerSearchState, error) {
 		bucket := queryMetadataBinding(tx, source.binding)
 		if bucket == nil {
-			return answerSearchState{binding: source.binding}, nil
+			return answerSearchState{binding: source.binding, generation: "0"}, nil
 		}
-		current, err := readQueryGeneration(queryGenerationBinding(tx, source.binding), queryCurrentRoot)
+		genBucket := queryGenerationBinding(tx, source.binding)
+		current, err := readQueryGeneration(genBucket, queryCurrentRoot)
 		if err != nil {
 			return answerSearchState{}, err
 		}
@@ -145,36 +144,45 @@ func (s *Store) readSearchState(ctx context.Context, kind model.Kind, withTips b
 			dev, ino := gitobj.FileID(info)
 			epoch = fmt.Sprintf("%d:%d", dev, ino)
 		}
-		st := answerSearchState{binding: source.binding, epoch: epoch, generation: current.Number}
-		if tipsBucket := queryMetadataKindTips(tx, source.binding, kind); withTips && tipsBucket != nil {
-			tips := make(map[model.EntityID]model.SHA, tipsBucket.Stats().KeyN)
-			if err := tipsBucket.ForEach(func(k, v []byte) error {
-				if err := ctx.Err(); err != nil {
-					return err
+		st := answerSearchState{
+			binding:    source.binding,
+			epoch:      epoch,
+			generation: strconv.FormatUint(current.Number, 10),
+		}
+		if withTips {
+			if tipsBucket := queryMetadataKindTips(tx, source.binding, kind); tipsBucket != nil {
+				tips := make(map[model.EntityID]model.SHA, tipsBucket.Stats().KeyN)
+				if err := tipsBucket.ForEach(func(k, v []byte) error {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					if len(v) < 2 {
+						return managed.ErrReindex
+					}
+					tips[model.EntityID(k)] = model.SHA(v[1:])
+					return nil
+				}); err != nil {
+					return answerSearchState{}, err
 				}
-				if len(v) < 2 {
-					return managed.ErrReindex
-				}
-				tips[model.EntityID(k)] = model.SHA(v[1:])
-				return nil
-			}); err != nil {
-				return answerSearchState{}, err
+				st.tips = tips
 			}
-			st.tips = tips
 		}
 		return st, ctx.Err()
-	})
+	}
+	state, hit, err := indexedMetadataQuery(ctx, s, kind, read)
 	if err != nil {
 		return answerSearchState{}, err
 	}
 	if !hit {
-		return answerSearchState{}, errors.New("search authority metadata is unavailable or inconsistent")
+		return answerSearchState{},
+			errors.New("search authority metadata is unavailable or inconsistent")
 	}
 	return state, nil
 }
 
 func openAnswerSearchDB(path string) (*sql.DB, error) {
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{"_pragma": {"busy_timeout(30000)"}}.Encode()}
+	query := url.Values{"_pragma": {"busy_timeout(30000)"}}.Encode()
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: query}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return nil, err
@@ -183,7 +191,9 @@ func openAnswerSearchDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-func tryQuerySearchIndex[T model.Snapshot](ctx context.Context, path string, state answerSearchState, terms []string) (candidates []T, hit bool, err error) {
+func tryQuerySearchIndex[T model.Snapshot](
+	ctx context.Context, path string, state answerSearchState, terms []string,
+) (candidates []T, hit bool, err error) {
 	info, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && info.Size() == 0) {
 		return nil, false, nil
@@ -200,7 +210,9 @@ func tryQuerySearchIndex[T model.Snapshot](ctx context.Context, path string, sta
 	return candidates, hit, err
 }
 
-func syncAndQuerySearchIndex[T model.Snapshot](ctx context.Context, s *Store, kind model.Kind, path string, terms []string) (candidates []T, err error) {
+func syncAndQuerySearchIndex[T model.Snapshot](
+	ctx context.Context, s *Store, kind model.Kind, path string, terms []string,
+) (candidates []T, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -228,7 +240,7 @@ func syncAndQuerySearchIndex[T model.Snapshot](ctx context.Context, s *Store, ki
 	if _, err := db.ExecContext(ctx, "PRAGMA synchronous=NORMAL"); err != nil {
 		return nil, err
 	}
-	candidates, existing, schemaReset, hit, err := inspectSearchIndex[T](ctx, db, state, terms, true)
+	candidates, existing, reset, hit, err := inspectSearchIndex[T](ctx, db, state, terms, true)
 	if err != nil || hit {
 		return candidates, err
 	}
@@ -238,10 +250,10 @@ func syncAndQuerySearchIndex[T model.Snapshot](ctx context.Context, s *Store, ki
 			changed = append(changed, tipEntry{ref: refs.For(kind, id), tip: tip})
 		}
 	}
-	var removed []answerSearchRow
+	var stale []answerSearchRow
 	for id, prev := range existing {
-		if _, ok := state.tips[id]; !ok {
-			removed = append(removed, prev)
+		if tip, ok := state.tips[id]; !ok || prev.tip != tip {
+			stale = append(stale, prev)
 		}
 	}
 	var folded []model.Snapshot
@@ -250,23 +262,35 @@ func syncAndQuerySearchIndex[T model.Snapshot](ctx context.Context, s *Store, ki
 			return nil, err
 		}
 	}
-	return writeAndQuerySearchIndex[T](ctx, db, state, schemaReset, existing, removed, changed, folded, terms)
+	return writeAndQuerySearchIndex[T](ctx, db, state, reset, stale, changed, folded, terms)
 }
 
 func readAnswerSearchMeta(ctx context.Context, tx *sql.Tx) (answerSearchMeta, bool, error) {
 	var tables int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name IN ('meta', 'answers', 'answers_fts') AND type = 'table'`).Scan(&tables); err != nil || tables != 3 {
+	q := `SELECT count(*) FROM sqlite_schema ` +
+		`WHERE name IN ('meta', 'answers', 'answers_fts') AND type = 'table'`
+	if err := tx.QueryRowContext(ctx, q).Scan(&tables); err != nil || tables != 3 {
 		return answerSearchMeta{}, false, err
 	}
 	var meta answerSearchMeta
-	err := tx.QueryRowContext(ctx, `SELECT schema_version, binding, fold_generation, epoch, generation FROM meta WHERE singleton = 1`).Scan(&meta.schemaVersion, &meta.binding, &meta.foldGeneration, &meta.epoch, &meta.generation)
+	q = `SELECT schema_version, binding, fold_generation, epoch, generation ` +
+		`FROM meta WHERE singleton = 1`
+	err := tx.QueryRowContext(ctx, q).Scan(
+		&meta.schemaVersion, &meta.binding, &meta.foldGeneration,
+		&meta.epoch, &meta.generation,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return answerSearchMeta{}, false, nil
 	}
 	return meta, err == nil, err
 }
 
-func inspectSearchIndex[T model.Snapshot](ctx context.Context, db *sql.DB, state answerSearchState, terms []string, loadExisting bool) (candidates []T, existing map[model.EntityID]answerSearchRow, schemaReset, hit bool, err error) {
+func inspectSearchIndex[T model.Snapshot](
+	ctx context.Context, db *sql.DB, state answerSearchState, terms []string, loadExisting bool,
+) (
+	candidates []T, existing map[model.EntityID]answerSearchRow,
+	schemaReset, hit bool, err error,
+) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, nil, false, false, err
@@ -276,8 +300,9 @@ func inspectSearchIndex[T model.Snapshot](ctx context.Context, db *sql.DB, state
 	if err != nil || !ok {
 		return nil, nil, err == nil, false, err
 	}
-	compat := meta.schemaVersion == answerSearchSchemaVersion && meta.binding == state.binding && meta.foldGeneration == foldCacheGeneration
-	if compat && meta.epoch == state.epoch && meta.generation == strconv.FormatUint(state.generation, 10) {
+	compat := meta.schemaVersion == answerSearchSchemaVersion &&
+		meta.binding == state.binding && meta.foldGeneration == foldCacheGeneration
+	if compat && meta.epoch == state.epoch && meta.generation == state.generation {
 		candidates, err = querySearchCandidates[T](ctx, tx, terms)
 		return candidates, nil, false, err == nil, err
 	}
@@ -311,7 +336,10 @@ func loadAnswerSearchRows(ctx context.Context, tx *sql.Tx) (_ map[model.EntityID
 	return existing, rows.Err()
 }
 
-func writeAndQuerySearchIndex[T model.Snapshot](ctx context.Context, db *sql.DB, state answerSearchState, schemaReset bool, existing map[model.EntityID]answerSearchRow, removed []answerSearchRow, changed []tipEntry, folded []model.Snapshot, terms []string) (candidates []T, err error) {
+func writeAndQuerySearchIndex[T model.Snapshot](
+	ctx context.Context, db *sql.DB, state answerSearchState, schemaReset bool,
+	stale []answerSearchRow, changed []tipEntry, folded []model.Snapshot, terms []string,
+) (candidates []T, err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -329,12 +357,16 @@ func writeAndQuerySearchIndex[T model.Snapshot](ctx context.Context, db *sql.DB,
 			}
 		}
 	}
-	if len(removed) > 0 || len(changed) > 0 {
-		if err := applyAnswerSearchUpdates(ctx, tx, existing, removed, changed, folded); err != nil {
+	if len(stale) > 0 || len(changed) > 0 {
+		if err := applyAnswerSearchUpdates(ctx, tx, stale, changed, folded); err != nil {
 			return nil, err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, queryAnswerSearchUpsertMeta, answerSearchSchemaVersion, state.binding, foldCacheGeneration, state.epoch, strconv.FormatUint(state.generation, 10)); err != nil {
+	if _, err := tx.ExecContext(
+		ctx, queryAnswerSearchUpsertMeta,
+		answerSearchSchemaVersion, state.binding, foldCacheGeneration,
+		state.epoch, state.generation,
+	); err != nil {
 		return nil, err
 	}
 	if candidates, err = querySearchCandidates[T](ctx, tx, terms); err != nil {
@@ -347,51 +379,51 @@ func writeAndQuerySearchIndex[T model.Snapshot](ctx context.Context, db *sql.DB,
 	return candidates, nil
 }
 
-func applyAnswerSearchUpdates(ctx context.Context, tx *sql.Tx, existing map[model.EntityID]answerSearchRow, removed []answerSearchRow, changed []tipEntry, folded []model.Snapshot) (err error) {
-	deleteFTS, err := tx.PrepareContext(ctx, `DELETE FROM answers_fts WHERE rowid = ?`)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, deleteFTS.Close()) }()
-	deleteAnswer, err := tx.PrepareContext(ctx, `DELETE FROM answers WHERE rowid = ?`)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, deleteAnswer.Close()) }()
-	deleteRow := func(prev answerSearchRow) error {
-		if prev.live {
-			if _, err := deleteFTS.ExecContext(ctx, prev.rowid); err != nil {
+func applyAnswerSearchUpdates(
+	ctx context.Context, tx *sql.Tx, stale []answerSearchRow,
+	changed []tipEntry, folded []model.Snapshot,
+) (err error) {
+	if len(stale) > 0 {
+		deleteFTS, err := tx.PrepareContext(ctx, `DELETE FROM answers_fts WHERE rowid = ?`)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, deleteFTS.Close()) }()
+		deleteAnswer, err := tx.PrepareContext(ctx, `DELETE FROM answers WHERE rowid = ?`)
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, deleteAnswer.Close()) }()
+		for _, prev := range stale {
+			if prev.live {
+				if _, err := deleteFTS.ExecContext(ctx, prev.rowid); err != nil {
+					return err
+				}
+			}
+			if _, err := deleteAnswer.ExecContext(ctx, prev.rowid); err != nil {
 				return err
 			}
-		}
-		_, err := deleteAnswer.ExecContext(ctx, prev.rowid)
-		return err
-	}
-	for _, prev := range removed {
-		if err := deleteRow(prev); err != nil {
-			return err
 		}
 	}
 	if len(changed) == 0 {
 		return nil
 	}
-	insertAnswer, err := tx.PrepareContext(ctx, `INSERT INTO answers(id, tip, live, folded, skipped_ops) VALUES (?, ?, ?, ?, ?)`)
+	insertAnswer, err := tx.PrepareContext(
+		ctx, `INSERT INTO answers(id, tip, live, folded, skipped_ops) VALUES (?, ?, ?, ?, ?)`,
+	)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, insertAnswer.Close()) }()
-	insertFTS, err := tx.PrepareContext(ctx, `INSERT INTO answers_fts(rowid, title, tags, body, retrieval_text) VALUES (?, ?, ?, ?, ?)`)
+	insertFTSSQL := `INSERT INTO answers_fts(rowid, title, tags, body, retrieval_text) ` +
+		`VALUES (?, ?, ?, ?, ?)`
+	insertFTS, err := tx.PrepareContext(ctx, insertFTSSQL)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, insertFTS.Close()) }()
 	for i, snap := range folded {
 		id := snap.EntityID()
-		if prev, ok := existing[id]; ok {
-			if err := deleteRow(prev); err != nil {
-				return err
-			}
-		}
 		tip := string(changed[i].tip)
 		if !searchableLive(snap) {
 			if _, err := insertAnswer.ExecContext(ctx, string(id), tip, 0, nil, 0); err != nil {
@@ -403,7 +435,9 @@ func applyAnswerSearchUpdates(ctx context.Context, tx *sql.Tx, existing map[mode
 		if !ok {
 			return fmt.Errorf("encode folded %s %s", snap.Meta().Kind, id)
 		}
-		res, err := insertAnswer.ExecContext(ctx, string(id), tip, 1, encoded, snap.Meta().SkippedOps)
+		res, err := insertAnswer.ExecContext(
+			ctx, string(id), tip, 1, encoded, snap.Meta().SkippedOps,
+		)
 		if err != nil {
 			return err
 		}
@@ -419,7 +453,9 @@ func applyAnswerSearchUpdates(ctx context.Context, tx *sql.Tx, existing map[mode
 	return nil
 }
 
-func querySearchCandidates[T model.Snapshot](ctx context.Context, tx *sql.Tx, terms []string) ([]T, error) {
+func querySearchCandidates[T model.Snapshot](
+	ctx context.Context, tx *sql.Tx, terms []string,
+) ([]T, error) {
 	if slices.Contains(terms, "") {
 		rows, err := tx.QueryContext(ctx, queryAnswerSearchAll)
 		if err != nil {
@@ -431,7 +467,8 @@ func querySearchCandidates[T model.Snapshot](ctx context.Context, tx *sql.Tx, te
 	var out []T
 	for _, raw := range terms {
 		term := strings.ToLower(raw)
-		useFTS := utf8.RuneCountInString(term) >= 3 && !strings.ContainsRune(term, 0) && utf8.ValidString(term)
+		useFTS := utf8.RuneCountInString(term) >= 3 &&
+			!strings.ContainsRune(term, 0) && utf8.ValidString(term)
 		if useFTS {
 			term = answerSearchFTSTerm(term)
 		}
@@ -442,7 +479,8 @@ func querySearchCandidates[T model.Snapshot](ctx context.Context, tx *sql.Tx, te
 		var rows *sql.Rows
 		var err error
 		if useFTS {
-			rows, err = tx.QueryContext(ctx, queryAnswerSearchFTS, `"`+strings.ReplaceAll(term, `"`, `""`)+`"`)
+			quoted := `"` + strings.ReplaceAll(term, `"`, `""`) + `"`
+			rows, err = tx.QueryContext(ctx, queryAnswerSearchFTS, quoted)
 		} else {
 			rows, err = tx.QueryContext(ctx, queryAnswerSearchScan, term, term, term, term)
 		}
@@ -456,7 +494,9 @@ func querySearchCandidates[T model.Snapshot](ctx context.Context, tx *sql.Tx, te
 	return out, nil
 }
 
-func scanSearchRows[T model.Snapshot](rows *sql.Rows, seen map[int64]struct{}, out []T) (_ []T, err error) {
+func scanSearchRows[T model.Snapshot](
+	rows *sql.Rows, seen map[int64]struct{}, out []T,
+) (_ []T, err error) {
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		var rowid int64
@@ -485,29 +525,32 @@ func scanSearchRows[T model.Snapshot](rows *sql.Rows, seen map[int64]struct{}, o
 }
 
 func searchFields(snap model.Snapshot) (title, tags, body, extra string) {
+	meta := snap.Meta()
 	switch v := snap.(type) {
 	case model.Note:
-		return strings.ToLower(v.Title), lowerJoined(v.Tags...), strings.ToLower(v.Body), ""
+		body = v.Body
 	case model.Doc:
-		return strings.ToLower(v.Title), lowerJoined(v.Tags...), strings.ToLower(v.Body), strings.ToLower(v.When)
+		body, extra = v.Body, v.When
 	case model.Task:
-		return strings.ToLower(v.Title), lowerJoined(v.Labels...), strings.ToLower(v.Description), ""
+		body = v.Description
 	case model.Log:
-		return strings.ToLower(v.Title), lowerJoined(v.Tags...), lowerJoinedFunc(v.Entries, func(e model.LogEntry) string { return e.Text }), ""
+		body = joinField(v.Entries, func(e model.LogEntry) string { return e.Text })
 	case model.Runbook:
-		return strings.ToLower(v.Title), lowerJoined(v.Labels...), strings.ToLower(v.Description), lowerJoinedFunc(v.Steps, func(s model.RunbookStep) string { return s.Text })
+		body = v.Description
+		extra = joinField(v.Steps, func(s model.RunbookStep) string { return s.Text })
 	case model.Investigation:
-		return strings.ToLower(v.Title), lowerJoined(v.Tags...), lowerJoined(v.Premise, v.Body, v.RootCause), lowerJoined(
-			lowerJoinedFunc(v.Entries, func(e model.LogEntry) string { return e.Text }),
-			lowerJoinedFunc(v.Findings, func(f model.Finding) string { return f.Text }),
-		)
+		body = strings.Join([]string{v.Premise, v.Body, v.RootCause}, "\n")
+		extra = joinField(v.Entries, func(e model.LogEntry) string { return e.Text }) + "\n" +
+			joinField(v.Findings, func(f model.Finding) string { return f.Text })
 	case model.Plan:
-		return strings.ToLower(v.Title), lowerJoined(v.Labels...), strings.ToLower(v.Body), strings.ToLower(v.Outcome)
+		body, extra = v.Body, v.Outcome
 	case model.Answer:
-		return strings.ToLower(v.Title), lowerJoined(v.Tags...), strings.ToLower(v.Body), strings.ToLower(v.RetrievalText)
+		body, extra = v.Body, v.RetrievalText
 	default:
 		panic(fmt.Sprintf("unsupported searchable snapshot %T", snap))
 	}
+	return strings.ToLower(meta.Title), strings.ToLower(strings.Join(meta.Labels, "\n")),
+		strings.ToLower(body), strings.ToLower(extra)
 }
 
 func withSkippedOps(snap model.Snapshot, skippedOps int) model.Snapshot {
@@ -555,17 +598,13 @@ func answerSearchFTSTerm(term string) string {
 	return term
 }
 
-func lowerJoined(items ...string) string {
-	return strings.ToLower(strings.Join(items, "\n"))
-}
-
-func lowerJoinedFunc[E any](items []E, text func(E) string) string {
+func joinField[E any](items []E, text func(E) string) string {
 	var b strings.Builder
 	for i, it := range items {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString(strings.ToLower(text(it)))
+		b.WriteString(text(it))
 	}
 	return b.String()
 }

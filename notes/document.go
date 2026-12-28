@@ -541,37 +541,39 @@ func (c *Client) UnexpireDoc(ctx context.Context, id model.EntityID) (model.Doc,
 // Notes folds the note set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Notes(ctx context.Context, f DocumentFilter) ([]model.Note, error) {
-	anchors := requestedAnchors(f.Anchor)
-	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
-		if notes, hit, err := c.s.IndexedAnchoredNotes(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
-			return filteredDocuments(notes, func(n model.Note) []model.Anchor { return n.Anchors }, f), err
-		}
-	}
-	notes, err := c.s.ListNotes(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
-	if err != nil {
-		return nil, err
-	}
-	return filteredDocuments(notes, func(n model.Note) []model.Anchor { return n.Anchors }, f), nil
+	return listDocuments(ctx, f, noteRanker.anchors, c.s.IndexedAnchoredNotes, c.s.ListNotes)
 }
 
 // Docs folds the doc set the filter selects and returns it in UpdatedAt-desc,
 // id-asc order.
 func (c *Client) Docs(ctx context.Context, f DocumentFilter) ([]model.Doc, error) {
+	return listDocuments(ctx, f, docRanker.anchors, c.s.IndexedAnchoredDocs, c.s.ListDocs)
+}
+
+func listDocuments[T model.Snapshot](
+	ctx context.Context, f DocumentFilter, anchorsOf func(T) []model.Anchor,
+	indexed func(context.Context, []string, []model.Anchor, store.ListOpts) ([]T, bool, error),
+	list func(context.Context, bool, bool) ([]T, error),
+) ([]T, error) {
 	anchors := requestedAnchors(f.Anchor)
 	if len(f.Labels) > 0 || len(anchors) > 0 || f.Limit > 0 {
-		if docs, hit, err := c.s.IndexedAnchoredDocs(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
-			return filteredDocuments(docs, func(d model.Doc) []model.Anchor { return d.Anchors }, f), err
+		if items, hit, err := indexed(ctx, f.Labels, anchors, listOpts(f)); err != nil || hit {
+			return filteredDocuments(items, anchorsOf, f), err
 		}
 	}
-	docs, err := c.s.ListDocs(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
+	items, err := list(ctx, f.IncludeTombstoned, f.IncludeSuperseded)
 	if err != nil {
 		return nil, err
 	}
-	return filteredDocuments(docs, func(d model.Doc) []model.Anchor { return d.Anchors }, f), nil
+	return filteredDocuments(items, anchorsOf, f), nil
 }
 
 func listOpts(f DocumentFilter) store.ListOpts {
-	return store.ListOpts{IncludeDeleted: f.IncludeTombstoned, IncludeSuperseded: f.IncludeSuperseded, Limit: f.Limit}
+	return store.ListOpts{
+		IncludeDeleted:    f.IncludeTombstoned,
+		IncludeSuperseded: f.IncludeSuperseded,
+		Limit:             f.Limit,
+	}
 }
 
 func requestedAnchors(f AnchorFilter) []model.Anchor {
@@ -589,7 +591,9 @@ func requestedAnchors(f AnchorFilter) []model.Anchor {
 	return anchors
 }
 
-func filteredDocuments[T model.Snapshot](items []T, anchorsOf func(T) []model.Anchor, f DocumentFilter) []T {
+func filteredDocuments[T model.Snapshot](
+	items []T, anchorsOf func(T) []model.Anchor, f DocumentFilter,
+) []T {
 	items = slices.DeleteFunc(items, func(it T) bool {
 		return !matchesFilter(it.Meta().Labels, anchorsOf(it), f)
 	})
@@ -644,7 +648,10 @@ func (c *Client) SearchDocs(ctx context.Context, query string, f SearchFilter) (
 	return searchKind(ctx, c.s, model.KindDoc, query, f, docRanker)
 }
 
-func searchKind[T model.Snapshot](ctx context.Context, s *store.Store, kind model.Kind, query string, f SearchFilter, r documentRanker[T]) ([]T, error) {
+func searchKind[T model.Snapshot](
+	ctx context.Context, s *store.Store, kind model.Kind,
+	query string, f SearchFilter, r documentRanker[T],
+) ([]T, error) {
 	items, err := store.SearchCandidates[T](ctx, s, kind, searchTerms(query, f.Phrase))
 	if err != nil {
 		return nil, err
