@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from itertools import groupby, takewhile
@@ -281,6 +281,8 @@ COMPACT_RESTORE_HEADER = (
 )
 COMPACT_RESTORE_CONTINUED = "Compaction restore continued; honor these too."
 RESTORE_PART_BUDGET = 6_000
+MAX_RESTORE_PARTS = 2
+_RESTORE_BODY_BUDGET = RESTORE_PART_BUDGET - utf8_len(COMPACT_RESTORE_HEADER) - 100
 CLOSED_COMMITMENT_STATUSES = frozenset({"done", "dropped"})
 STOP_EXEMPT_COMMITMENT_STATUSES = CLOSED_COMMITMENT_STATUSES | frozenset({"owner"})
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
@@ -553,6 +555,7 @@ def mark_pending_compact_restore(evt: PreCompactEvent) -> HookResult | None:
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
         if agent not in pending.entities:
             pending.entities.append(agent)
+        pending.parts.pop(agent, None)
         if not evt.is_subagent:
             current = pending.owner_orders.get(agent)
             gen = (current.generation + 1) if current is not None else 1
@@ -809,7 +812,10 @@ def _session_commitments(evt: BaseHookEvent) -> list[dict[str, str]] | None:
     for ledger in json.loads(listed):
         if (shown := run_cc_notes(evt, "ledger", "show", ledger["id"], "--json")) is None:
             return None
-        rows.extend({**row["fields"], "key": row["key"], "ledger": ledger["id"]} for row in json.loads(shown)["rows"])
+        rows.extend(
+            {**row["fields"], "key": row["key"], "ledger": ledger["id"], "updated_at": row.get("updated_at", "")}
+            for row in json.loads(shown)["rows"]
+        )
     return rows
 
 
@@ -827,17 +833,24 @@ def _cron_unavailable(evt: StopEvent) -> bool:
     )
 
 
+def _ledger_header(ledger: str, count: int) -> str:
+    return (
+        f"Open rows in ledger {short_id(ledger)}: {count}. "
+        f"Read one whole: ccn ledger row list {short_id(ledger)} --json | jq '.[] | select(.key == \"<key>\")'"
+    )
+
+
+def _open_row_line(row: Mapping[str, str]) -> str:
+    summary = re.split(r"(?<=[.!?])\s|\n", row.get("item", "").strip(), maxsplit=1)[0]
+    return f"{row['key']} [{row.get('status') or 'open'}] {summary}".rstrip()
+
+
 def _open_row_lines(rows: Sequence[Mapping[str, str]]) -> list[str]:
     lines: list[str] = []
     for ledger, group in groupby(rows, key=itemgetter("ledger")):
         held = list(group)
-        lines.append(
-            f"Open rows in ledger {short_id(ledger)}: {len(held)}. "
-            f"Read one whole: ccn ledger row list {short_id(ledger)} --json | jq '.[] | select(.key == \"<key>\")'"
-        )
-        for row in held:
-            summary = re.split(r"(?<=[.!?])\s|\n", row.get("item", "").strip(), maxsplit=1)[0]
-            lines.append(f"{row['key']} [{row.get('status') or 'open'}] {summary}".rstrip())
+        lines.append(_ledger_header(ledger, len(held)))
+        lines.extend(_open_row_line(row) for row in held)
     return lines
 
 
@@ -845,10 +858,27 @@ def _closed_answer_ids(rows: Sequence[Mapping[str, str]]) -> list[str]:
     return [aid for row in rows if _is_closed(row) for aid in re.findall(r"\b[0-9a-f]{7,}\b", row.get("answers", ""))]
 
 
-def _commitment_lines(evt: BaseHookEvent, rows: list[dict[str, str]] | None) -> list[str]:
+def _commitment_more(ledgers: Sequence[str]) -> Callable[[int], str]:
+    target = short_id(ledgers[0]) if len(ledgers) == 1 else "<id>"
+    return lambda hidden: f"+{hidden} more, `ccn ledger show {target}`"
+
+
+def _commitment_section_parts(
+    evt: BaseHookEvent, rows: list[dict[str, str]] | None
+) -> tuple[list[str], list[str], Callable[[int], str]]:
     if rows is None:
-        return [f"Session commitments could not be read; run `cc-notes ledger list --label session:{evt.session_id}` and show each."]
-    return _open_row_lines([row for row in rows if not _is_closed(row)])
+        return (
+            [*COMMITMENT_COMMANDS, f"Session commitments could not be read; run `cc-notes ledger list --label session:{evt.session_id}` and show each."],
+            [],
+            _commitment_more(()),
+        )
+    open_rows = [row for row in rows if not _is_closed(row)]
+    if not open_rows:
+        return list(COMMITMENT_COMMANDS), [], _commitment_more(())
+    ledgers = list(dict.fromkeys(row["ledger"] for row in open_rows))
+    headers = [_ledger_header(ledger, sum(1 for row in open_rows if row["ledger"] == ledger)) for ledger in ledgers]
+    ordered = sorted(open_rows, key=lambda row: row.get("updated_at", ""), reverse=True)
+    return [*COMMITMENT_COMMANDS, *headers], [_open_row_line(row) for row in ordered], _commitment_more(ledgers)
 
 
 def _owner_answer_line(answer: dict[str, Any]) -> str:
@@ -857,17 +887,8 @@ def _owner_answer_line(answer: dict[str, Any]) -> str:
     return f"{line} (Notes: {notes})" if notes else line
 
 
-def _owner_answer_more(hidden: int) -> str:
-    return f"+{hidden} more, `ccn answer show <id>`"
-
-
-def _owner_answer_section(answers: Sequence[dict[str, Any]]) -> list[str]:
-    lines = [_owner_answer_line(a) for a in answers]
-    if len(fit_lines(lines, RESTORE_PART_BUDGET)) == len(lines):
-        return lines
-    reserved = utf8_len(_owner_answer_more(len(lines))) + 1
-    kept = fit_lines(lines, RESTORE_PART_BUDGET - reserved)
-    return [*kept, _owner_answer_more(len(lines) - len(kept))]
+def _answer_search_more(hidden: int) -> str:
+    return f"+{hidden} more, `ccn answer search <query>`"
 
 
 def _recorded_owner_answers(evt: BaseHookEvent, agent: str) -> list[dict[str, Any]]:
@@ -921,10 +942,79 @@ def _digest_pointer(hidden: int) -> str:
     return f"{more}`cc-notes show <id>` re-opens one."
 
 
-def _digest(entries: list[TouchedEntity]) -> list[str]:
-    reserved = utf8_len(_digest_pointer(len(entries))) + 10
-    kept = fit_lines([_digest_line(e) for e in entries], COMPACT_DIGEST_BUDGET - reserved)
-    return [*kept, _digest_pointer(len(entries) - len(kept))]
+def _pack_restore_parts(sections: Sequence[Sequence[str]], budget: int) -> list[list[str]]:
+    lines = [line for i, section in enumerate(sections) for line in [*([""] if i else []), *section]]
+    width = budget // 4
+    pieces = [line[at : at + width] for line in lines for at in range(0, max(len(line), 1), width)]
+    parts: list[list[str]] = [[]]
+    size = 0
+    for piece in pieces:
+        cost = utf8_len(piece) + 1
+        if parts[-1] and size + cost > budget:
+            parts.append([])
+            size = 0
+        if not parts[-1] and not piece:
+            continue
+        parts[-1].append(piece)
+        size += cost
+    return [part[:-1] if part[-1] == "" else part for part in parts if part]
+
+
+def _remaining_restore_budget(sections: Sequence[Sequence[str]]) -> int:
+    if not sections:
+        return MAX_RESTORE_PARTS * _RESTORE_BODY_BUDGET
+    parts = _pack_restore_parts(sections, _RESTORE_BODY_BUDGET)
+    if len(parts) > MAX_RESTORE_PARTS:
+        return 0
+    last_used = sum(utf8_len(piece) + 1 for piece in parts[-1])
+    free_in_last = _RESTORE_BODY_BUDGET - last_used
+    free_parts = (MAX_RESTORE_PARTS - len(parts)) * _RESTORE_BODY_BUDGET
+    return max(0, free_in_last + free_parts - 1)
+
+
+def _fit_section_lines(
+    items: list[str],
+    budget: int,
+    more: Callable[[int], str],
+    *,
+    prefix: Sequence[str] = (),
+    always_tail: bool = False,
+) -> list[str]:
+    prefix_cost = sum(utf8_len(line) + 1 for line in prefix)
+    avail = budget - prefix_cost
+    if avail < 0:
+        return []
+    if not always_tail and len(fit_lines(items, avail)) == len(items):
+        return [*prefix, *items]
+    reserved = utf8_len(more(len(items))) + 1
+    if avail < reserved:
+        return []
+    kept = fit_lines(items, avail - reserved)
+    return [*prefix, *kept, more(len(items) - len(kept))]
+
+
+def _append_fitted_section(
+    sections: list[list[str]],
+    items: list[str],
+    more: Callable[[int], str],
+    *,
+    prefix: Sequence[str] = (),
+    max_bytes: int | None = None,
+    always_tail: bool = False,
+) -> None:
+    budget = _remaining_restore_budget(sections)
+    if max_bytes is not None:
+        budget = min(budget, max_bytes)
+    while budget >= 0:
+        candidate = _fit_section_lines(items, budget, more, prefix=prefix, always_tail=always_tail)
+        if not candidate:
+            return
+        packed = _pack_restore_parts([*sections, candidate], _RESTORE_BODY_BUDGET)
+        if len(packed) <= MAX_RESTORE_PARTS:
+            sections.append(candidate)
+            return
+        overflow = sum(utf8_len(piece) + 1 for part in packed[MAX_RESTORE_PARTS:] for piece in part)
+        budget -= max(overflow, 1)
 
 
 def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = False) -> HookResult | None:
@@ -955,15 +1045,28 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
         commitments = _session_commitments(evt)
         closed = _closed_answer_ids(commitments or [])
         recorded_owners = [a for a in recorded_owners if not any(ids_match(a["id"], aid) for aid in closed)]
-        sections.append([*COMMITMENT_COMMANDS, *_commitment_lines(evt, commitments)])
+        prefix, items, more = _commitment_section_parts(evt, commitments)
+        _append_fitted_section(sections, items, more, prefix=prefix)
     if include_full and recorded_owners:
-        sections.append(_owner_answer_section(recorded_owners))
+        _append_fitted_section(
+            sections,
+            [_owner_answer_line(a) for a in recorded_owners],
+            _answer_search_more,
+            max_bytes=_RESTORE_BODY_BUDGET,
+        )
     if picked_orders and (order_lines := _owner_order_lines(picked_orders, recorded_norms)):
-        sections.append(order_lines)
+        _append_fitted_section(sections, order_lines, _answer_search_more)
     if include_full and (entries := [e for e in evt.ctx.s.load(TouchedEntities).entries if e.agent == agent]):
-        sections.append(_digest(sorted(entries, key=lambda e: e.seq, reverse=True)))
+        ordered_entries = sorted(entries, key=lambda e: e.seq, reverse=True)
+        _append_fitted_section(
+            sections,
+            [_digest_line(e) for e in ordered_entries],
+            _digest_pointer,
+            max_bytes=COMPACT_DIGEST_BUDGET - 9,
+            always_tail=True,
+        )
     with evt.ctx.s[PendingCompactRestore].mutate(claim=True) as pending:
-        queued = [] if from_session_start else pending.parts.get(agent, [])
+        queued = [] if include_full else pending.parts.get(agent, [])
         pending.parts[agent] = [*queued, *_restore_parts(sections)]
     return _next_restore_part(evt)
 
@@ -971,22 +1074,7 @@ def _restore_entities_digest(evt: BaseHookEvent, *, from_session_start: bool = F
 def _restore_parts(sections: Sequence[Sequence[str]]) -> list[str]:
     if not sections:
         return []
-    budget = RESTORE_PART_BUDGET - utf8_len(COMPACT_RESTORE_HEADER) - 100
-    lines = [line for i, section in enumerate(sections) for line in [*([""] if i else []), *section]]
-    width = budget // 4
-    pieces = [line[at : at + width] for line in lines for at in range(0, max(len(line), 1), width)]
-    parts: list[list[str]] = [[]]
-    size = 0
-    for piece in pieces:
-        cost = utf8_len(piece) + 1
-        if parts[-1] and size + cost > budget:
-            parts.append([])
-            size = 0
-        if not parts[-1] and not piece:
-            continue
-        parts[-1].append(piece)
-        size += cost
-    parts = [part[:-1] if part[-1] == "" else part for part in parts if part]
+    parts = _pack_restore_parts(sections, _RESTORE_BODY_BUDGET)
     total = len(parts)
     rendered: list[str] = []
     for number, part in enumerate(parts, 1):

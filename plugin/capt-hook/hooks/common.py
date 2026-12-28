@@ -125,6 +125,19 @@ CC_NOTES_INSTALL_DIRS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"), Path
 
 CC_NOTES_TOOLS = frozenset(
     {
+        "status", "relevant", "search", "show",
+        "note_add",
+        "answer_add", "answer_show", "answer_list", "answer_search",
+        "log_add", "log_append",
+        "papercut",
+        "task_add",
+        "ledger_show", "ledger_row_set", "ledger_row_list",
+        "plan_add", "plan_comment",
+    }
+)
+
+CC_NOTES_CLI_COMMANDS = frozenset(
+    {
         "status", "relevant", "sync", "reconcile", "history", "search", "show", "blame",
         "attachment_get", "attachment_path", "local_list", "local_mark", "local_unmark",
         "note_add", "note_edit", "note_rm", "note_show", "note_list", "note_search",
@@ -191,7 +204,7 @@ def resolve_cli_tool(args: Sequence[str]) -> tuple[str, int] | None:
         (
             (name, depth)
             for depth in range(min(len(tokens), _MAX_DEPTH), 0, -1)
-            if (name := _tool_name(tokens[:depth])) in CC_NOTES_TOOLS
+            if (name := _tool_name(tokens[:depth])) in CC_NOTES_CLI_COMMANDS
         ),
         None,
     )
@@ -199,7 +212,7 @@ def resolve_cli_tool(args: Sequence[str]) -> tuple[str, int] | None:
 
 def mapped_tool(args: Sequence[str]) -> str | None:
     resolved = resolve_cli_tool(args)
-    return resolved[0] if resolved else None
+    return resolved[0] if resolved and resolved[0] in CC_NOTES_TOOLS else None
 
 
 def cc_notes_mcp_tool(tool_name: str | None) -> str | None:

@@ -348,9 +348,9 @@ func annotationsFor(name string) (ToolAnnotations, string) {
 	readOnly := isReadOnlyTool(name)
 	ann := ToolAnnotations{
 		ReadOnly:    readOnly,
-		Destructive: isDestructiveTool(name),
-		Idempotent:  readOnly || isIdempotentMutation(name),
-		OpenWorld:   name == "sync" || name == "ledger_sync" || name == "task_validate",
+		Destructive: false,
+		Idempotent:  readOnly || name == "ledger_row_set",
+		OpenWorld:   false,
 	}
 	mode := "sequential"
 	if readOnly {
@@ -361,40 +361,10 @@ func annotationsFor(name string) (ToolAnnotations, string) {
 
 func isReadOnlyTool(name string) bool {
 	switch name {
-	case "status", "relevant", "history", "search", "show", "blame",
-		"attachment_path", "local_list", "papercut_list", "papercut_show":
+	case "status", "relevant", "search", "show":
 		return true
 	}
-	for _, suffix := range []string{
-		"_list", "_show", "_search", "_review", "_match",
-		"_ready", "_stale", "_backlog", "_archived",
-	} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isDestructiveTool(name string) bool {
-	for _, suffix := range []string{"_rm", "_abandon", "_cancel", "_expire", "_unlink", "_undep"} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isIdempotentMutation(name string) bool {
-	switch name {
-	case "attachment_get", "local_mark", "local_unmark", "reconcile", "sync", "ledger_sync":
-		return true
-	}
-	for _, suffix := range []string{
-		"_verify", "_activate", "_archive", "_approve", "_done", "_complete",
-		"_reopen", "_met", "_failed", "_pending", "_clear", "_confirm",
-		"_row_set", "_row_rm", "_link", "_dep",
-	} {
+	for _, suffix := range []string{"_list", "_show", "_search"} {
 		if strings.HasSuffix(name, suffix) {
 			return true
 		}

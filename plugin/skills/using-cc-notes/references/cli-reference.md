@@ -341,7 +341,7 @@ registered: cc-notes plugin in .claude/settings.json
 
 ### `cc-notes sync`
 
-MCP: sync (remote, full)
+MCP: — (CLI-only)
 
 Converge `refs/cc-notes/*` with a remote and push. Fetches, union-merges divergent event logs
 (never clobbers), and pushes, looping until stable. The lean report prints only nonzero verbs
@@ -426,7 +426,7 @@ Every task is a summary; `task show` reads one back in full.
 
 ### `cc-notes reconcile`
 
-MCP: reconcile (into, from, force, dry_run)
+MCP: — (CLI-only)
 
 Carry merged branches' open and in-progress tasks onto a target branch by setting their
 `Branch` to the target. After a git or jj merge, a branch's still-open tasks keep their old
@@ -533,7 +533,7 @@ matched reason labels in fixed priority order. Read a match back in full with it
 
 ### `cc-notes blame <sha>`
 
-MCP: blame (sha)
+MCP: — (CLI-only)
 
 List the task(s) a commit implemented, resolved from the commit's `cc-task:` trailer and from
 task commit-anchors. This is the reverse of the commit list `task show` prints.
@@ -566,7 +566,7 @@ entity id with no noun (`blame` does the same for a commit sha).
 
 ### `cc-notes history <id>`
 
-MCP: history (id, reverse, limit, full)
+MCP: — (CLI-only)
 
 Show an entity's edit trail: one entry per commit in the chain, with the fields that commit
 changed. The id resolves across every kind. Each entry computes its delta by folding the chain
@@ -642,7 +642,7 @@ any match back in full with its kind's `show`.
 
 ### `cc-notes attachment get ID NAME`
 
-MCP: attachment_get (id, name, output)
+MCP: — (CLI-only)
 
 Stream an attachment's bytes from the local git-lfs store to stdout, or write them to a file with
 `-o PATH`. `ID` is the owning note, answer, doc, or log; `NAME` is the attachment's per-entity name, as
@@ -655,14 +655,14 @@ listed by `show`. Content this clone lacks downloads from the sync remote on rea
 
 ### `cc-notes attachment path ID NAME`
 
-MCP: attachment_path (id, name)
+MCP: — (CLI-only)
 
 Print the attachment's absolute object path in the local store, for a zero-copy read with your
 file tools. Takes no flags.
 
 ### `cc-notes local list`
 
-MCP: local_list ()
+MCP: — (CLI-only)
 
 List every entity this clone keeps to itself, with the reason: the `local` label, a label in
 `cc-notes.localLabel` (default `lane-brief`, `raw-capture`), or an attachment over
@@ -684,14 +684,14 @@ JSON shape: `[{"id":string,"kind":string,"title":string,"reason":string,"seclude
 
 ### `cc-notes local mark ID...`
 
-MCP: local_mark (ids)
+MCP: — (CLI-only)
 
 Add the `local` label to each entity, of any kind, and print `<id7> <kind> local: <reason>`.
 Takes no flags.
 
 ### `cc-notes local unmark ID...`
 
-MCP: local_unmark (ids)
+MCP: — (CLI-only)
 
 Remove the `local` label from each entity and add `synced`, so the next sync publishes it even when
 a default would keep it local. Prints `<id7> <kind> synced`. Takes no flags.
@@ -737,14 +737,16 @@ Use `cc-notes viz snapshot --json` (`--since`, `--max-lanes`, `--build-timeout`)
 
 MCP: — (CLI-only: the MCP server's own launch command)
 
-Run the stdio [Model Context Protocol](https://modelcontextprotocol.io) server that exposes the
-agent-facing command surface across all ten entity kinds as MCP tools — one `noun_verb` tool per
-command (`doc_add`, `answer_add`, `note_edit`, `task_claim`, `runbook_run_done`, …), with the kind-agnostic `show`, `history`, and
-`search` standing in for per-kind wrappers. Every command block in this reference names its tool
-on the `MCP:` line. Each tool drives the CLI in-process, so a call validates and behaves
-exactly like the command; the result carries the command's `--json` as its primary content block,
-with any stderr notices as a separate block. The Claude Code and Cursor plugins launch this for you (see the
-README's MCP-server section); run it by hand only to drive cc-notes from another MCP client.
+Run the stdio [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that exposes
+the 18 high-frequency agent tools (`status`, `relevant`, `search`, `show`, `note_add`, `task_add`,
+`log_add`, `log_append`, `plan_add`, `plan_comment`, `answer_add`, `answer_list`, `answer_show`,
+`answer_search`, `ledger_show`, `ledger_row_list`, `ledger_row_set`, and `papercut`). Every other
+command stays reachable through the `ccn` / `cc-notes` CLI (`ccn --help`). Every command block in
+this reference marks its tool on the `MCP:` line or `— (CLI-only)`. Each tool drives the CLI
+in-process, so a call validates and behaves exactly like the command; the result carries the
+command's `--json` as its primary content block, with any stderr notices as a separate block. The
+Claude Code and Cursor plugins launch this for you (see the README's MCP-server section); run it by
+hand only to drive cc-notes from another MCP client.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -755,13 +757,10 @@ directory is not inside a repository, as when Claude Code starts a session in `$
 connects: a call that names its repository through `repo` runs against it, and a call that names
 none returns the repository open error.
 
-Two tools depart from their lean CLI shape: `attachment_get` requires an `output` file path and
-writes the bytes there (never inline), and `task_validate` takes a `yes` boolean in place of the
-interactive confirmation. Free text is passed directly — the literal `-` (the CLI's stdin form) is
-rejected over MCP. Excluded from the tool surface are the operator-only commands — `init`, `mcp`
-itself, `gc`/`compact`, `viz`, `version`, and the skills/hooks/workflows installers — and
-the CLI-only `--checkout`/`--apply`/`--abort` file mode, since an agent passes a long body through
-the `body` tool parameter instead.
+Free text is passed directly — the literal `-` (the CLI's stdin form) is rejected over MCP.
+Everything outside the 18 exposed tools — lifecycle transitions, edits, deletes, docs, runbooks,
+investigations, sprints, projects, sync/reconcile, attachments, setup, and `--checkout`/`--apply`
+buffer mode — stays on the `ccn` CLI (`ccn --help`).
 
 ### `cc-notes version`
 
@@ -880,7 +879,7 @@ $ cc-notes task add "Rotate signing keys quarterly" --backlog --no-validation-cr
 
 ### `cc-notes task list`
 
-MCP: task_list (status, all, labels, assignee, type, branch, all_branches, backlog, include_archived)
+MCP: — (CLI-only)
 
 List tasks. Defaults to open and in-progress on your current branch. `--all-branches` and
 `--backlog` group output by branch. The current-branch default resolves jj-aware on a detached
@@ -906,7 +905,7 @@ d82c087	in_progress	P1	ada <ada@example.com>	Add retry backoff to the API client
 
 ### `cc-notes task ready`
 
-MCP: task_ready (branch, all_branches, backlog)
+MCP: — (CLI-only)
 
 List open, unassigned, unblocked tasks — the pickup queue. The current-branch default resolves
 and degrades exactly like `task list`: jj-aware on a detached HEAD, falling back to the backlog
@@ -921,7 +920,7 @@ view when no branch resolves.
 
 ### `cc-notes task backlog`
 
-MCP: task_backlog
+MCP: — (CLI-only)
 
 Shorthand for `task list --backlog --status open` — the open, branch-less queue.
 
@@ -936,7 +935,7 @@ $ cc-notes task backlog
 
 ### `cc-notes task show ID`
 
-MCP: task_show (id)
+MCP: — (CLI-only)
 
 Show one task: a fixed-order header block (id, branch, title, type, status, priority, assignee,
 labels, blocked_by, blocks, parent, created, updated, started, closed), the description after a
@@ -949,7 +948,7 @@ implemented it.
 
 ### `cc-notes task start ID`
 
-MCP: task_start (id, branch)
+MCP: — (CLI-only)
 
 Claim the task (deterministic first-wins) and, once the claim is won, set its `Branch` to your
 current branch, opening a lease. The one-step "I'm taking this and pulling it onto my branch" — a
@@ -973,7 +972,7 @@ $ cc-notes task start 5d3e9c1
 
 ### `cc-notes task claim ID`
 
-MCP: task_claim (id, steal, sync)
+MCP: — (CLI-only)
 
 Claim an open, unassigned task and move it to in-progress, opening a lease. The fold's claim rule
 resolves a race deterministically: first-writer wins on every replica.
@@ -991,7 +990,7 @@ d82c087	in_progress	P1	ada <ada@example.com>	Add retry backoff to the API client
 
 ### `cc-notes task renew ID`
 
-MCP: task_renew (id)
+MCP: — (CLI-only)
 
 Refresh the lease heartbeat on a task you hold. Use it during long silent stretches so the claim
 does not look stale.
@@ -1002,7 +1001,7 @@ does not look stale.
 
 ### `cc-notes task done ID`
 
-MCP: task_done (id, note, force, commits, no_commit)
+MCP: — (CLI-only)
 
 Close a task as done and link the commit that implemented it, so `task show` can list the
 commits that implemented it. Each `--commit` names one; without any, `done` links the `HEAD` of
@@ -1038,7 +1037,7 @@ $ cc-notes task done 286d87c --force
 
 ### `cc-notes task cancel ID`
 
-MCP: task_cancel (id)
+MCP: — (CLI-only)
 
 Close a task as cancelled.
 
@@ -1048,7 +1047,7 @@ Close a task as cancelled.
 
 ### `cc-notes task comment ID [BODY]`
 
-MCP: task_comment (id, body)
+MCP: — (CLI-only)
 
 Append a comment from the positional `BODY`, `--body`, or `-` (stdin) — exactly one source. Any
 comment refreshes the task's lease.
@@ -1061,7 +1060,7 @@ comment refreshes the task's lease.
 
 ### `cc-notes task comment list TASK`
 
-MCP: task_comment_list (id)
+MCP: — (CLI-only)
 
 List every comment on a task, uncapped and oldest-first — the read past `task show --json`'s
 20-comment cap. Comments print as the same `-- <author> <rfc3339>` blocks a show prints.
@@ -1075,7 +1074,7 @@ List every comment on a task, uncapped and oldest-first — the read past `task 
 
 ### `cc-notes task dep ID BLOCKER`
 
-MCP: task_dep (id, blocker)
+MCP: — (CLI-only)
 
 Mark `ID` blocked by `BLOCKER`; blocker ids resolve globally. A task with any open blocker drops
 out of `ready`.
@@ -1086,7 +1085,7 @@ out of `ready`.
 
 ### `cc-notes task undep ID BLOCKER`
 
-MCP: task_undep (id, blocker)
+MCP: — (CLI-only)
 
 Remove a blocked-by edge.
 
@@ -1096,9 +1095,7 @@ Remove a blocked-by edge.
 
 ### `cc-notes task link ID [COMMIT]` · `unlink`
 
-MCP: task_link (id, commit)
-
-MCP: task_unlink (id, commit)
+MCP: — (CLI-only)
 
 Attribute a commit to the task it implemented, or drop that attribution. `COMMIT` is a sha or any
 revision and defaults to `HEAD`. `task done` already links HEAD, so reach for `link` when the
@@ -1112,7 +1109,7 @@ already closed. Linked commits fold as a set, so re-linking the same commit chan
 
 ### `cc-notes task edit ID`
 
-MCP: task_edit (id, title, body, type, priority, status, assignee, no_assignee, add_labels, rm_labels, parent, no_parent, sprint, no_sprint, project, no_project, plan, no_plan, branch, backlog, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches)
+MCP: — (CLI-only)
 
 Edit a task without lifecycle transition checks — the escape hatch when the guided verbs do not
 fit. It also re-homes a task: setting `--branch` is a plain attribute write on the `Branch`
@@ -1158,19 +1155,7 @@ $ cc-notes task edit 5d3e9c1 --branch main
 
 ### `cc-notes task criterion`
 
-MCP: task_criterion_add (id, text, script)
-
-MCP: task_criterion_rm (id, criterion)
-
-MCP: task_criterion_met (id, criterion, note)
-
-MCP: task_criterion_failed (id, criterion, note)
-
-MCP: task_criterion_pending (id, criterion, note)
-
-MCP: task_criterion_script (id, criterion, file, clear)
-
-MCP: task_criterion_list (id)
+MCP: — (CLI-only)
 
 The criterion subgroup manages a task's structured acceptance criteria — the `pending` / `met` /
 `failed` checks that gate `task done`. Every verb addresses a criterion by an id prefix (`CRIT`,
@@ -1199,7 +1184,7 @@ f06100e	pending	p99 latency under 200ms
 
 ### `cc-notes task validate ID`
 
-MCP: task_validate (id, yes, timeout)
+MCP: — (CLI-only)
 
 Run a task's criterion validation scripts locally and record each verdict. This is the only
 command that executes stored criterion scripts, and it is explicit and confirmation-gated on
@@ -1234,7 +1219,7 @@ The `criterion …` preview and the per-script verdict lines go to stderr; the f
 
 ### `cc-notes task stale`
 
-MCP: task_stale (idle_after)
+MCP: — (CLI-only)
 
 List in-progress tasks whose lease has exceeded the threshold — a crashed agent's abandoned
 claim. The lean line gains a trailing idle marker. Reclaim one with `task claim <id> --steal`.
@@ -1251,7 +1236,7 @@ b932fd9	in_progress	P2	ben <ben@example.com>	test the widget	idle 2h13m
 
 ### `cc-notes task archived`
 
-MCP: task_archived (closed_before)
+MCP: — (CLI-only)
 
 List done and cancelled tasks older than the threshold. Archived tasks stay out of default and
 `--all` views unless `--include-archived` is passed there.
@@ -1312,7 +1297,7 @@ command takes `--json`.
 
 ### `cc-notes project add TITLE [BODY]`
 
-MCP: project_add (title, body, labels)
+MCP: — (CLI-only)
 
 Create a project. It is born `active`.
 
@@ -1331,7 +1316,7 @@ $ cc-notes project add "Billing platform" --body "Revenue and invoicing" --label
 
 ### `cc-notes project list`
 
-MCP: project_list (status)
+MCP: — (CLI-only)
 
 List projects, each as its current folded state. Default lists every status.
 
@@ -1347,7 +1332,7 @@ $ cc-notes project list
 
 ### `cc-notes project show ID`
 
-MCP: project_show (id)
+MCP: — (CLI-only)
 
 Show one project: a fixed-order header block (id, title, status, labels, created, updated,
 closed, commits), the description after a blank line, each comment as a `-- <author> <rfc3339>`
@@ -1377,7 +1362,7 @@ tasks: 286d87c,94c0917
 
 ### `cc-notes project activate ID`
 
-MCP: project_activate (id)
+MCP: — (CLI-only)
 
 Un-archive a project: an `archived` project returns to `active` and rejoins the default planning
 views. Only an archived project reactivates — `activate` on an already-active project, or on a
@@ -1390,11 +1375,7 @@ $ cc-notes project activate 07daf88
 
 ### `cc-notes project complete ID` · `archive ID` · `cancel ID`
 
-MCP: project_complete (id)
-
-MCP: project_archive (id)
-
-MCP: project_cancel (id)
+MCP: — (CLI-only)
 
 Move a project out of `active`. Each fires only from `active`; a project already `completed`,
 `archived`, or `cancelled` is a conflict (exit 4). `archive` is the reversible one — `activate`
@@ -1411,7 +1392,7 @@ $ cc-notes project complete 07daf88
 
 ### `cc-notes project edit ID`
 
-MCP: project_edit (id, title, body, add_labels, rm_labels)
+MCP: — (CLI-only)
 
 Edit a project without transition checks — at least one flag is required.
 
@@ -1425,7 +1406,7 @@ Edit a project without transition checks — at least one flag is required.
 
 ### `cc-notes project comment ID [BODY]`
 
-MCP: project_comment (id, body)
+MCP: — (CLI-only)
 
 Append a comment from the positional `BODY`, `--body`, or `-` (stdin) — exactly one source.
 
@@ -1458,7 +1439,7 @@ or `active`. Sprints resolve by id prefix like tasks. Every command takes `--jso
 
 ### `cc-notes sprint add TITLE [BODY]`
 
-MCP: sprint_add (title, body, project, labels, start, end)
+MCP: — (CLI-only)
 
 Create a sprint. It is born `planned`.
 
@@ -1480,7 +1461,7 @@ afd8362	planned	Sprint 7
 
 ### `cc-notes sprint list`
 
-MCP: sprint_list (project, status)
+MCP: — (CLI-only)
 
 List sprints, each as its current folded state. Default lists every status.
 
@@ -1497,7 +1478,7 @@ afd8362	planned	Sprint 7
 
 ### `cc-notes sprint show ID`
 
-MCP: sprint_show (id)
+MCP: — (CLI-only)
 
 Show one sprint: a fixed-order header block (id, project short id, title, status, start_date,
 end_date, labels, created, updated, started, closed, commits), the description after a blank
@@ -1529,11 +1510,7 @@ tasks: 286d87c
 
 ### `cc-notes sprint activate ID` · `complete ID` · `cancel ID`
 
-MCP: sprint_activate (id)
-
-MCP: sprint_complete (id)
-
-MCP: sprint_cancel (id)
+MCP: — (CLI-only)
 
 Advance a sprint's status: `activate` sets it `active`, `complete` sets it `completed`, `cancel`
 sets it `cancelled`. Each fires only from `planned` or `active`; a sprint already `completed` or
@@ -1550,7 +1527,7 @@ afd8362	active	Sprint 7
 
 ### `cc-notes sprint edit ID`
 
-MCP: sprint_edit (id, title, body, project, no_project, start, no_start, end, no_end, add_labels, rm_labels)
+MCP: — (CLI-only)
 
 Edit a sprint without transition checks — at least one flag is required. The `--project`,
 `--start`, and `--end` setters each pair with a `--no-*` clearer, and the two are mutually
@@ -1572,7 +1549,7 @@ exclusive.
 
 ### `cc-notes sprint comment ID [BODY]`
 
-MCP: sprint_comment (id, body)
+MCP: — (CLI-only)
 
 Append a comment from the positional `BODY`, `--body`, or `-` (stdin) — exactly one source.
 
@@ -1608,7 +1585,7 @@ an archived runbook is a conflict (exit 4) until `activate` restores it. Every c
 
 ### `cc-notes runbook add TITLE [BODY]`
 
-MCP: runbook_add (title, body, labels, commits, paths, dirs, branches, steps)
+MCP: — (CLI-only)
 
 Create a runbook. `--step` repeats, in order; the anchor flags point it at the code it operates
 on, exactly as on `note add`.
@@ -1633,7 +1610,7 @@ $ cc-notes runbook add "Deploy hotfix" --path scripts/deploy.sh --step "drain tr
 
 ### `cc-notes runbook list`
 
-MCP: runbook_list (labels, path, commit, dir, branch, all)
+MCP: — (CLI-only)
 
 List runbooks, one lean line each. Default hides archived.
 
@@ -1649,7 +1626,7 @@ List runbooks, one lean line each. Default hides archived.
 
 ### `cc-notes runbook show ID`
 
-MCP: runbook_show (id)
+MCP: — (CLI-only)
 
 Show one runbook: a fixed-order header block (id, title, status, labels, commits, paths, dirs,
 branches, created, updated, archived), the description after a blank line, each comment as a
@@ -1684,9 +1661,7 @@ runs:
 
 ### `cc-notes runbook activate ID` · `archive ID`
 
-MCP: runbook_activate (id)
-
-MCP: runbook_archive (id)
+MCP: — (CLI-only)
 
 Move a runbook between `active` and `archived`. Archiving an archived runbook (or activating an
 active one) is a conflict (exit 4).
@@ -1698,7 +1673,7 @@ $ cc-notes runbook archive 2b808c6
 
 ### `cc-notes runbook edit ID`
 
-MCP: runbook_edit (id, title, body, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches)
+MCP: — (CLI-only)
 
 Edit title, description, labels, or anchors — at least one flag is required.
 
@@ -1716,7 +1691,7 @@ Edit title, description, labels, or anchors — at least one flag is required.
 
 ### `cc-notes runbook rm ID`
 
-MCP: runbook_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a runbook. It drops out of listings; history survives.
 
@@ -1726,7 +1701,7 @@ Tombstone a runbook. It drops out of listings; history survives.
 
 ### `cc-notes runbook search QUERY`
 
-MCP: runbook_search (query, labels, limit, author, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 Ranked search across runbook titles, labels, descriptions, and step text, bounded and scopable
 like `note search`. The kind-agnostic `cc-notes search` ranks runbooks in the same pass as every
@@ -1750,7 +1725,7 @@ $ cc-notes runbook search "deploy"
 
 ### `cc-notes runbook comment ID [BODY]`
 
-MCP: runbook_comment (id, body)
+MCP: — (CLI-only)
 
 Append a comment from the positional `BODY`, `--body`, or `-` (stdin) — exactly one source.
 
@@ -1763,7 +1738,7 @@ The runbook's edit trail — who changed which fields, when. Takes `--reverse`, 
 
 ### `cc-notes runbook step add RUNBOOK [TEXT]`
 
-MCP: runbook_step_add (id, text, command, first, last, before, after)
+MCP: — (CLI-only)
 
 Append or insert a step. Placement flags are mutually exclusive; the default is `--last`. Steps
 carry positions, so an insert never renumbers its neighbors.
@@ -1784,13 +1759,7 @@ $ cc-notes runbook step add 2b808c6 "warm caches" --after 6af6dff
 
 ### `cc-notes runbook step rm RUNBOOK STEP` · `edit` · `move` · `list`
 
-MCP: runbook_step_rm (id, step)
-
-MCP: runbook_step_edit (id, step, text, command, no_command)
-
-MCP: runbook_step_move (id, step, first, last, before, after)
-
-MCP: runbook_step_list (id)
+MCP: — (CLI-only)
 
 `step rm` deletes a step — recorded run results that reference it survive as history. `step edit`
 takes `--text`, `--command`, or `--no-command` (at least one; the last two are mutually
@@ -1799,7 +1768,7 @@ exclusive). `step move` takes exactly one placement flag (`--first`/`--last`/`--
 
 ### `cc-notes runbook run start RUNBOOK`
 
-MCP: runbook_run_start (id, task)
+MCP: — (CLI-only)
 
 Begin a tracked run. The run stamps your actor identity and start time; concurrent runs by
 different agents are allowed and merge cleanly.
@@ -1811,11 +1780,7 @@ different agents are allowed and merge cleanly.
 
 ### `cc-notes runbook run done RUNBOOK STEP` · `skip` · `fail`
 
-MCP: runbook_run_done (id, step, note, run)
-
-MCP: runbook_run_skip (id, step, note, run)
-
-MCP: runbook_run_fail (id, step, note, run)
+MCP: — (CLI-only)
 
 Record one step's outcome in a run. With `--run` omitted, the sole running run is used — zero
 running runs is a conflict (exit 4), several is ambiguous (exit 5). `--run` accepts a run id
@@ -1835,7 +1800,7 @@ $ cc-notes runbook run done 2b808c6 6ec7607 --note "connections drained in 40s"
 
 ### `cc-notes runbook run finish RUNBOOK`
 
-MCP: runbook_run_finish (id, run, failed, abandoned)
+MCP: — (CLI-only)
 
 Close a run. With no flag the status is `succeeded`, or `failed` when any step recorded `failed`;
 `--failed` and `--abandoned` (mutually exclusive) force a terminal status.
@@ -1849,9 +1814,7 @@ Close a run. With no flag the status is `succeeded`, or `failed` when any step r
 
 ### `cc-notes runbook run list RUNBOOK` · `run show RUNBOOK RUN`
 
-MCP: runbook_run_list (id)
-
-MCP: runbook_run_show (id, run)
+MCP: — (CLI-only)
 
 `run list` prints `<short7-run-id>` `<status>` `<runner>` `<YYYY-MM-DD started>`
 `<done+skipped>/<total>` per run. `run show` prints the run header, then one line per step in
@@ -1909,7 +1872,7 @@ it. Every command takes `--json`.
 
 ### `cc-notes investigation open TITLE [BODY]`
 
-MCP: investigation_open (title, premise, findings, labels, commits, paths, dirs, branches, attach)
+MCP: — (CLI-only)
 
 Open an investigation (alias: `add`). `BODY` is the premise — positional, `--body`, or `-`
 (stdin) — and it is immutable after create: the wrong initial suspicion stays on the record as
@@ -1939,7 +1902,7 @@ a1b2c3d	open	TestPool deadlock on CI
 
 ### `cc-notes investigation list`
 
-MCP: investigation_list (status, all, labels, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 List investigations, one lean line each. The default scope is the in-flight set — `open`,
 `root_caused`, and `fixed` — so terminals drop out of view once the arc closes.
@@ -1957,7 +1920,7 @@ List investigations, one lean line each. The default scope is the in-flight set 
 
 ### `cc-notes investigation show ID`
 
-MCP: investigation_show (id)
+MCP: — (CLI-only)
 
 Show one investigation: a fixed-order header block (id, status, title, labels, the four anchor
 kinds, fix_commits, follow_ups, author, created, updated, closed, closed_by, and — once closed —
@@ -2029,7 +1992,7 @@ written, else the latest closing evidence — above, the confirm proof.
 
 ### `cc-notes investigation append ID [TEXT]`
 
-MCP: investigation_append (id, text, attach)
+MCP: — (CLI-only)
 
 Append one evidence entry to the timeline — timestamped, authored, immutable. Entry text comes
 from exactly one of the positional `TEXT`, `--body`, `--body-file`, or `-` (stdin); text or at
@@ -2049,7 +2012,7 @@ a1b2c3d	open	TestPool deadlock on CI
 
 ### `cc-notes investigation entry list INVESTIGATION`
 
-MCP: investigation_entry_list (id)
+MCP: — (CLI-only)
 
 List every evidence entry of an investigation, uncapped and oldest-first — the read past
 `investigation show --json`'s 20-entry cap. Entries print as the same `-- <author> <rfc3339>`
@@ -2066,7 +2029,7 @@ empty.
 
 ### `cc-notes investigation finding add INVESTIGATION [TEXT]`
 
-MCP: investigation_finding_add (id, text)
+MCP: — (CLI-only)
 
 Add a finding — a suspect hypothesis or review finding under test, born `open`. Text comes from
 the positional `TEXT`, `--body`, or `-` (stdin), and is required non-empty. Finding ids are
@@ -2074,9 +2037,7 @@ nonces that resolve by prefix within their investigation, like criterion ids.
 
 ### `cc-notes investigation finding clear INVESTIGATION FINDING` · `confirm`
 
-MCP: investigation_finding_clear (id, finding, note)
-
-MCP: investigation_finding_confirm (id, finding, note)
+MCP: — (CLI-only)
 
 Record a finding's disposition: `clear` rules it out (the exoneration move), `confirm` marks it
 as the cause. `--why` is required — the disposition carries its evidence.
@@ -2093,11 +2054,7 @@ a1b2c3d	open	TestPool deadlock on CI
 
 ### `cc-notes investigation finding edit INVESTIGATION FINDING [TEXT]` · `rm` · `list`
 
-MCP: investigation_finding_edit (id, finding, text)
-
-MCP: investigation_finding_rm (id, finding)
-
-MCP: investigation_finding_list (id)
+MCP: — (CLI-only)
 
 `finding edit` rewrites a finding's text (positional `TEXT`, `--body`, or `-`; required
 non-empty). `finding rm` removes one — an empty finding prefix is refused rather than matching
@@ -2106,7 +2063,7 @@ with an indented `why:` line where a disposition recorded evidence.
 
 ### `cc-notes investigation root-cause ID TEXT`
 
-MCP: investigation_root_cause (id, note)
+MCP: — (CLI-only)
 
 Record the root cause and move to `root_caused`. `TEXT` is a required positional (or `-` for
 stdin) — the cause statement lands as both the `root_cause` field and a timeline entry, in one
@@ -2119,7 +2076,7 @@ a1b2c3d	root_caused	TestPool deadlock on CI
 
 ### `cc-notes investigation fix ID [TEXT]`
 
-MCP: investigation_fix (id, note, commits)
+MCP: — (CLI-only)
 
 Record the fixing commits and move to `fixed`. At least one `--commit` is required; shas
 resolve strictly against the local object database, so fetch first for a commit that only
@@ -2137,13 +2094,7 @@ a1b2c3d	fixed	TestPool deadlock on CI
 
 ### `cc-notes investigation confirm ID TEXT` · `exonerate` · `abandon` · `reopen`
 
-MCP: investigation_confirm (id, note, force)
-
-MCP: investigation_exonerate (id, note, force)
-
-MCP: investigation_abandon (id, note)
-
-MCP: investigation_reopen (id, note)
+MCP: — (CLI-only)
 
 The closing and reversal verbs. `confirm` (from `fixed`) records the proof — CI green, no
 recurrence — and closes the arc. `exonerate` falsifies the premise from `open` or
@@ -2179,7 +2130,7 @@ c8ba4d1	confirmed	TestPool deadlock on CI
 
 ### `cc-notes investigation follow-up ID TARGET`
 
-MCP: investigation_follow_up (id, target, clear)
+MCP: — (CLI-only)
 
 Record what the investigation spawned: a task it filed, a note graduating its finding into a
 durable fact, or a second investigation picking up where it stopped. `TARGET` resolves across
@@ -2193,7 +2144,7 @@ every kind, so the same verb serves all three. `--clear` removes the edge. The e
 
 ### `cc-notes investigation supersede OLD --by NEW`
 
-MCP: investigation_supersede (id, by, clear)
+MCP: — (CLI-only)
 
 Record that a newer investigation replaces this one, the way `note supersede` does for notes — the
 re-run of an inquiry whose premise was right but whose evidence went stale. `NEW` must resolve to a
@@ -2208,7 +2159,7 @@ superseded note drops out of `note list`. `--clear` removes the edge.
 
 ### `cc-notes investigation edit ID`
 
-MCP: investigation_edit (id, title, body, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches)
+MCP: — (CLI-only)
 
 Edit the mutable header: title, resolution summary (`--body`), labels, and anchors — at least
 one flag is required. The premise has no edit path, and timeline entries are immutable; the
@@ -2228,7 +2179,7 @@ evolving story belongs in `append` and the transition verbs.
 
 ### `cc-notes investigation search QUERY`
 
-MCP: investigation_search (query, labels, limit, author, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 Ranked search across titles, premises, timeline entries, finding texts, root causes, and
 resolution summaries. One lean line per hit — the status column travels with every result.
@@ -2250,7 +2201,7 @@ and `--json` like `cc-notes history`.
 
 ### `cc-notes investigation rm ID`
 
-MCP: investigation_rm (id)
+MCP: — (CLI-only)
 
 Tombstone an investigation. The ref survives until `gc` prunes it.
 
@@ -2332,7 +2283,7 @@ $ cc-notes plan add "Fix monorepo read performance" --body-file plan.md --path i
 
 ### `cc-notes plan list`
 
-MCP: plan_list (status, all, labels, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 List plans, one lean line each. The default scope is the in-flight set — `draft`, `approved`, and
 `executing` — so closed plans drop out of view; superseded and tombstoned plans stay hidden even
@@ -2351,7 +2302,7 @@ under `--all`.
 
 ### `cc-notes plan show ID`
 
-MCP: plan_show (id)
+MCP: — (CLI-only)
 
 Show one plan: a fixed-order header block (id, status, title, labels, the four anchor kinds,
 superseded_by, author, created, updated, started, closed, closed_by, and the derived task
@@ -2392,7 +2343,7 @@ outcome:
 
 ### `cc-notes plan edit ID`
 
-MCP: plan_edit (id, title, body, outcome, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches)
+MCP: — (CLI-only)
 
 Edit a plan's title, recorded text, outcome, labels, or anchors. `--body` is last-writer-wins:
 re-approving a revised draft under the same title lands here, overwriting the recorded text, and
@@ -2415,11 +2366,7 @@ error (exit 2): a plan is its body, so there is no way to blank it.
 
 ### `cc-notes plan approve ID` · `start` · `reopen`
 
-MCP: plan_approve (id)
-
-MCP: plan_start (id)
-
-MCP: plan_reopen (id)
+MCP: — (CLI-only)
 
 The outcome-free lifecycle verbs. `approve` moves a draft to `approved`; `start` moves an
 approved plan to `executing` and stamps `started_at`; `reopen` returns a `done` or `abandoned`
@@ -2438,9 +2385,7 @@ conflict: illegal status transition: 8d2ed23 cannot go executing→executing
 
 ### `cc-notes plan done ID` · `abandon`
 
-MCP: plan_done (id, note)
-
-MCP: plan_abandon (id, note)
+MCP: — (CLI-only)
 
 Close a plan. `done` closes an `executing` plan as done; `abandon` closes from any non-terminal
 status — a draft nobody approved, an approved plan overtaken by events, an execution walked away
@@ -2465,7 +2410,7 @@ Append a threaded comment — positional `BODY`, `--body`, or `-` (stdin).
 
 ### `cc-notes plan supersede OLD --by NEW`
 
-MCP: plan_supersede (id, by, clear)
+MCP: — (CLI-only)
 
 Record that plan NEW replaces OLD after a genuine replan, the way `note supersede` does for
 notes — a plan revised and re-approved before work starts is edited in place instead, with no
@@ -2481,7 +2426,7 @@ pointing at its replacement. `--clear` removes the edge.
 
 ### `cc-notes plan search QUERY`
 
-MCP: plan_search (query, labels, limit, author, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 Ranked search across plan titles, recorded text, and outcomes. A plan holding more of the query's
 words ranks first; then a title match outranks a label match, which outranks a body or outcome match; superseded and tombstoned plans never rank.
@@ -2507,7 +2452,7 @@ the only way back to a draft a revision round overwrote. Takes `--reverse`, `--l
 
 ### `cc-notes plan rm ID`
 
-MCP: plan_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a plan. The ref survives until `gc` prunes it.
 
@@ -2550,7 +2495,7 @@ how a unit that left the external system leaves the ledger.
 
 ### `cc-notes ledger add TITLE [BODY]`
 
-MCP: ledger_add (title, body, columns, labels, commits, paths, dirs, branches)
+MCP: — (CLI-only)
 
 Create a ledger. `--column` repeats, in display order; the anchor flags point it at the code it
 tracks, exactly as on `note add`.
@@ -2575,7 +2520,7 @@ $ cc-notes ledger add "Open PR ledger" --column head --column test_state --colum
 
 ### `cc-notes ledger list`
 
-MCP: ledger_list (labels, path, commit, dir, branch, all)
+MCP: — (CLI-only)
 
 List ledgers, one lean line each: short id, status, row count, title. Default hides archived.
 
@@ -2624,9 +2569,7 @@ rows:
 
 ### `cc-notes ledger activate ID` · `archive ID`
 
-MCP: ledger_activate (id)
-
-MCP: ledger_archive (id)
+MCP: — (CLI-only)
 
 Move a ledger between `active` and `archived`. Archiving a completed drive's ledger keeps the
 record without leaving it in the active listing. Re-running either verb on a ledger already in
@@ -2634,27 +2577,27 @@ that status is a conflict (exit 4).
 
 ### `cc-notes ledger edit ID`
 
-MCP: ledger_edit (id, title, body, columns, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches)
+MCP: — (CLI-only)
 
 Edit a ledger's title, description, column order, labels, or anchors. `--column` replaces the
 whole column list. At least one flag is required.
 
 ### `cc-notes ledger rm ID`
 
-MCP: ledger_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a ledger.
 
 ### `cc-notes ledger search QUERY`
 
-MCP: ledger_search (query, labels, limit, author, path, commit, dir, branch)
+MCP: — (CLI-only)
 
 Ranked search across ledger titles, labels, descriptions, row keys, and field values. Returns one
 lean line per ledger, same flags as `runbook search`.
 
 ### `cc-notes ledger comment ID [BODY]`
 
-MCP: ledger_comment (id, body)
+MCP: — (CLI-only)
 
 Append a comment to a ledger — the place a hold decision or a routing ruling goes when it is about
 the whole register rather than one row.
@@ -2665,7 +2608,7 @@ The op-log of one ledger, newest first, exactly as `runbook history`.
 
 ### `cc-notes ledger sync ID`
 
-MCP: ledger_sync (id, rows, prune)
+MCP: — (CLI-only)
 
 Write a whole row set in one commit. `--file` reads a JSON array of `{"key":string,"fields":{name:
 value}}`; `-` reads stdin. Each row's fields merge into the row already keyed by it, so the fields
@@ -2688,7 +2631,7 @@ $ cc-notes ledger refresh-rows | cc-notes ledger sync 4f1c9ad --prune
 
 MCP: ledger_row_set (id, key, fields, replace)
 
-MCP: ledger_row_rm (id, key)
+MCP: — (CLI-only)
 
 MCP: ledger_row_list (id, where)
 
@@ -2782,7 +2725,7 @@ create transaction. The created note is born verified, the same as a flag-driven
 
 ### `cc-notes note edit ID`
 
-MCP: note_edit (id, title, body, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, attach, replace, rm_attachments)
+MCP: — (CLI-only)
 
 Edit a note. Title and body replace; anchors, labels, and attachments add or remove individually.
 
@@ -2819,7 +2762,7 @@ $ cc-notes note edit ebba9fb --apply
 
 ### `cc-notes note verify ID`
 
-MCP: note_verify (id)
+MCP: — (CLI-only)
 
 Record that the note is still true as of now, refreshing the witness against the current content
 of its anchors. This is how a note re-earns "fresh" after `note review` flags it.
@@ -2835,7 +2778,7 @@ ebba9fb	2026-06-16	design	Auth tokens expire after 15 minutes
 
 ### `cc-notes note supersede OLD --by NEW`
 
-MCP: note_supersede (id, by, clear)
+MCP: — (CLI-only)
 
 Record that `NEW` replaces `OLD`. `OLD` drops from default listings and points at `NEW`; history
 is preserved. `--clear` undoes the edge.
@@ -2853,7 +2796,7 @@ ebba9fb	2026-06-16	design	Auth tokens expire after 15 minutes
 
 ### `cc-notes note expire ID`
 
-MCP: note_expire (id, note, clear)
+MCP: — (CLI-only)
 
 Flag a note out-of-date by hand — an agent-asserted verdict for a note you know is no longer
 accurate but have no replacement for yet. The note surfaces in `note review` as `EXPIRED`, which
@@ -2873,7 +2816,7 @@ ebba9fb	2026-06-16	design	Auth tokens expire after 15 minutes
 
 ### `cc-notes note review`
 
-MCP: note_review (stale_after, drift, unverified, expired)
+MCP: — (CLI-only)
 
 Surface notes needing attention, each with a verdict appended to the lean line. Precedence is
 `EXPIRED > UNVERIFIED > DRIFTED > HISTORY-UNAVAILABLE > STALE`: manually expired, never verified,
@@ -2897,7 +2840,7 @@ ebba9fb	2026-06-12	design	Auth tokens expire after 15 minutes	DRIFTED
 
 ### `cc-notes note list`
 
-MCP: note_list (labels, path, commit, dir, branch, all, include_superseded, full, limit)
+MCP: — (CLI-only)
 
 List notes, most recently updated first. Default drops superseded and tombstoned notes.
 
@@ -2916,7 +2859,7 @@ List notes, most recently updated first. Default drops superseded and tombstoned
 
 ### `cc-notes note search QUERY`
 
-MCP: note_search (query, labels, limit, author, path, dir, branch, commit)
+MCP: — (CLI-only)
 
 Ranked full-text search (more of the query's words first, then title > labels > body, with a recency boost), bounded and scopable.
 
@@ -2938,7 +2881,7 @@ ebba9fb	2026-06-12	design	Auth tokens expire after 15 minutes
 
 ### `cc-notes note show ID`
 
-MCP: note_show (id)
+MCP: — (CLI-only)
 
 Show one note: a fixed-order header block (id, title, tags, anchors, author, created, updated,
 verified_at/by, superseded_by, supersedes, drift verdict) then the body after a blank line.
@@ -2951,7 +2894,7 @@ verified_at/by, superseded_by, supersedes, drift verdict) then the body after a 
 
 ### `cc-notes note rm ID`
 
-MCP: note_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a note. It drops out of listings; history survives.
 
@@ -3060,7 +3003,7 @@ $ cc-notes answer add --branch main --path internal/api/client.go --label scope:
 
 ### `cc-notes answer edit ID`
 
-MCP: answer_edit (id, title, body, retrieval_text, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, attach, replace, rm_attachments)
+MCP: — (CLI-only)
 
 Edit an answer; at least one flag is required. Title and body replace; anchors, labels, and
 attachments add or remove individually. The 256-byte title cap applies to `--title`. Use `edit`
@@ -3100,7 +3043,7 @@ $ cc-notes answer edit 8d2ed23 --apply
 
 ### `cc-notes answer verify ID`
 
-MCP: answer_verify (id)
+MCP: — (CLI-only)
 
 Record that the answer still holds, refreshing the witness against the current content of its
 anchors at `HEAD`. This restores freshness after `answer review` flags it.
@@ -3116,7 +3059,7 @@ $ cc-notes answer verify 8d2ed23
 
 ### `cc-notes answer supersede OLD --by NEW`
 
-MCP: answer_supersede (id, by, clear)
+MCP: — (CLI-only)
 
 Record that `NEW` replaces `OLD`. `OLD` drops from default listings and points at `NEW`; history
 is preserved. `--clear` undoes the edge.
@@ -3134,7 +3077,7 @@ $ cc-notes answer supersede 8d2ed23 --by 357f361
 
 ### `cc-notes answer expire ID`
 
-MCP: answer_expire (id, note, clear)
+MCP: — (CLI-only)
 
 Flag an answer out-of-date by hand when its premise fails and no replacement exists.
 The answer surfaces in `answer review` as `EXPIRED`, which takes precedence over every computed
@@ -3154,7 +3097,7 @@ $ cc-notes answer expire 8d2ed23 --reason "The caller set has changed"
 
 ### `cc-notes answer review`
 
-MCP: answer_review (stale_after, drift, unverified, expired)
+MCP: — (CLI-only)
 
 Surface answers needing attention, each with a verdict appended to the lean line. Precedence is
 `EXPIRED > UNVERIFIED > DRIFTED > HISTORY-UNAVAILABLE > STALE`: manually expired, never verified,
@@ -3196,7 +3139,7 @@ List answers, most recently updated first. Default drops superseded and tombston
 
 ### `cc-notes answer match TEXT`
 
-MCP: answer_match (text, labels, limit)
+MCP: — (CLI-only)
 
 Rank live, unexpired answers against TEXT with Okapi BM25 over each answer's question, labels, and
 body; `-` reads stdin. Answers with score 0 never appear, and ties break deterministically by
@@ -3269,7 +3212,7 @@ Current callers only
 
 ### `cc-notes answer rm ID`
 
-MCP: answer_rm (id)
+MCP: — (CLI-only)
 
 Tombstone an answer. It drops out of listings; history survives.
 
@@ -3316,7 +3259,7 @@ line, in `relevant`, and in `--json` — so an agent can scan it without opening
 
 ### `cc-notes doc add TITLE [BODY]`
 
-MCP: doc_add (title, body, when, labels, commits, paths, dirs, branches, attach)
+MCP: — (CLI-only)
 
 Create a doc. Like a note, a doc is born verified against `HEAD`: its anchors get a content
 witness at creation. `TITLE` is a short handle, capped at 256 bytes (the same cap applies to every
@@ -3370,7 +3313,7 @@ $ cc-notes doc add "How auth token refresh works" --dir internal/auth --label de
 
 ### `cc-notes doc edit ID`
 
-MCP: doc_edit (id, title, body, append, when, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, attach, replace, rm_attachments)
+MCP: — (CLI-only)
 
 Edit a doc — at least one flag is required. Title, body, and the `when` trigger replace; anchors,
 labels, and attachments add or remove individually. The 256-byte title cap applies to `--title`. A
@@ -3416,7 +3359,7 @@ $ cc-notes doc edit 62208d7 --apply
 
 ### `cc-notes doc verify ID`
 
-MCP: doc_verify (id)
+MCP: — (CLI-only)
 
 Record that the doc is still true as of now, refreshing the witness against the current content of
 its anchors at `HEAD`. This is how a doc re-earns "fresh" after `doc review` flags it.
@@ -3432,7 +3375,7 @@ $ cc-notes doc verify 62208d7
 
 ### `cc-notes doc supersede OLD --by NEW`
 
-MCP: doc_supersede (id, by, clear)
+MCP: — (CLI-only)
 
 Record that `NEW` replaces `OLD`. `OLD` drops from default listings and points at `NEW`; history
 is preserved. `--clear` undoes the edge.
@@ -3450,7 +3393,7 @@ $ cc-notes doc supersede 62208d7 --by 7a3f10c
 
 ### `cc-notes doc expire ID`
 
-MCP: doc_expire (id, note, clear)
+MCP: — (CLI-only)
 
 Flag a doc out-of-date by hand — an agent-asserted verdict for a doc you know is no longer accurate
 but have no replacement for yet. The doc surfaces in `doc review` as `EXPIRED`, which takes
@@ -3470,7 +3413,7 @@ $ cc-notes doc expire 62208d7 --reason "tokens now live 30 minutes"
 
 ### `cc-notes doc review`
 
-MCP: doc_review (stale_after, drift, unverified, expired)
+MCP: — (CLI-only)
 
 Surface docs needing attention, each with a verdict appended to the lean line. Precedence is
 `EXPIRED > UNVERIFIED > DRIFTED > HISTORY-UNAVAILABLE > STALE`: manually expired, never verified,
@@ -3493,7 +3436,7 @@ $ cc-notes doc review
 
 ### `cc-notes doc list`
 
-MCP: doc_list (labels, path, commit, dir, branch, all, include_superseded, full, limit)
+MCP: — (CLI-only)
 
 List docs, most recently updated first. Default drops superseded and tombstoned docs.
 
@@ -3512,7 +3455,7 @@ List docs, most recently updated first. Default drops superseded and tombstoned 
 
 ### `cc-notes doc search QUERY`
 
-MCP: doc_search (query, labels, limit, author, path, dir, branch, commit)
+MCP: — (CLI-only)
 
 Ranked search across doc titles, labels, and bodies (more of the query's words first, then
 title > labels > body, ties broken by
@@ -3536,7 +3479,7 @@ $ cc-notes doc search "token refresh" --label design
 
 ### `cc-notes doc show ID`
 
-MCP: doc_show (id)
+MCP: — (CLI-only)
 
 Show one doc: a fixed-order header block (id, title, when, tags, anchors, author, created, updated,
 verified_at/by, superseded_by, supersedes, drift verdict) then the body after a blank line. The
@@ -3572,7 +3515,7 @@ Refresh client-side before expiry; the API returns 401 with no Retry-After heade
 
 ### `cc-notes doc rm ID`
 
-MCP: doc_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a doc. It drops out of listings; history survives.
 
@@ -3665,7 +3608,7 @@ $ echo "ramped to 100%" | cc-notes log append 3d91f0a -
 
 ### `cc-notes log edit ID`
 
-MCP: log_edit (id, title, add_labels, rm_labels, add_paths, rm_paths, add_dirs, rm_dirs, add_commits, rm_commits, add_branches, rm_branches, rm_attachments)
+MCP: — (CLI-only)
 
 Edit a log's title, labels, anchors, and attachments — at least one flag is required. Entries are
 never editable here; append a new entry with `log append` instead.
@@ -3683,7 +3626,7 @@ never editable here; append a new entry with `log append` instead.
 
 ### `cc-notes log list`
 
-MCP: log_list (labels, path, commit, dir, branch, all)
+MCP: — (CLI-only)
 
 List logs. Default drops tombstoned logs.
 
@@ -3699,7 +3642,7 @@ List logs. Default drops tombstoned logs.
 
 ### `cc-notes log search QUERY`
 
-MCP: log_search (query, labels, limit, author, path, dir, branch, commit)
+MCP: — (CLI-only)
 
 Ranked search across log titles, labels, and entry text (more of the query's words first, then
 title > labels > entries, ties broken by
@@ -3723,7 +3666,7 @@ $ cc-notes log search "rollout" --label ops
 
 ### `cc-notes log show ID`
 
-MCP: log_show (id, since)
+MCP: — (CLI-only)
 
 Show one log: a fixed-order header block (id, title, tags, anchors, author, created, updated) then
 each entry as a `-- <author> <rfc3339>` block in chronological order, after a blank line. An entry
@@ -3758,7 +3701,7 @@ ramped to 50%
 
 ### `cc-notes log entry list LOG`
 
-MCP: log_entry_list (id, since)
+MCP: — (CLI-only)
 
 List every entry of a log, uncapped and oldest-first — the read past `log show --json`'s 20-entry
 cap. Entries print as the same `-- <author> <rfc3339>` blocks a show prints. `--since 24h` keeps
@@ -3774,7 +3717,7 @@ the last day's entries.
 
 ### `cc-notes log rm ID`
 
-MCP: log_rm (id)
+MCP: — (CLI-only)
 
 Tombstone a log. It drops out of listings; history survives.
 
@@ -3837,7 +3780,7 @@ Because `list` is a subcommand, a complaint whose text is literally `list` needs
 
 ### `cc-notes papercut list`
 
-MCP: papercut_list (limit)
+MCP: — (CLI-only)
 
 List complaints newest-first across all live papercut-tagged journals as one chronology (entry
 timestamp, ties broken by journal creation time, journal id, then entry index), capped at
@@ -3864,7 +3807,7 @@ under any `--limit`; `log_id` and `index` together address the complaint for `pa
 
 ### `cc-notes papercut show LOG_ID INDEX`
 
-MCP: papercut_show (id, index)
+MCP: — (CLI-only)
 
 Read one complaint back in full — the untruncated text a `papercut list` row previews — addressed
 by that row's `log_id` and `index`. A non-numeric index, a log carrying no `papercut` tag, and an

@@ -88,7 +88,6 @@ func idTool(ts *toolset, b *bridge, name, desc string, sub ...string) {
 		})
 }
 
-// commentTool registers "<noun>_comment", appending a comment to an entity.
 func commentTool(ts *toolset, b *bridge, noun string) {
 	addTool(ts, &mcp.Tool{Name: noun + "_comment", Description: "Add a comment to a " + noun + "."},
 		func(ctx context.Context, _ *mcp.CallToolRequest, in commentArgs) (*mcp.CallToolResult, any, error) {
@@ -98,14 +97,4 @@ func commentTool(ts *toolset, b *bridge, noun string) {
 			}
 			return b.run(ctx, argvFor([]string{noun, "comment"}, flags, in.ID)...)
 		})
-}
-
-// statusTools registers a "<noun>_<verb>" transition tool for each verb.
-func statusTools(ts *toolset, b *bridge, noun string, verbs ...string) {
-	for _, verb := range verbs {
-		addTool(ts, &mcp.Tool{Name: noun + "_" + verb, Description: "Transition a " + noun + " to " + verb + "."},
-			func(ctx context.Context, _ *mcp.CallToolRequest, in entityIDArgs) (*mcp.CallToolResult, any, error) {
-				return b.run(ctx, argvFor([]string{noun, verb}, []string{"--json"}, in.ID)...)
-			})
-	}
 }

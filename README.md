@@ -180,22 +180,22 @@ Each noun carries a fuller verb set — `cc-notes <noun> --help` lists it, and t
 
 ## MCP server
 
-`cc-notes mcp` runs a stdio [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that mirrors the CLI surface: one `noun_verb` tool per agent-facing command across all ten entity kinds — `doc_add`, `note_edit`, `answer_add`, `task_claim`, `task_criterion_met`, `investigation_open`, `runbook_run_done`, `plan_approve`, `sprint_add`, and the rest — with parity tests guarding both directions. Each tool drives the real CLI in-process, so it validates and returns exactly what the command does — a tool result is the command's `--json`, a summary from a listing or a write, the whole record from a `*_show`. A long doc or note body rides the `body` parameter, so an agent records a handoff in one call, no scratch file and no stdin.
+`cc-notes mcp` runs a stdio [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server that exposes the 18 high-frequency agent tools (`status`, `relevant`, `search`, `show`, `note_add`, `task_add`, `log_add`, `log_append`, `plan_add`, `plan_comment`, `answer_add`, `answer_list`, `answer_show`, `answer_search`, `ledger_show`, `ledger_row_list`, `ledger_row_set`, and `papercut`), keeping session tool lists compact. Every other operation stays reachable through the `ccn` / `cc-notes` CLI (`ccn --help`). Each tool drives the real CLI in-process, so it validates and returns exactly what the command does — a tool result is the command's `--json`, a summary from a listing or a write, the whole record from `show`, `answer_show`, or `ledger_show`. A long note or plan body rides the `body` parameter, so an agent records it in one call with no scratch file and no stdin.
 
-The Claude Code plugin wires the server for you: it ships a bundled `.mcp.json` pointed at the `cc-notes` on your `PATH`, and the tools surface as `mcp__plugin_cc-notes_cc-notes__<tool>`. Nothing to install or configure. The plugin also auto-approves cc-notes CLI and MCP calls, so agents are never permission-prompted for them. A session started outside a repository, such as one in `$HOME`, still gets the server, and each tool call names its repository with the optional `repo` property, the tool form of `--repo`. Recording a handoff is one tool call:
+The Claude Code plugin wires the server for you: it ships a bundled `.mcp.json` pointed at the `cc-notes` on your `PATH`, and the tools surface as `mcp__plugin_cc-notes_cc-notes__<tool>`. Nothing to install or configure. The plugin also auto-approves cc-notes CLI and MCP calls, so agents are never permission-prompted for them. A session started outside a repository, such as one in `$HOME`, still gets the server, and each tool call names its repository with the optional `repo` property, the tool form of `--repo`. Recording a note is one tool call:
 
 ```json
 {
-  "tool": "mcp__plugin_cc-notes_cc-notes__doc_add",
+  "tool": "mcp__plugin_cc-notes_cc-notes__note_add",
   "arguments": {
     "title": "Rollout order for the JWT swap",
-    "when": "picking up the auth migration",
-    "body": "Ship the issuer first, then rotate refresh tokens."
+    "body": "Ship the issuer first, then rotate refresh tokens.",
+    "paths": ["internal/auth/issuer.go"]
   }
 }
 ```
 
-Setup and host-facing commands stay CLI-only — `init`, `storage bind`, `gc`/`compact`, `viz`, `version`, the skills/hooks/workflows installers, and the `--checkout`/`--apply` file mode the `body` parameter replaces. If the binary is missing or predates this release, the server shows `failed` in `/mcp`, the session carries on, and the capt-hook nudges keep their CLI wording. To keep those hooks but switch the server off, add it to `deniedMcpServers` in your personal settings.
+Everything outside the 18 exposed tools — edits, lifecycle transitions, docs, investigations, runbooks, sprints, projects, sync/reconcile, attachments, setup, `gc`/`compact`, `viz`, `version`, and `--checkout`/`--apply` file mode — runs through the `ccn` CLI (`ccn --help`). If the binary is missing or predates this release, the server shows `failed` in `/mcp`, the session carries on, and the capt-hook nudges keep their CLI wording. To keep those hooks but switch the server off, add it to `deniedMcpServers` in your personal settings.
 
 ## Attachments
 

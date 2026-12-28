@@ -22,7 +22,7 @@ stays append-only and is never mutated.
 
 ## Procedure
 
-**1. Read the whole journal.** `papercut_list` with `limit: 0` returns every
+**1. Read the whole journal.** `cc-notes papercut list --limit 0 --json` returns every
 entry, each clipped to a preview, which is not enough to cluster on root cause.
 Read the full text:
 
@@ -41,9 +41,8 @@ an unrelated submit abort is a member of both clusters. Everything else gets
 exactly one, so the counts stay a partition of the journal and step 5 can test
 them.
 
-**3. Refresh the ledger.** Find it with `ledger_list` filtered to labels
-`papercut` and `triage`. Create it once, with `ledger_add`, only when that
-returns nothing:
+**3. Refresh the ledger.** Find it: `cc-notes ledger list --label papercut --label triage --json`.
+Create it once with `ledger add` if none exists:
 
 ```sh
 cc-notes ledger add "papercut triage" --label papercut --label triage \

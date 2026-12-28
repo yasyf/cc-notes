@@ -190,6 +190,7 @@ from hooks.compact import (
     COMMITMENT_OWNER,
     CompactResume,
     MAX_ENTRIES,
+    MAX_RESTORE_PARTS,
     OwnerOrderRestore,
     PRECOMPACT_STEERING,
     PendingCompactEntities,
@@ -3264,129 +3265,110 @@ def redirect_event(tmp_path, command: str, error: str):
 
 
 def test_redirect_mapped_tool() -> None:
-    """mapped_tool resolves each command shape to its MCP tool by longest-prefix match; operator/unknown -> None."""
-    check("map: inventory is the full 168-tool set", len(CC_NOTES_TOOLS) == 168, str(len(CC_NOTES_TOOLS)))
+    check("map: inventory is the 18-tool MCP set", len(CC_NOTES_TOOLS) == 18, str(len(CC_NOTES_TOOLS)))
     check("map: plan add drops the title positional -> plan_add", mapped_tool(["plan", "add", "Ship it", "--approved"]) == "plan_add", repr(mapped_tool(["plan", "add", "Ship it", "--approved"])))
-    check("map: plan root verbs -> plan_<verb>", mapped_tool(["plan", "start", "abc"]) == "plan_start" and mapped_tool(["plan", "supersede", "abc", "--by", "def"]) == "plan_supersede")
-    check("map: runbook add drops the title positional -> runbook_add", mapped_tool(["runbook", "add", "Deploy", "--branch", "main"]) == "runbook_add", repr(mapped_tool(["runbook", "add", "Deploy", "--branch", "main"])))
-    check("map: investigation open -> investigation_open", mapped_tool(["investigation", "open", "Deadlock", "premise"]) == "investigation_open")
-    check("map: investigation finding clear -> investigation_finding_clear", mapped_tool(["investigation", "finding", "clear", "abc", "f1"]) == "investigation_finding_clear")
-    # refB#6: hyphenated verb, the `add` alias, and the noun-scoped verb that maps to a global tool.
-    check("map: investigation root-cause -> investigation_root_cause", mapped_tool(["investigation", "root-cause", "abc", "why"]) == "investigation_root_cause", repr(mapped_tool(["investigation", "root-cause", "abc", "why"])))
-    check("map: investigation add (open alias) -> investigation_open", mapped_tool(["investigation", "add", "Deadlock", "premise"]) == "investigation_open", repr(mapped_tool(["investigation", "add", "Deadlock", "premise"])))
-    check("map: investigation history -> global history", mapped_tool(["investigation", "history", "abc"]) == "history", repr(mapped_tool(["investigation", "history", "abc"])))
-    check("map: task criterion met arity -> task_criterion_met", mapped_tool(["task", "criterion", "met", "abc"]) == "task_criterion_met")
-    check("map: runbook run start -> runbook_run_start", mapped_tool(["runbook", "run", "start", "abc"]) == "runbook_run_start")
-    check("map: runbook step add -> runbook_step_add", mapped_tool(["runbook", "step", "add", "abc", "do it"]) == "runbook_step_add")
+    check("map: plan comment -> plan_comment", mapped_tool(["plan", "comment", "abc", "--body", "hi"]) == "plan_comment")
+    check("map: ledger row set -> ledger_row_set", mapped_tool(["ledger", "row", "set", "abc", "--key", "k"]) == "ledger_row_set")
+    check("map: ledger row list -> ledger_row_list", mapped_tool(["ledger", "row", "list", "abc"]) == "ledger_row_list")
+    check("map: answer search -> answer_search", mapped_tool(["answer", "search", "cache"]) == "answer_search")
     check("map: bare papercut TEXT -> papercut", mapped_tool(["papercut", "the tool broke"]) == "papercut")
-    check("map: papercut list -> papercut_list", mapped_tool(["papercut", "list"]) == "papercut_list")
     check("map: bare search -> search", mapped_tool(["search", "deploy"]) == "search")
+    check("map: bare show -> show", mapped_tool(["show", "abc1234"]) == "show")
+    check("map: CLI-only papercut list -> None (not papercut)", mapped_tool(["papercut", "list"]) is None, repr(mapped_tool(["papercut", "list"])))
+    check("map: CLI-only runbook add -> None", mapped_tool(["runbook", "add", "Deploy", "--branch", "main"]) is None)
+    check("map: CLI-only plan start -> None", mapped_tool(["plan", "start", "abc"]) is None)
+    check("map: CLI-only investigation open -> None", mapped_tool(["investigation", "open", "Deadlock", "premise"]) is None)
+    check("map: CLI-only task criterion met -> None", mapped_tool(["task", "criterion", "met", "abc"]) is None)
     check("map: operator gc -> None", mapped_tool(["gc"]) is None)
     check("map: operator workflows install -> None", mapped_tool(["workflows", "install", "--dest", "x"]) is None)
     check("map: unknown verb note badverb -> None", mapped_tool(["note", "badverb", "x"]) is None)
 
 
 def test_redirect_param_hints_by_family() -> None:
-    """param_hint keys on the full tool-family prefix, not the trailing verb; each params clause is verified against tools_*.go."""
-    check("hint: task_criterion_met -> id/criterion/text/script", param_hint("task_criterion_met") == "key params: id, criterion/text, script", param_hint("task_criterion_met"))
-    check("hint: task_criterion_add shares the family clause", param_hint("task_criterion_add") == param_hint("task_criterion_met"))
-    check("hint: runbook_step_add -> id/text/command/placement", "placement (first/last/before/after)" in param_hint("runbook_step_add"), param_hint("runbook_step_add"))
-    check("hint: runbook_run_done -> id/step/note", param_hint("runbook_run_done") == "key params: id, step, note", param_hint("runbook_run_done"))
-    check("hint: task_comment -> id/body", param_hint("task_comment") == "key params: id, body", param_hint("task_comment"))
-    check("hint: runbook_comment -> id/body, not the runbook_run prefix", param_hint("runbook_comment") == "key params: id, body", param_hint("runbook_comment"))
+    check("hint: plan_comment -> id/body", param_hint("plan_comment") == "key params: id, body", param_hint("plan_comment"))
+    check("hint: ledger_row_set -> id/key/fields", param_hint("ledger_row_set") == "key params: id, key, fields", param_hint("ledger_row_set"))
+    check("hint: log_append -> id/text/attach", param_hint("log_append") == "key params: id, text, attach", param_hint("log_append"))
     check("hint: note_add -> title/body/anchors/labels", "anchors (commits/paths/dirs/branches)" in param_hint("note_add") and "body" in param_hint("note_add"), param_hint("note_add"))
-    check("hint: note_edit -> id plus fields", param_hint("note_edit").startswith("key params: id plus"), param_hint("note_edit"))
-    # refB#7: the finding tools' real schemas, matched before the generic _add/_edit branches.
-    check("hint: investigation_finding_add -> id, text", param_hint("investigation_finding_add") == "key params: id, text", param_hint("investigation_finding_add"))
-    check("hint: investigation_finding_edit -> id, finding, text", param_hint("investigation_finding_edit") == "key params: id, finding, text", param_hint("investigation_finding_edit"))
     check("hint: status (no family) -> default", param_hint("status") == "named params in place of the CLI flags", param_hint("status"))
 
 
 def test_redirect_target_basename_and_wrappers(tmp_path) -> None:
-    """redirect_target matches the executable by basename, strips env/command wrappers, and refuses non-plain shells."""
     err = "Exit code 2\nunknown flag: --branch"
 
     def tgt(cmd: str):
         return redirect_target(redirect_event(tmp_path, cmd, err))
 
-    check("target: absolute-path head matches by basename", tgt("/opt/homebrew/bin/cc-notes runbook add x --attach y") == "runbook_add", repr(tgt("/opt/homebrew/bin/cc-notes runbook add x --attach y")))
-    check("target: ./cc-notes matches by basename", tgt("./cc-notes runbook add x --attach y") == "runbook_add")
-    check("target: ccn shorthand maps", tgt("ccn task criterion met abc def") == "task_criterion_met")
-    check("target: env wrapper is stripped", tgt("env cc-notes runbook add x --attach y") == "runbook_add")
-    check("target: env VAR=val assignments are stripped", tgt("env FOO=bar cc-notes runbook add x") == "runbook_add")
-    check("target: $(which ...) head stays unmapped", tgt("$(which cc-notes) runbook add x") is None)
+    check("target: absolute-path head matches by basename", tgt("/opt/homebrew/bin/cc-notes note add x --oops y") == "note_add", repr(tgt("/opt/homebrew/bin/cc-notes note add x --oops y")))
+    check("target: ./cc-notes matches by basename", tgt("./cc-notes plan add x --oops y") == "plan_add")
+    check("target: ccn shorthand maps", tgt("ccn ledger row set abc --oops") == "ledger_row_set")
+    check("target: env wrapper is stripped", tgt("env cc-notes note add x --oops y") == "note_add")
+    check("target: env VAR=val assignments are stripped", tgt("env FOO=bar cc-notes note add x --oops") == "note_add")
+    check("target: CLI-only command stays unmapped", tgt("cc-notes runbook add x --oops") is None)
+    check("target: $(which ...) head stays unmapped", tgt("$(which cc-notes) note add x") is None)
     check("target: a non-cc-notes binary stays unmapped", tgt("git push origin main") is None)
 
 
 def test_redirect_fires_on_runbook_add_usage_error(monkeypatch, tmp_path) -> None:
-    """The original failure shape: `runbook add` exits 2 on an unknown flag; it names runbook_add."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
-    err = "Exit code 2\nError: unknown flag: --branch\nUsage:\n  cc-notes runbook add [flags]"
-    result = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes runbook add "Deploy" --attach x', err))
+    err = "Exit code 2\nError: unknown flag: --oops\nUsage:\n  cc-notes note add [flags]"
+    result = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes note add "Fact" --oops x', err))
     check("redirect: warns", result is not None and result.action is Action.warn, repr(result))
     if result and result.message:
-        check("redirect: names the runbook_add tool", "runbook_add" in result.message, result.message)
+        check("redirect: names the note_add tool", "note_add" in result.message, result.message)
         check("redirect: params hint mentions anchors + body", "anchors" in result.message and "body" in result.message, result.message)
         check("redirect: drops the causal 'no flag or arity to get wrong' claim", "arity to get wrong" not in result.message, result.message)
+    cli_only = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes runbook add "Deploy" --attach x', err))
+    check("redirect: CLI-only runbook add stays silent", cli_only is None, repr(cli_only))
 
 
 def test_redirect_fires_on_criterion_arity_error(monkeypatch, tmp_path) -> None:
-    """A `task criterion met` arity error (exit 2) under MCP redirects to task_criterion_met with the family param hint."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
-    err = "Exit code 2\nError: accepts 2 arg(s), received 1 (TASK CRIT)"
-    result = redirect_failed_cc_notes(redirect_event(tmp_path, "cc-notes task criterion met abc1234", err))
-    check("redirect arity: names task_criterion_met", result is not None and "task_criterion_met" in result.message, result.message if result else "")
-    check("redirect arity: param hint is the criterion family clause", result is not None and "id, criterion/text, script" in result.message, result.message if result else "")
-
-
+    err = "Exit code 2\nError: accepts 1 arg(s), received 0"
+    result = redirect_failed_cc_notes(redirect_event(tmp_path, "cc-notes ledger row set --key k", err))
+    check("redirect arity: names ledger_row_set", result is not None and "ledger_row_set" in result.message, result.message if result else "")
+    check("redirect arity: param hint is the ledger_row_set clause", result is not None and "id, key, fields" in result.message, result.message if result else "")
 
 
 def test_redirect_silent_on_operator_and_no_exit_header(monkeypatch, tmp_path) -> None:
-    """An operator command's exit-2 failure and a failure with no `Exit code` header never redirect, even under MCP."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
     gc = redirect_event(tmp_path, "cc-notes gc", "Exit code 2\nunknown flag: --oops")
     check("redirect: operator gc exit-2 stays silent (maps to no tool)", redirect_failed_cc_notes(gc) is None)
-    blocked = redirect_event(tmp_path, "cc-notes runbook add x --attach y", "BLOCKED: a guard tripped")
+    blocked = redirect_event(tmp_path, "cc-notes note add x --oops y", "BLOCKED: a guard tripped")
     check("redirect: a failure with no `Exit code` header stays silent", redirect_failed_cc_notes(blocked) is None)
 
 
 def test_redirect_dedup_per_shape(monkeypatch, tmp_path) -> None:
-    """The redirect fires once per tool shape per session; a second failure of the same shape is silent."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
-    err = "Exit code 2\nunknown flag: --branch"
-    first = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes runbook add "Deploy" --attach x', err))
+    err = "Exit code 2\nunknown flag: --oops"
+    first = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes plan add "Deploy" --oops x', err))
     check("redirect dedup: first fire warns", first is not None and first.action is Action.warn, repr(first))
-    again = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes runbook add "Other" --attach y', err))
+    again = redirect_failed_cc_notes(redirect_event(tmp_path, 'cc-notes plan add "Other" --oops y', err))
     check("redirect dedup: second same-shape fire is silent", again is None, repr(again))
 
 
 def test_redirect_target_reads_bash_command(tmp_path) -> None:
-    """redirect_target parses the exit code from evt.error and the tool from the Bash command."""
-    err = "Exit code 2\nunknown flag: --branch"
-    hit = redirect_event(tmp_path, "cc-notes runbook edit abc --add-branch main", err)
-    check("target: runbook edit exit-2 -> runbook_edit", redirect_target(hit) == "runbook_edit", repr(redirect_target(hit)))
-    exit1 = redirect_event(tmp_path, "cc-notes note show abc", "Exit code 1\nnote not found")
+    err = "Exit code 2\nunknown flag: --oops"
+    hit = redirect_event(tmp_path, "cc-notes log append abc --oops main", err)
+    check("target: log append exit-2 -> log_append", redirect_target(hit) == "log_append", repr(redirect_target(hit)))
+    exit1 = redirect_event(tmp_path, "cc-notes show abc", "Exit code 1\nnot found")
     check("target: a runtime exit-1 is not a usage error -> None", redirect_target(exit1) is None)
 
 
 def test_redirect_fires_through_capt_hook_dispatch(monkeypatch, tmp_path) -> None:
-    """DISPATCH-LEVEL proof (finding 11): the original failure shape as a real PostToolUseFailure envelope,
-    routed through capt-hook's own dispatch (not a direct handler call), fires the redirect nudge. Reverting
-    the PostToolUseFailure registration makes dispatch skip the hook entirely, turning this red."""
     monkeypatch.setattr(common.shutil, "which", lambda _n, **_: "/usr/bin/cc-notes")
     from captain_hook.dispatch import dispatch
 
-    err = "Exit code 2\nError: unknown flag: --branch\nUsage:\n  cc-notes runbook add [flags]"
+    err = "Exit code 2\nError: unknown flag: --oops\nUsage:\n  cc-notes note add [flags]"
     evt = mock_tool_event(
         tool="Bash",
         event=Event.PostToolUseFailure,
-        command='cc-notes runbook add "T" --attach x',
+        command='cc-notes note add "T" --oops x',
         error=err,
         session_dir=tmp_path,
     )
     out = dispatch(Event.PostToolUseFailure, evt, tmp_path)
     text = json.dumps(out) if out is not None else ""
-    check("dispatch: PostToolUseFailure routes to redirect and fires with runbook_add", "runbook_add" in text, text)
+    check("dispatch: PostToolUseFailure routes to redirect and fires with note_add", "note_add" in text, text)
 
 
 def _matches(cond, command: str) -> bool:
@@ -3624,6 +3606,8 @@ def test_mcp_write_matcher(monkeypatch) -> None:
         P + "investigation_search": False,
         P + "investigation_finding_list": False,
         P + "status": False,
+        P + "search": False,
+        P + "show": False,
         P + "sync": False,
         P + "blame": False,
         P + "attachment_get": False,
@@ -5817,7 +5801,7 @@ def test_compact_restore_owner_answers_cap_and_budget(monkeypatch, tmp_path) -> 
         and "ans0039 " in joined
         and "ans0000 " not in joined
         and joined.index("ans0039 ") < joined.index("ans0038 ")
-        and f"+{hidden} more, `ccn answer show <id>`" in joined,
+        and f"+{hidden} more, `ccn answer search <query>`" in joined,
         f"shown={shown} tail={joined[-200:]!r}",
     )
 
@@ -8540,14 +8524,23 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
         parts.append(more)
     messages = [p.message for p in parts if p]
     joined = "\n".join(messages)
-    check("compact orders parts: several parts", len(messages) > 1, str(len(messages)))
+    shown = sum(1 for i in range(60) if f"order-{i:02d} " in joined)
+    hidden = 60 - shown
+    check("compact orders parts: capped to two parts", 1 < len(messages) <= MAX_RESTORE_PARTS, str(len(messages)))
     check(
         "compact orders parts: each part well under the harness preview limit",
         all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages),
         str([len(m.encode()) for m in messages]),
     )
-    check("compact orders parts: every order arrives once", all(joined.count(f"order-{i:02d} ") == 1 for i in range(60)), joined)
-    check("compact orders parts: newest first", joined.index("order-59 ") < joined.index("order-00 "), joined)
+    check(
+        "compact orders parts: keeps newest, drops oldest, and names ccn answer search",
+        0 < shown < 60
+        and "order-59 " in joined
+        and "order-00 " not in joined
+        and joined.index("order-59 ") < joined.index("order-58 ")
+        and f"+{hidden} more, `ccn answer search <query>`" in joined,
+        f"shown={shown} tail={joined[-200:]!r}",
+    )
     check(
         "compact orders parts: numbered",
         messages[0].startswith(COMPACT_RESTORE_HEADER) and f"Part {len(messages)} of {len(messages)}." in messages[-1],
@@ -8598,7 +8591,14 @@ def test_compact_owner_orders_budget_and_llm_input_cap(monkeypatch, tmp_path) ->
 
 def commitments_event(monkeypatch, tmp_path, rows: list[dict], answers: list[dict]):
     evt = restore_event(monkeypatch, tmp_path, answers)
-    ledger = json.dumps({"rows": [{"key": row.pop("key"), "fields": row} for row in rows]})
+    ledger = json.dumps(
+        {
+            "rows": [
+                {"key": row.pop("key"), **({"updated_at": row.pop("updated_at")} if "updated_at" in row else {}), "fields": row}
+                for row in rows
+            ]
+        }
+    )
     monkeypatch.setattr(
         evt.ctx,
         "call_cli",
@@ -8654,20 +8654,153 @@ def test_compact_commitments_failed_read_and_subagents(monkeypatch, tmp_path) ->
 
 
 def test_compact_restore_parts_drain_on_prompt_and_tool_use(monkeypatch, tmp_path) -> None:
-    """A restore over the part budget goes out one part per event, through the next prompt and tool calls, until every line arrived."""
-    rows = [{"key": f"row-{i:02d}", "item": "x" * 300} for i in range(40)]
+    """A restore over the part budget fits in at most two parts newest first and drains across the next prompt or tool call."""
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+    rows = [
+        {"key": f"row-{i:02d}", "item": "x" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+        for i in range(40)
+    ]
     first = restore_after_compact(commitments_event(monkeypatch, tmp_path, rows, []))
     prompt = mock_event("UserPromptSubmit", session_dir=tmp_path)
     second = restore_after_precompact(prompt)
     rest = []
     while (part := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=tmp_path))) is not None:
         rest.append(part)
-    messages = [first.message, second.message, *(p.message for p in rest)]
+    messages = [m.message for m in [first, second, *rest] if m is not None]
     joined = "\n".join(messages)
+    shown = sum(1 for i in range(40) if f"row-{i:02d} " in joined)
+    hidden = 40 - shown
+    check("parts: capped at two parts", len(messages) == MAX_RESTORE_PARTS, str(len(messages)))
     check("parts: each part under the budget", all(len(m.encode()) <= RESTORE_PART_BUDGET for m in messages), str([len(m.encode()) for m in messages]))
-    check("parts: every row once, in order", [joined.index(f"row-{i:02d} ") for i in range(40)] == sorted(joined.index(f"row-{i:02d} ") for i in range(40)) and all(joined.count(f"row-{i:02d} ") == 1 for i in range(40)), joined[:300])
+    check(
+        "parts: newest commitments kept and tail names ccn ledger show",
+        0 < shown < 40
+        and "row-39 " in joined
+        and "row-00 " not in joined
+        and joined.index("row-39 ") < joined.index("row-38 ")
+        and f"+{hidden} more, `ccn ledger show led0001`" in joined,
+        f"shown={shown} tail={joined[-200:]!r}",
+    )
     check("parts: later parts say they continue", all(m.startswith("Compaction restore continued") for m in messages[1:]), messages[1][:120])
     check("parts: drained", not check_condition(PendingRestoreParts(), prompt))
+
+
+def test_compact_restore_byte_budget_eval(monkeypatch, tmp_path) -> None:
+    base = datetime(2026, 12, 5, 10, 0, tzinfo=UTC)
+
+    def run(tag: str, n_rows: int, n_answers: int) -> list[str]:
+        sdir = tmp_path / tag
+        rows = [
+            {"key": f"commit-{i:04d}", "item": "c" * 300, "updated_at": (base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z")}
+            for i in range(n_rows)
+        ]
+        answers = [
+            owner_answer(
+                f"ans{i:04d}aaaa",
+                title=f"Rule {i:04d}",
+                body=f"ruling-{i:04d} " + "a" * 200,
+                updated_at=(base + timedelta(minutes=i)).isoformat().replace("+00:00", "Z"),
+            )
+            for i in range(n_answers)
+        ]
+        picks = [
+            PickedOwnerOrder(text=f"order-{i:04d} " + "o" * 180, at=(base + timedelta(minutes=i)).isoformat())
+            for i in range(min(n_answers, 30))
+        ]
+        evt = commitments_event(monkeypatch, sdir, rows, answers)
+        evt.ctx.s[PendingCompactRestore].set(
+            PendingCompactRestore(
+                parts={"main": ["stale part from earlier compaction", "stale part 2"]},
+                owner_orders={"main": OwnerOrderRestore(generation=1, done=True, picks=picks, pending=True)},
+            )
+        )
+        _seed_touched(evt, [TouchedEntity(id=f"rec{i:04d}", kind="note", title="t" * 200, verbs=["read"], seq=i) for i in range(min(n_answers, MAX_ENTRIES))])
+        parts = [restore_after_compact(evt)]
+        while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=sdir))) is not None:
+            parts.append(more)
+        return [p.message for p in parts if p]
+
+    small = run("n1", 1, 1)
+    small_joined = "\n".join(small)
+    check(
+        "restore eval N=1: within budget, commitments first, queued parts replaced",
+        len(small) == 1
+        and len(small[0].encode()) <= RESTORE_PART_BUDGET
+        and "commit-0000 " in small_joined
+        and "ans0000 " in small_joined
+        and small_joined.index("commit-0000 ") < small_joined.index("ans0000 ")
+        and "stale part" not in small_joined,
+        repr(small),
+    )
+
+    mixed = run("n1000-mixed", 25, 1000)
+    mixed_joined = "\n".join(mixed)
+    shown_answers = sum(1 for i in range(1000) if f"ans{i:04d} " in mixed_joined)
+    check(
+        "restore eval N=1000 mixed: capped at two parts, commitments first, answers fill rest, queued parts replaced",
+        len(mixed) == MAX_RESTORE_PARTS
+        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in mixed)
+        and all(f"commit-{i:04d} " in mixed_joined for i in range(25))
+        and "ans0999 " in mixed_joined
+        and "ans0000 " not in mixed_joined
+        and mixed_joined.index("commit-0024 ") < mixed_joined.index("commit-0000 ") < mixed_joined.index("ans0999 ")
+        and 0 < shown_answers < 1000
+        and f"+{1000 - shown_answers} more, `ccn answer search <query>`" in mixed_joined
+        and "stale part" not in mixed_joined,
+        f"sizes={[len(m.encode()) for m in mixed]} shown_answers={shown_answers}",
+    )
+
+    overflow = run("n1000-overflow", 1000, 1000)
+    overflow_joined = "\n".join(overflow)
+    shown_rows = sum(1 for i in range(1000) if f"commit-{i:04d} " in overflow_joined)
+    check(
+        "restore eval N=1000 overflow: capped at two parts with ledger pointer and queued parts replaced",
+        len(overflow) == MAX_RESTORE_PARTS
+        and all(len(m.encode()) <= RESTORE_PART_BUDGET for m in overflow)
+        and 0 < shown_rows < 1000
+        and "commit-0999 " in overflow_joined
+        and "commit-0998 " in overflow_joined
+        and "commit-0000 " not in overflow_joined
+        and overflow_joined.index("commit-0999 ") < overflow_joined.index("commit-0998 ")
+        and ("ans0999 " not in overflow_joined or overflow_joined.index("commit-0999 ") < overflow_joined.index("ans0999 "))
+        and f"+{1000 - shown_rows} more, `ccn ledger show led0001`" in overflow_joined
+        and "stale part" not in overflow_joined,
+        f"sizes={[len(m.encode()) for m in overflow]} shown_rows={shown_rows}",
+    )
+
+
+def test_precompact_restore_replaces_queued_parts(monkeypatch, tmp_path) -> None:
+    """On the pi precompact path, a new compaction replaces parts still queued from an earlier compaction instead of appending."""
+    pi_dir = tmp_path / "pi"
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CAPT_HOOK_PROVIDER": "pi"}, cwd=str(tmp_path), client_ppid=0, session_id="s-pi")):
+        seed = mock_event("PreCompact", session_dir=pi_dir)
+        seed.ctx.s[PendingCompactRestore].set(PendingCompactRestore(parts={"main": ["stale part 2", "stale part 3"]}))
+        mark_pending_compact_restore(seed)
+        check("pi precompact: clears queued parts on PreCompact", seed.ctx.s.load(PendingCompactRestore).parts.get("main") is None, repr(seed.ctx.s.load(PendingCompactRestore)))
+
+        seed.ctx.s[PendingCompactRestore].set(PendingCompactRestore(entities=["main"], parts={"main": ["stale part from earlier compaction"]}))
+        with seed.ctx.s[SessionAnswers].mutate() as st:
+            st.lines = {"ans0009aaaa": "line"}
+            st.owners = {"ans0009aaaa": "main"}
+        prompt = mock_event("UserPromptSubmit", session_dir=pi_dir)
+        prompt._raw["session_id"] = "s-pi"
+        monkeypatch.setattr(
+            prompt.ctx,
+            "call_cli",
+            stub_cli({RESTORE_LIST: json.dumps([owner_answer("ans0009aaaa", title="Fresh?", body="Fresh ruling")]), ledger_list(prompt): "[]"}),
+        )
+        parts = [restore_after_precompact(prompt)]
+        while (more := continue_compact_restore(mock_tool_event(tool="Edit", event=Event.PostToolUse, file="m.py", session_dir=pi_dir))) is not None:
+            parts.append(more)
+        messages = [p.message for p in parts if p]
+        joined = "\n".join(messages)
+        check(
+            "pi precompact: UserPromptSubmit restore replaces leftover queued parts instead of appending",
+            len(messages) == 1
+            and "Fresh ruling" in joined
+            and "stale part from earlier compaction" not in joined,
+            repr(messages),
+        )
 
 
 def test_steer_session_commitments_once_per_session_start(tmp_path) -> None:

@@ -136,17 +136,16 @@ The CLI and MCP verbs follow the doc equivalents, without `when`:
 | `answer list --limit N` | `answer_list` | Keep the N most recently updated matching answers |
 | `answer show ID` | `answer_show` | Read the full record |
 | `answer search QUERY` | `answer_search` | Search answers |
-| `answer match TEXT` | `answer_match` | Rank live, unexpired answers against TEXT with Okapi BM25 |
-| `answer edit ID` | `answer_edit` | Correct the body, `--retrieval-text`, labels, or anchors |
-| `answer verify ID` | `answer_verify` | Re-confirm the answer against current code |
-| `answer supersede OLD --by NEW` | `answer_supersede` | Replace an earlier reply to the same question |
-| `answer expire ID --reason TEXT` | `answer_expire` | Flag an answer whose premise no longer holds |
-| `answer review` | `answer_review` | Find records needing attention |
-| `answer rm ID` | `answer_rm` | Tombstone a record |
+| `answer match TEXT` | — (CLI-only) | Rank live, unexpired answers against TEXT with Okapi BM25 |
+| `answer edit ID` | — (CLI-only) | Correct the body, `--retrieval-text`, labels, or anchors |
+| `answer verify ID` | — (CLI-only) | Re-confirm the answer against current code |
+| `answer supersede OLD --by NEW` | — (CLI-only) | Replace an earlier reply to the same question |
+| `answer expire ID --reason TEXT` | — (CLI-only) | Flag an answer whose premise no longer holds |
+| `answer review` | — (CLI-only) | Find records needing attention |
+| `answer rm ID` | — (CLI-only) | Tombstone a record |
 
-Prefix CLI forms with `cc-notes`; each accepts `--json`. MCP tools surface under
-`mcp__plugin_cc-notes_cc-notes__answer_*`, with the `doc_*` schemas minus `when`.
-`answer_list` takes `limit` for the CLI's `--limit`.
+Prefix CLI forms with `cc-notes`; each accepts `--json`. The four read/add MCP tools surface under
+`mcp__plugin_cc-notes_cc-notes__answer_*`. `answer_list` takes `limit` for the CLI's `--limit`.
 
 ## Sharp edges
 

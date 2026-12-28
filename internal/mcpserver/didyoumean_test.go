@@ -8,8 +8,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// acceptedProps lifts the property names from a tool's InputSchema, the
-// independent oracle for the set the pre-check names on an unknown key.
 func acceptedProps(t *testing.T, name string, schema any) []string {
 	t.Helper()
 	data, err := json.Marshal(schema)
@@ -29,9 +27,6 @@ func acceptedProps(t *testing.T, name string, schema any) []string {
 	return props
 }
 
-// TestMCPUnknownKeyNamesAccepted drives every tool with a bogus property and
-// asserts the pre-check errors, naming the offending key and every accepted
-// property of that tool.
 func TestMCPUnknownKeyNamesAccepted(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -67,9 +62,6 @@ func TestMCPUnknownKeyNamesAccepted(t *testing.T) {
 	}
 }
 
-// TestMCPWrongKeyHints pins the exact pre-check message across the comment-tool
-// siblings and papercut. note_comment is not registered, so the sibling coverage
-// uses sprint_comment and project_comment.
 func TestMCPWrongKeyHints(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -81,10 +73,10 @@ func TestMCPWrongKeyHints(t *testing.T) {
 		want string
 	}{
 		{
-			name: "task_comment comment->body",
-			tool: "task_comment",
+			name: "plan_comment comment->body",
+			tool: "plan_comment",
 			args: map[string]any{"id": "abc", "comment": "hi"},
-			want: `task_comment: unknown property "comment" (did you mean "body"?); accepted: id*, body*, repo (* = required)`,
+			want: `plan_comment: unknown property "comment" (did you mean "body"?); accepted: id*, body*, repo (* = required)`,
 		},
 		{
 			name: "papercut complaint->body",
@@ -93,52 +85,34 @@ func TestMCPWrongKeyHints(t *testing.T) {
 			want: `papercut: unknown property "complaint" (did you mean "body"?); accepted: body*, model, repo (* = required)`,
 		},
 		{
-			name: "sprint_comment comment->body",
-			tool: "sprint_comment",
-			args: map[string]any{"id": "abc", "comment": "hi"},
-			want: `sprint_comment: unknown property "comment" (did you mean "body"?); accepted: id*, body*, repo (* = required)`,
-		},
-		{
-			name: "project_comment comment->body",
-			tool: "project_comment",
-			args: map[string]any{"id": "abc", "comment": "hi"},
-			want: `project_comment: unknown property "comment" (did you mean "body"?); accepted: id*, body*, repo (* = required)`,
-		},
-		{
 			name: "papercut title->body",
 			tool: "papercut",
 			args: map[string]any{"title": "dead end", "body": "the tool dead-ended"},
 			want: `papercut: unknown property "title" (did you mean "body"?); accepted: body*, model, repo (* = required)`,
 		},
 		{
-			name: "task_criterion_met task/crit/evidence->id/criterion/note",
-			tool: "task_criterion_met",
-			args: map[string]any{"task": "abc", "crit": "def", "evidence": "green"},
-			want: `task_criterion_met: unknown property "crit" (did you mean "criterion"?); unknown property "evidence" (did you mean "note"?); unknown property "task" (did you mean "id"?); accepted: id*, criterion*, note, repo (* = required)`,
+			name: "plan_comment task->id",
+			tool: "plan_comment",
+			args: map[string]any{"task": "abc", "body": "hi"},
+			want: `plan_comment: unknown property "task" (did you mean "id"?); accepted: id*, body*, repo (* = required)`,
 		},
 		{
-			name: "investigation_confirm text->note",
-			tool: "investigation_confirm",
-			args: map[string]any{"id": "abc", "text": "passes now"},
-			want: `investigation_confirm: unknown property "text" (did you mean "note"?); accepted: id*, note*, force, repo (* = required)`,
+			name: "log_append log_id->id",
+			tool: "log_append",
+			args: map[string]any{"log_id": "abc", "text": "entry"},
+			want: `log_append: unknown property "log_id" (did you mean "id"?); accepted: id*, attach, replace, repo, text (* = required)`,
 		},
 		{
-			name: "note_expire reason->note",
-			tool: "note_expire",
-			args: map[string]any{"id": "abc", "reason": "superseded"},
-			want: `note_expire: unknown property "reason" (did you mean "note"?); accepted: id*, clear, note, repo (* = required)`,
+			name: "note_add tags->labels",
+			tool: "note_add",
+			args: map[string]any{"title": "Fact", "tags": []string{"a"}},
+			want: `note_add: unknown property "tags" (did you mean "labels"?); accepted: title*, attach, body, branches, commits, dirs, labels, local, paths, repo, sync (* = required)`,
 		},
 		{
-			name: "plan_done outcome->note",
-			tool: "plan_done",
-			args: map[string]any{"id": "abc", "outcome": "landed"},
-			want: `plan_done: unknown property "outcome" (did you mean "note"?); accepted: id*, note, repo (* = required)`,
-		},
-		{
-			name: "papercut_show log_id->id",
-			tool: "papercut_show",
-			args: map[string]any{"log_id": "abc", "index": 0},
-			want: `papercut_show: unknown property "log_id" (did you mean "id"?); accepted: id*, index*, repo (* = required)`,
+			name: "note_add text->body when body taken",
+			tool: "note_add",
+			args: map[string]any{"title": "Fact", "body": "a", "text": "b"},
+			want: `note_add: unknown property "text" (did you mean "body"?); accepted: title*, attach, body, branches, commits, dirs, labels, local, paths, repo, sync (* = required)`,
 		},
 	}
 	for _, tc := range tests {
@@ -157,9 +131,6 @@ func TestMCPWrongKeyHints(t *testing.T) {
 	}
 }
 
-// TestInputSchemasClosed is the SDK-upgrade tripwire: every tool's InputSchema
-// must marshal with "additionalProperties":false, keeping the pre-check
-// equivalent to the SDK's own validation.
 func TestInputSchemasClosed(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -183,8 +154,6 @@ func TestInputSchemasClosed(t *testing.T) {
 	}
 }
 
-// TestMCPMissingRequiredNamed pins the pre-check message for a call whose keys
-// are all accepted but omit a required property, including an empty call.
 func TestMCPMissingRequiredNamed(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -196,22 +165,22 @@ func TestMCPMissingRequiredNamed(t *testing.T) {
 		want string
 	}{
 		{
-			name: "task_comment without body",
-			tool: "task_comment",
+			name: "plan_comment without body",
+			tool: "plan_comment",
 			args: map[string]any{"id": "abc"},
-			want: `task_comment: missing required property "body"; accepted: id*, body*, repo (* = required)`,
+			want: `plan_comment: missing required property "body"; accepted: id*, body*, repo (* = required)`,
 		},
 		{
-			name: "task_comment with no arguments",
-			tool: "task_comment",
+			name: "plan_comment with no arguments",
+			tool: "plan_comment",
 			args: map[string]any{},
-			want: `task_comment: missing required property "id"; missing required property "body"; accepted: id*, body*, repo (* = required)`,
+			want: `plan_comment: missing required property "id"; missing required property "body"; accepted: id*, body*, repo (* = required)`,
 		},
 		{
-			name: "investigation_fix without commits",
-			tool: "investigation_fix",
-			args: map[string]any{"id": "abc", "note": "fixed in the open PR"},
-			want: `investigation_fix: missing required property "commits"; accepted: id*, commits*, note, repo (* = required)`,
+			name: "ledger_row_set without fields",
+			tool: "ledger_row_set",
+			args: map[string]any{"id": "abc", "key": "k1"},
+			want: `ledger_row_set: missing required property "fields"; accepted: id*, key*, fields*, replace, repo (* = required)`,
 		},
 	}
 	for _, tc := range tests {
@@ -230,8 +199,6 @@ func TestMCPMissingRequiredNamed(t *testing.T) {
 	}
 }
 
-// TestMCPDescriptionAliasesBody proves a record tool accepts the DTO's own
-// field name, description, as its body.
 func TestMCPDescriptionAliasesBody(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -240,9 +207,9 @@ func TestMCPDescriptionAliasesBody(t *testing.T) {
 		Description string `json:"description"`
 	}
 
-	runbookID := ackID(t, call(t, cs, "runbook_add", map[string]any{"title": "Deploy", "description": "ship it"}))
-	if got := show[described](t, cs, "runbook_show", runbookID).Description; got != "ship it" {
-		t.Fatalf("runbook description = %q, want %q", got, "ship it")
+	noteID := ackID(t, call(t, cs, "note_add", map[string]any{"title": "Deploy", "description": "ship it"}))
+	if got := show[noteOut](t, cs, "show", noteID).Body; got != "ship it" {
+		t.Fatalf("note body = %q, want %q", got, "ship it")
 	}
 
 	taskID := ackID(t, call(t, cs, "task_add", map[string]any{
@@ -250,13 +217,11 @@ func TestMCPDescriptionAliasesBody(t *testing.T) {
 		"description":            "through the middleware",
 		"no_validation_criteria": true,
 	}))
-	if got := show[described](t, cs, "task_show", taskID).Description; got != "through the middleware" {
+	if got := show[described](t, cs, "show", taskID).Description; got != "through the middleware" {
 		t.Fatalf("task description = %q, want %q", got, "through the middleware")
 	}
 }
 
-// TestMCPDescriptionAliasRejected pins where the alias does not apply: beside
-// an explicit body, and on a tool with no body.
 func TestMCPDescriptionAliasRejected(t *testing.T) {
 	initRepo(t)
 	cs := connect(t)
@@ -268,12 +233,12 @@ func TestMCPDescriptionAliasRejected(t *testing.T) {
 	}{
 		{
 			name: "body and description",
-			tool: "runbook_add",
+			tool: "note_add",
 			args: map[string]any{"title": "Deploy", "body": "ship it", "description": "ship it too"},
 		},
 		{
 			name: "tool without body",
-			tool: "task_claim",
+			tool: "show",
 			args: map[string]any{"id": "abc", "description": "mine"},
 		},
 	}
@@ -300,24 +265,15 @@ func TestMCPContentAliases(t *testing.T) {
 			cs := connect(t)
 			const content = "first line\nsecond line — verbatim"
 			noteID := ackID(t, call(t, cs, "note_add", map[string]any{"title": "Note", field: content}))
-			if got := show[noteOut](t, cs, "note_show", noteID).Body; got != content {
+			if got := show[noteOut](t, cs, "show", noteID).Body; got != content {
 				t.Fatalf("note body = %q, want %q", got, content)
 			}
 
 			logID := ackID(t, call(t, cs, "log_add", map[string]any{"title": "Log", field: content}))
 			call(t, cs, "log_append", map[string]any{"id": logID, field: content})
-			logged := show[investigationOut](t, cs, "log_show", logID)
+			logged := show[logOut](t, cs, "show", logID)
 			if len(logged.Entries) != 2 || logged.Entries[0].Text != content || logged.Entries[1].Text != content {
 				t.Fatalf("log entries = %+v, want two entries containing %q", logged.Entries, content)
-			}
-
-			investigationID := ackID(t, call(t, cs, "investigation_open", map[string]any{
-				"title": "Investigation", "premise": "the parser drops text",
-			}))
-			call(t, cs, "investigation_append", map[string]any{"id": investigationID, field: content})
-			investigated := show[investigationOut](t, cs, "investigation_show", investigationID)
-			if len(investigated.Entries) != 1 || investigated.Entries[0].Text != content {
-				t.Fatalf("investigation entries = %+v, want one entry containing %q", investigated.Entries, content)
 			}
 		})
 	}
@@ -343,7 +299,7 @@ func TestMCPContentAliasCollisions(t *testing.T) {
 			})
 		}
 	}
-	if got := show[investigationOut](t, cs, "log_show", logID); len(got.Entries) != 0 {
+	if got := show[logOut](t, cs, "show", logID); len(got.Entries) != 0 {
 		t.Fatalf("rejected calls wrote entries: %+v", got.Entries)
 	}
 }

@@ -49,15 +49,11 @@ func New(cfg Config) *mcp.Server {
 func registerAll(ts *toolset, b *bridge) {
 	registerRepo(ts, b)
 	registerNote(ts, b)
-	registerDoc(ts, b)
 	registerAnswer(ts, b)
 	registerLedger(ts, b)
 	registerLog(ts, b)
 	registerPapercut(ts, b)
 	registerTask(ts, b)
-	registerPlanning(ts, b)
-	registerRunbook(ts, b)
-	registerInvestigation(ts, b)
 	registerPlan(ts, b)
 }
 
