@@ -2648,7 +2648,8 @@ $ cc-notes ledger row set 4f1c9ad --key 21052 --field hold_reason="waiting on #2
 
 `row set --session` takes no ID: it writes to this agent session's commitments ledger, the active
 ledger labelled `session:<id>` for the session id writes stamp (`CC_NOTES_SESSION_ID`, else
-`GROK_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else `PI_SESSION_ID`), created as a local ledger on first use. Record a
+`GROK_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID`, else `PI_SESSION_ID`),
+created as a local ledger on first use. Record a
 row whenever you promise something or delegate work; the compaction restore shows every row whose
 `status` is not `done` or `dropped`, and a done row's `answers` field names the answer ids it
 settles, which then stop restoring too. Close a row only on an observation that proves its `done`

@@ -41,19 +41,22 @@ import (
 const actorEnv = "CC_NOTES_ACTOR"
 
 // sessionEnv overrides the agent session id stamped on each write; when unset,
-// grokSessionEnv, claudeSessionEnv, piSessionEnv, and cursorAgentSocketEnv (or
-// defaultCursorAgentSocket on disk when cursorAgentSocketEnv is unset) are
-// checked in order. sessionEnv set but empty suppresses stamping;
-// cursorAgentSocketEnv set but empty suppresses the default socket fallback.
+// runtimeSessionEnvs and cursorAgentSocketEnv (or defaultCursorAgentSocket on
+// disk when cursorAgentSocketEnv is unset) are checked in order. sessionEnv
+// set but empty suppresses stamping; cursorAgentSocketEnv set but empty
+// suppresses the default socket fallback.
 const (
 	sessionEnv           = "CC_NOTES_SESSION_ID"
 	grokSessionEnv       = "GROK_SESSION_ID"
 	claudeSessionEnv     = "CLAUDE_CODE_SESSION_ID"
+	codexSessionEnv      = "CODEX_THREAD_ID"
 	piSessionEnv         = "PI_SESSION_ID"
 	cursorAgentSocketEnv = "CURSOR_AGENT_SOCKET"
 	cursorAgentIDPath    = "/v1/meta-data/agent/id"
 	cursorSocketTimeout  = 200 * time.Millisecond
 )
+
+var runtimeSessionEnvs = []string{grokSessionEnv, claudeSessionEnv, codexSessionEnv, piSessionEnv}
 
 var defaultCursorAgentSocket = "/run/cursor/api.sock"
 
@@ -183,9 +186,9 @@ type policyMemo struct {
 // a malformed value is an error, never a fallback — otherwise git's author
 // identity for the repository. Each write also stamps the agent session id
 // from CC_NOTES_SESSION_ID, falling back to GROK_SESSION_ID,
-// CLAUDE_CODE_SESSION_ID, PI_SESSION_ID, and CURSOR_AGENT_SOCKET (or
-// /run/cursor/api.sock when present on Cursor Cloud VMs), omitted when none
-// resolves.
+// CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, PI_SESSION_ID, and
+// CURSOR_AGENT_SOCKET (or /run/cursor/api.sock when present on Cursor Cloud
+// VMs), omitted when none resolves.
 func Open(dir string) (*Store, error) {
 	return OpenContext(context.Background(), dir)
 }
@@ -369,14 +372,10 @@ func Session(ctx context.Context) string {
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
-	if value, ok := LookupEnv(ctx, grokSessionEnv); ok && value != "" {
-		return value
-	}
-	if value, ok := LookupEnv(ctx, claudeSessionEnv); ok && value != "" {
-		return value
-	}
-	if value, ok := LookupEnv(ctx, piSessionEnv); ok && value != "" {
-		return value
+	for _, key := range runtimeSessionEnvs {
+		if value, ok := LookupEnv(ctx, key); ok && value != "" {
+			return value
+		}
 	}
 	if sock, ok := LookupEnv(ctx, cursorAgentSocketEnv); ok {
 		if sock == "" {
