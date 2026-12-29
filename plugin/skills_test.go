@@ -127,7 +127,7 @@ func countLines(t *testing.T, path string) int {
 }
 
 func TestPackageLineBudget(t *testing.T) {
-	const maxLines = 6143
+	const maxLines = 6148
 	total := countLines(t, filepath.Join("..", "package.json"))
 	if err := filepath.WalkDir("skills", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

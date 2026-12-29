@@ -4,5 +4,10 @@
   "pi": {
     "skills": ["./plugin/skills"],
     "extensions": ["./plugin/pi/todo.ts"]
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.12.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^6.0.3"
   }
 }
