@@ -2,6 +2,7 @@
   "name": "cc-notes",
   "keywords": ["pi-package"],
   "pi": {
-    "skills": ["./plugin/skills"]
+    "skills": ["./plugin/skills"],
+    "extensions": ["./plugin/pi/todo.ts"]
   }
 }

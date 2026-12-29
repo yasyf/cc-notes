@@ -1,0 +1,47 @@
+export type Item = { id: number; text: string; done: boolean; task?: string };
+export type State = { items: Item[]; nextId: number };
+export type Run = (args: string[]) => Promise<string>;
+export type Params = { action: "list" | "add" | "toggle" | "clear"; text?: string; id?: number; durable?: boolean };
+
+export const EMPTY: State = { items: [], nextId: 1 };
+
+export function restore(details: Array<State | undefined>): State {
+  return details.reduce<State>((_, d) => d ?? _, EMPTY);
+}
+
+async function readBack(items: Item[], run: Run): Promise<Item[]> {
+  if (!items.some((i) => i.task)) return items;
+  const tasks: Array<{ id: string; title: string; status: string }> = JSON.parse(await run(["task", "list", "--all", "--json"]));
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  return items.map((i) => {
+    const t = i.task && byId.get(i.task);
+    return t ? { ...i, text: t.title, done: t.status === "done" } : i;
+  });
+}
+
+const line = (i: Item) => `[${i.done ? "x" : " "}] #${i.id}${i.task ? ` (ccn ${i.task.slice(0, 8)})` : ""}: ${i.text}`;
+
+export async function apply(state: State, p: Params, run: Run, addArgs: string[] = []): Promise<{ state: State; text: string }> {
+  switch (p.action) {
+    case "list": {
+      const items = await readBack(state.items, run);
+      return { state: { ...state, items }, text: items.length ? items.map(line).join("\n") : "No todos" };
+    }
+    case "add": {
+      if (!p.text) throw new Error("text required for add");
+      const item: Item = { id: state.nextId, text: p.text, done: false };
+      if (p.durable) item.task = JSON.parse(await run(["task", "add", p.text, "--json", ...addArgs])).id;
+      return { state: { items: [...state.items, item], nextId: state.nextId + 1 }, text: `Added ${line(item)}` };
+    }
+    case "toggle": {
+      const items = await readBack(state.items, run);
+      const item = items.find((i) => i.id === p.id);
+      if (!item) throw new Error(`todo #${p.id} not found`);
+      const next = { ...item, done: !item.done };
+      if (item.task) await run(next.done ? ["task", "done", item.task, "--no-commit", "--json"] : ["task", "edit", item.task, "--status", "open", "--json"]);
+      return { state: { ...state, items: items.map((i) => (i === item ? next : i)) }, text: `Todo #${next.id} ${next.done ? "completed" : "reopened"}` };
+    }
+    case "clear":
+      return { state: { items: [], nextId: 1 }, text: `Cleared ${state.items.length} todos (durable ccn tasks are kept)` };
+  }
+}
