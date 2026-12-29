@@ -130,7 +130,7 @@ test("durable write-through, toggle, and read-back against real ccn", async () =
 });
 
 test("durable read-back across branches, backlog, and archived tasks", async () => {
-  const { dir, env, git, run, calls } = initRepo();
+  const { git, run, calls } = initRepo();
   const s1 = (await apply(EMPTY, { action: "add", text: "backlog item", durable: true }, run, ["--backlog"])).state;
   const s2 = (await apply(s1, { action: "add", text: "main item", durable: true }, run)).state;
   const s3 = (await apply(s2, { action: "add", text: "archived item", durable: true }, run)).state;
@@ -142,16 +142,9 @@ test("durable read-back across branches, backlog, and archived tasks", async () 
   await run(["task", "done", backlogId, "--no-commit", "--json"]);
   await run(["task", "done", mainId, "--no-commit", "--json"]);
   await run(["task", "done", archivedId, "--no-commit", "--json"]);
-  const ref = `refs/cc-notes/tasks/${archivedId}`;
-  const tree = git("rev-parse", `${ref}^{tree}`).trim();
-  const parent = git("rev-parse", `${ref}^`).trim();
-  const oldCommit = execFileSync("git", ["commit-tree", tree, "-p", parent, "-m", "cc-notes: done"], {
-    cwd: dir,
-    env: { ...env, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" },
-    encoding: "utf8",
-  }).trim();
-  git("update-ref", ref, oldCommit);
-  const archived: Array<{ id: string }> = JSON.parse(await run(["task", "archived", "--json"]));
+  const archived: Array<{ id: string }> = JSON.parse(
+    await run(["task", "archived", "--closed-before", "2100-01-01T00:00:00Z", "--json"]),
+  );
   assert.ok(archived.some((t) => t.id === archivedId));
   const listed = await apply(s3, { action: "list" }, run);
   assert.equal(listed.state.items[0].done, true);
