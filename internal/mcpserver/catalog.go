@@ -96,7 +96,7 @@ type catalogEntry struct {
 	invoke func(ctx context.Context, strippedArgs json.RawMessage) (*mcp.CallToolResult, error)
 }
 
-// Catalog is the transport-neutral registry of cc-notes tools shared by MCP and toolserver.
+// Catalog is the transport-neutral registry of cc-notes tools.
 type Catalog struct {
 	entries      []catalogEntry
 	byName       map[string]int
