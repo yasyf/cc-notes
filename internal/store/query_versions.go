@@ -121,6 +121,9 @@ func advanceSortedQueryGeneration(ctx context.Context, binding *bolt.Bucket, mut
 	next, changed := current.Number+1, false
 	first, _ := versions.Cursor().First()
 	empty := first == nil
+	if empty {
+		versions.FillPercent = 0.9
+	}
 	for i, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err

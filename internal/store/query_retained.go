@@ -269,6 +269,7 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 			return err
 		}
 		mutations, tipBatches := delta.ordered()
+		delta.mutations, delta.rows, delta.tips = nil, nil, nil
 		if err := applySortedQueryMetadata(ctx, metaBinding, mutations, tipBatches); err != nil {
 			return err
 		}
@@ -286,6 +287,7 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 		if err := advanceSortedQueryGeneration(ctx, bucket, mutations, delta.added, delta.removed); err != nil {
 			return err
 		}
+		delete(b, binding)
 		if len(delta.answerFeed) == 0 {
 			continue
 		}

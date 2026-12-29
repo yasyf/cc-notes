@@ -110,6 +110,9 @@ func applySortedQueryMetadata(ctx context.Context, binding *bolt.Bucket, mutatio
 		if index != currentIndex {
 			currentIndex = index
 			bucket = binding.Bucket([]byte(index))
+			if first, _ := bucket.Cursor().First(); first == nil {
+				bucket.FillPercent = 0.9
+			}
 		}
 		if mutation.Delete {
 			if err := bucket.Delete([]byte(key)); err != nil {

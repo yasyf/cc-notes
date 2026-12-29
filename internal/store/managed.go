@@ -941,6 +941,7 @@ func (s *Store) recoverPending(ctx context.Context, db *bolt.DB) (bool, error) {
 	if err := json.Unmarshal(data, &intent); err != nil {
 		return false, errors.Join(managed.ErrReindex, err)
 	}
+	data = nil
 	if len(intent.Updates) == 0 || len(intent.Before) != len(intent.Updates) {
 		return false, managed.ErrReindex
 	}
