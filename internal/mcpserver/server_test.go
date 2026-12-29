@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -574,5 +575,62 @@ func TestRetainedStoreServesToolCalls(t *testing.T) {
 		if got.Branch != step.branch || got.Notes.Total != step.notes {
 			t.Fatalf("%s: status = %+v, want branch %q with %d notes", step.name, got, step.branch, step.notes)
 		}
+	}
+}
+
+func TestRetainedStoreReusesServedRepoAndOpensOtherRepo(t *testing.T) {
+	other := gittest.InitRepo(t)
+	gittest.Git(t, other, "commit", "-q", "--allow-empty", "-m", "seed")
+	dir := initRepo(t)
+	link := filepath.Join(t.TempDir(), "served-link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	retained, err := store.Retain(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("Retain: %v", err)
+	}
+	t.Cleanup(func() { _ = retained.Close() })
+	cs := connectWith(t, mcpserver.Config{Version: "test", NewRoot: cli.NewRootCmd, Label: cli.Label, Message: cli.Message, Hint: cli.Hint, Store: retained})
+	type statusOut struct {
+		Notes struct {
+			Total int `json:"total"`
+		} `json:"notes"`
+	}
+
+	call(t, cs, "note_add", map[string]any{"repo": dir, "title": "served", "body": "served"})
+	call(t, cs, "note_add", map[string]any{"repo": other, "title": "other-1", "body": "other-1"})
+	call(t, cs, "note_add", map[string]any{"repo": other, "title": "other-2", "body": "other-2"})
+
+	if got := decode[statusOut](t, call(t, cs, "status", map[string]any{"repo": dir})).Notes.Total; got != 1 {
+		t.Fatalf("served status notes = %d, want 1", got)
+	}
+	if got := decode[statusOut](t, call(t, cs, "status", map[string]any{"repo": link})).Notes.Total; got != 1 {
+		t.Fatalf("symlinked served status notes = %d, want 1", got)
+	}
+	if got := decode[statusOut](t, call(t, cs, "status", map[string]any{"repo": other})).Notes.Total; got != 2 {
+		t.Fatalf("other status notes = %d, want 2", got)
+	}
+
+	if err := retained.Close(); err != nil {
+		t.Fatalf("Close retained: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		repo string
+	}{
+		{"served dir", dir},
+		{"symlink to served dir", link},
+	} {
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "status", Arguments: map[string]any{"repo": tc.repo}})
+		if err != nil {
+			t.Fatalf("%s status call: %v", tc.name, err)
+		}
+		if !res.IsError || !strings.Contains(toolText(res), fs.ErrClosed.Error()) {
+			t.Fatalf("%s after closing retained = %q (error %v), want %q", tc.name, toolText(res), res.IsError, fs.ErrClosed.Error())
+		}
+	}
+	if got := decode[statusOut](t, call(t, cs, "status", map[string]any{"repo": other})).Notes.Total; got != 2 {
+		t.Fatalf("other status after closing retained = %d, want 2", got)
 	}
 }

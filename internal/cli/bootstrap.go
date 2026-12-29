@@ -119,11 +119,21 @@ func retainedStore(cmd *cobra.Command) (*store.Store, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	if repo != "" {
+	if repo != "" && !sameDirPath(repo, r.Dir()) {
 		return nil, false, nil
 	}
 	s, err := r.Store(cmd.Context())
 	return s, true, err
+}
+
+func sameDirPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ia, errA := os.Stat(ca)
+	ib, errB := os.Stat(cb)
+	return errA == nil && errB == nil && os.SameFile(ia, ib)
 }
 
 // resolveBranch returns value verbatim when provided — the flag was explicitly
