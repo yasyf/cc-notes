@@ -28,9 +28,8 @@ type Config struct {
 	// Store, when set, is the retained store every tool call runs against;
 	// unset, each call opens the repository itself. The caller closes a supplied
 	// retained owner after the server finishes.
-	Store       *store.Retained
-	RetainedFor func(context.Context, string) (*store.Retained, func())
-	Successor   func() string
+	Store     *store.Retained
+	Successor func() string
 }
 
 // New constructs an MCP server wired to the CLI bridge and middleware configured in cfg.
@@ -39,7 +38,7 @@ func New(cfg Config) *mcp.Server {
 		&mcp.Implementation{Name: "cc-notes", Version: cfg.Version},
 		&mcp.ServerOptions{Instructions: instructions},
 	)
-	b := &bridge{newRoot: cfg.NewRoot, label: cfg.Label, message: cfg.Message, hint: cfg.Hint, retained: cfg.Store, retainedFor: cfg.RetainedFor, successor: cfg.Successor}
+	b := &bridge{newRoot: cfg.NewRoot, label: cfg.Label, message: cfg.Message, hint: cfg.Hint, retained: cfg.Store, successor: cfg.Successor}
 	ts := &toolset{srv: srv, props: map[string]toolProps{}}
 	registerAll(ts, b)
 	srv.AddReceivingMiddleware(didYouMeanMiddleware(ts.props), repoMiddleware())

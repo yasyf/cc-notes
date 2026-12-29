@@ -31,23 +31,7 @@ func namedRepo(cmd *cobra.Command) (repo, source string, err error) {
 	if repo != "" {
 		return repo, "--repo", nil
 	}
-	ctx := cmd.Context()
-	if _, scoped := store.Workdir(ctx); scoped {
-		val, _ := store.LookupCallEnv(ctx, repoEnv)
-		return val, "$" + repoEnv, nil
-	}
-	val, _ := store.LookupEnv(ctx, repoEnv)
-	return val, "$" + repoEnv, nil
-}
-
-func resolveWorkdirPath(ctx context.Context, path string) string {
-	if path == "" || filepath.IsAbs(path) {
-		return path
-	}
-	if wd, ok := store.Workdir(ctx); ok {
-		return filepath.Join(wd, path)
-	}
-	return path
+	return os.Getenv(repoEnv), "$" + repoEnv, nil
 }
 
 func repoDir(cmd *cobra.Command) (string, error) {
@@ -56,14 +40,10 @@ func repoDir(cmd *cobra.Command) (string, error) {
 		return "", err
 	}
 	if repo != "" {
-		repo = resolveWorkdirPath(cmd.Context(), repo)
 		if !dirExists(repo) {
 			return "", &UsageError{Err: fmt.Errorf("%s %s: not a directory", source, repo)}
 		}
 		return repo, nil
-	}
-	if dir, ok := store.Workdir(cmd.Context()); ok {
-		return dir, nil
 	}
 	dir, err := os.Getwd()
 	if err != nil {
@@ -135,29 +115,15 @@ func retainedStore(cmd *cobra.Command) (*store.Store, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
-	target, err := effectiveRetainedTarget(cmd)
+	repo, err := cmd.Flags().GetString("repo")
 	if err != nil {
 		return nil, false, err
 	}
-	if target != "" && !sameDirPath(target, r.Dir()) {
+	if repo != "" && !sameDirPath(repo, r.Dir()) {
 		return nil, false, nil
 	}
 	s, err := r.Store(cmd.Context())
 	return s, true, err
-}
-
-func effectiveRetainedTarget(cmd *cobra.Command) (string, error) {
-	repo, _, err := namedRepo(cmd)
-	if err != nil {
-		return "", err
-	}
-	if repo != "" {
-		return resolveWorkdirPath(cmd.Context(), repo), nil
-	}
-	if wd, ok := store.Workdir(cmd.Context()); ok {
-		return wd, nil
-	}
-	return "", nil
 }
 
 func sameDirPath(a, b string) bool {

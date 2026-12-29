@@ -570,13 +570,9 @@ func workingInContext(ctx context.Context, s *store.Store) (bool, error) {
 	if s.Bare() {
 		return false, nil
 	}
-	cwd, ok := store.Workdir(ctx)
-	if !ok {
-		var err error
-		cwd, err = os.Getwd()
-		if err != nil {
-			return false, fmt.Errorf("working directory: %w", err)
-		}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return false, fmt.Errorf("working directory: %w", err)
 	}
 	here, err := gitcmd.Git{Dir: cwd}.Root(ctx)
 	if err != nil {
@@ -1133,7 +1129,7 @@ func newCriterionAddCmd() *cobra.Command {
 			}
 			var scriptText string
 			if cmd.Flags().Changed("script") {
-				if scriptText, err = readScript(ctx, script); err != nil {
+				if scriptText, err = readScript(script); err != nil {
 					return err
 				}
 			}
@@ -1241,7 +1237,7 @@ func newCriterionScriptCmd() *cobra.Command {
 			}
 			var scriptText string
 			if !clearFlag {
-				if scriptText, err = readScript(ctx, args[2]); err != nil {
+				if scriptText, err = readScript(args[2]); err != nil {
 					return err
 				}
 			}

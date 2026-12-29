@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/yasyf/cc-notes/internal/render"
-	"github.com/yasyf/cc-notes/internal/store"
 	"github.com/yasyf/cc-notes/model"
 	"github.com/yasyf/cc-notes/notes"
 )
@@ -159,8 +159,7 @@ func resolvePapercutModel(cmd *cobra.Command, flag string) string {
 	if cmd.Flags().Changed("model") {
 		return flag
 	}
-	val, _ := store.LookupEnv(cmd.Context(), "CC_NOTES_MODEL")
-	return strings.TrimSpace(val)
+	return strings.TrimSpace(os.Getenv("CC_NOTES_MODEL"))
 }
 
 // findOrCreatePapercutLog returns the canonical papercut journal, creating it

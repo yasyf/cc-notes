@@ -25,13 +25,12 @@ func attachOps(ctx context.Context, cmd *cobra.Command, s *store.Store, paths []
 	seen := make(map[string]bool, len(paths))
 	ops := make([]model.Op, 0, len(paths))
 	for _, path := range paths {
-		resolved := resolveWorkdirPath(ctx, path)
-		name := filepath.Base(resolved)
+		name := filepath.Base(path)
 		if seen[name] {
 			return nil, &UsageError{Err: fmt.Errorf("--attach %s: duplicate attachment name %q in one invocation", path, name)}
 		}
 		seen[name] = true
-		att, guarded, err := s.AttachFile(ctx, resolved)
+		att, guarded, err := s.AttachFile(ctx, path)
 		if errors.Is(err, model.ErrInvalidValue) || errors.Is(err, os.ErrNotExist) {
 			return nil, &UsageError{Err: err}
 		}
@@ -79,9 +78,8 @@ func entityAttachments(ctx context.Context, c *notes.Client, atts []model.Attach
 	return out, nil
 }
 
-func readScript(ctx context.Context, path string) (string, error) {
-	resolved := resolveWorkdirPath(ctx, path)
-	data, err := os.ReadFile(resolved) //nolint:gosec
+func readScript(path string) (string, error) {
+	data, err := os.ReadFile(path) //nolint:gosec
 	if err != nil {
 		return "", fmt.Errorf("read script %s: %w", path, err)
 	}

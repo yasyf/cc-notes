@@ -11,9 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -23,73 +21,18 @@ import (
 	"github.com/yasyf/cc-notes/internal/store"
 )
 
-type toolRunError struct {
-	label   string
-	message string
-	hint    string
-	err     error
-}
-
-func (e *toolRunError) Error() string {
-	text := fmt.Sprintf("%s: %s", e.label, e.message)
-	if e.hint != "" {
-		text += "\n" + e.hint
-	}
-	return text
-}
-
-func (e *toolRunError) Unwrap() error { return e.err }
-
 type bridge struct {
 	newRoot func() *cobra.Command
 	label   func(error) string
 	message func(error) string
 	hint    func(error) string
 
-	retained    *store.Retained
-	retainedFor func(context.Context, string) (*store.Retained, func())
-	successor   func() string
-}
-
-type lineProgressWriter struct {
-	buf     *bytes.Buffer
-	pending []byte
-	emit    ProgressFunc
-}
-
-func (w *lineProgressWriter) Write(p []byte) (int, error) {
-	n, err := w.buf.Write(p)
-	w.pending = append(w.pending, p[:n]...)
-	for {
-		idx := bytes.IndexByte(w.pending, '\n')
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimSpace(string(w.pending[:idx]))
-		w.pending = w.pending[idx+1:]
-		if line != "" {
-			w.emit(Progress{
-				Message: line,
-				Content: []ContentBlock{{Type: "text", Text: line}},
-			})
-		}
-	}
-	return n, err
-}
-
-func (w *lineProgressWriter) Flush() {
-	if line := strings.TrimSpace(string(w.pending)); line != "" {
-		w.emit(Progress{
-			Message: line,
-			Content: []ContentBlock{{Type: "text", Text: line}},
-		})
-	}
-	w.pending = nil
+	retained  *store.Retained
+	successor func() string
 }
 
 func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, any, error) {
-	repo, hasRepo := repoFrom(ctx)
-	if hasRepo {
+	if repo, ok := repoFrom(ctx); ok {
 		argv = append([]string{"--repo=" + repo}, argv...)
 	}
 	if b.successor != nil {
@@ -97,62 +40,25 @@ func (b *bridge) run(ctx context.Context, argv ...string) (*mcp.CallToolResult, 
 			return runInstalled(ctx, installed, argv)
 		}
 	}
-	if b.retainedFor != nil {
-		if targetDir := effectiveRepoDir(ctx, repo); targetDir != "" {
-			if r, release := b.retainedFor(ctx, targetDir); r != nil {
-				defer release()
-				ctx = store.WithRetained(ctx, r)
-			}
-		}
-	} else if b.retained != nil {
+	if b.retained != nil {
 		ctx = store.WithRetained(ctx, b.retained)
 	}
 	ctx, scope := store.WithScope(ctx)
 	defer func() { _ = scope.Close() }()
 	root := b.newRoot()
 	var out, errBuf bytes.Buffer
-	var errWriter io.Writer = &errBuf
-	var progressWriter *lineProgressWriter
-	if fn, ok := progressFrom(ctx); ok {
-		progressWriter = &lineProgressWriter{buf: &errBuf, emit: fn}
-		errWriter = progressWriter
-	}
 	root.SetOut(&out)
-	root.SetErr(errWriter)
+	root.SetErr(&errBuf)
 	root.SetIn(bytes.NewReader(nil))
 	root.SetArgs(argv)
-	err := root.ExecuteContext(ctx)
-	if progressWriter != nil {
-		progressWriter.Flush()
-	}
-	if err != nil {
-		return nil, nil, &toolRunError{
-			label:   b.label(err),
-			message: b.message(err),
-			hint:    b.hint(err),
-			err:     err,
+	if err := root.ExecuteContext(ctx); err != nil {
+		text := fmt.Sprintf("%s: %s", b.label(err), b.message(err))
+		if hint := b.hint(err); hint != "" {
+			text += "\n" + hint
 		}
+		return nil, nil, errors.New(text)
 	}
 	return toolResult(out.String(), errBuf.String()), nil, nil
-}
-
-func effectiveRepoDir(ctx context.Context, repo string) string {
-	wd, hasWD := store.Workdir(ctx)
-	target := repo
-	if target == "" {
-		if hasWD {
-			target, _ = store.LookupCallEnv(ctx, "CCN_REPO")
-		} else {
-			target, _ = store.LookupEnv(ctx, "CCN_REPO")
-		}
-	}
-	if target == "" {
-		return wd
-	}
-	if !filepath.IsAbs(target) && hasWD {
-		return filepath.Join(wd, target)
-	}
-	return target
 }
 
 func runInstalled(ctx context.Context, installed string, argv []string) (*mcp.CallToolResult, any, error) {

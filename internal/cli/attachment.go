@@ -45,8 +45,7 @@ func newAttachmentGetCmd() *cobra.Command {
 			defer func() { _ = content.Close() }()
 			dest := cmd.OutOrStdout()
 			if output != "" {
-				resolved := resolveWorkdirPath(ctx, output)
-				out, cerr := os.Create(resolved) //nolint:gosec
+				out, cerr := os.Create(output) //nolint:gosec
 				if cerr != nil {
 					return fmt.Errorf("write %s: %w", output, cerr)
 				}
