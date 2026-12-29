@@ -15,9 +15,10 @@ export function restore(entries: readonly BranchEntry[]): State {
 }
 
 async function readBack(items: Item[], run: Run): Promise<Item[]> {
-  if (!items.some((i) => i.task)) return items;
-  const tasks: Array<{ id: string; title: string; status: string }> = JSON.parse(await run(["task", "list", "--all", "--all-branches", "--include-archived", "--json"]));
-  const byId = new Map(tasks.map((t) => [t.id, t]));
+  const ids = [...new Set(items.flatMap((i) => (i.task ? [i.task] : [])))];
+  if (!ids.length) return items;
+  const raw: { id: string; title: string; status: string } | Array<{ id: string; title: string; status: string }> = JSON.parse(await run(["task", "show", "--json", ...ids]));
+  const byId = new Map((Array.isArray(raw) ? raw : [raw]).map((t) => [t.id, t]));
   return items.map((i) => {
     const t = i.task && byId.get(i.task);
     return t ? { ...i, text: t.title, done: t.status === "done" } : i;
