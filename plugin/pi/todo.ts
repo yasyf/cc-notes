@@ -13,12 +13,7 @@ export default function (pi: ExtensionAPI) {
   let state: State = EMPTY;
 
   const reconstruct = (_: unknown, ctx: ExtensionContext) => {
-    state = restore(
-      ctx.sessionManager.getBranch().map((e) => {
-        const m = e.type === "message" ? e.message : undefined;
-        return m?.role === "toolResult" && m.toolName === "todo" ? (m.details as State) : undefined;
-      }),
-    );
+    state = restore(ctx.sessionManager.getBranch());
   };
   pi.on("session_start", reconstruct);
   pi.on("session_tree", reconstruct);

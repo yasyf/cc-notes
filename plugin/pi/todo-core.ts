@@ -2,16 +2,21 @@ export type Item = { id: number; text: string; done: boolean; task?: string };
 export type State = { items: Item[]; nextId: number };
 export type Run = (args: string[]) => Promise<string>;
 export type Params = { action: "list" | "add" | "toggle" | "clear"; text?: string; id?: number; durable?: boolean };
+export type BranchEntry = { type: string; message?: unknown };
 
 export const EMPTY: State = { items: [], nextId: 1 };
 
-export function restore(details: Array<State | undefined>): State {
-  return details.reduce<State>((_, d) => d ?? _, EMPTY);
+export function restore(entries: readonly BranchEntry[]): State {
+  return entries.reduce<State>((state, e) => {
+    const m = e.type === "message" ? (e.message as { role?: unknown; toolName?: unknown; details?: unknown } | undefined) : undefined;
+    const d = m?.role === "toolResult" && m.toolName === "todo" ? (m.details as Partial<State> | undefined) : undefined;
+    return Array.isArray(d?.items) ? (d as State) : state;
+  }, EMPTY);
 }
 
 async function readBack(items: Item[], run: Run): Promise<Item[]> {
   if (!items.some((i) => i.task)) return items;
-  const tasks: Array<{ id: string; title: string; status: string }> = JSON.parse(await run(["task", "list", "--all", "--json"]));
+  const tasks: Array<{ id: string; title: string; status: string }> = JSON.parse(await run(["task", "list", "--all", "--all-branches", "--include-archived", "--json"]));
   const byId = new Map(tasks.map((t) => [t.id, t]));
   return items.map((i) => {
     const t = i.task && byId.get(i.task);
@@ -30,7 +35,7 @@ export async function apply(state: State, p: Params, run: Run, addArgs: string[]
     case "add": {
       if (!p.text) throw new Error("text required for add");
       const item: Item = { id: state.nextId, text: p.text, done: false };
-      if (p.durable) item.task = JSON.parse(await run(["task", "add", p.text, "--json", ...addArgs])).id;
+      if (p.durable) item.task = JSON.parse(await run(["task", "add", "--json", "--no-validation-criteria", ...addArgs, "--", p.text])).id;
       return { state: { items: [...state.items, item], nextId: state.nextId + 1 }, text: `Added ${line(item)}` };
     }
     case "toggle": {
