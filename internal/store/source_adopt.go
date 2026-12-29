@@ -21,7 +21,6 @@ type sourceAdoption struct {
 	base       sourceindex.Revision
 	chain      []sourceindex.Revision
 	updates    []gitcmd.RefUpdate
-	entities   map[string]sourceview.Entity
 	rows       []queryMetadata
 	operations map[string]sourceindex.Operation
 }
@@ -37,6 +36,10 @@ func (s *Store) adoptSourceHead(ctx context.Context, db *bolt.DB) error {
 		if err != nil || model.SHA(root.Get(sourceHeadKey)) == head {
 			return err
 		}
+		if root.Get(sourceRebuildKey) != nil {
+			stored, err = sourceRevisionRaw(tx, "")
+			return err
+		}
 		stored, err = sourceRevision(tx, "")
 		return err
 	}); err != nil || stored.Token == "" {
@@ -48,7 +51,7 @@ func (s *Store) adoptSourceHead(ctx context.Context, db *bolt.DB) error {
 	}
 	touch := updatesContainAnswer(adoption.updates)
 	if err := db.Update(func(tx *bolt.Tx) error {
-		if _, err := s.applySourceAdoption(ctx, tx, adoption, stored); err != nil {
+		if err := s.applySourceAdoption(ctx, tx, adoption); err != nil {
 			return err
 		}
 		if !touch {
@@ -68,24 +71,34 @@ func (s *Store) adoptSourceHead(ctx context.Context, db *bolt.DB) error {
 	return nil
 }
 
-func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head model.SHA, base sourceindex.Revision) (*sourceAdoption, error) {
-	adoption := &sourceAdoption{base: base, entities: make(map[string]sourceview.Entity)}
+func walkSourceRevisionChain(objects *gitobj.SourceObjects, head model.SHA, base sourceindex.Revision) ([]sourceindex.Revision, error) {
 	unrelated := fmt.Errorf("source head %s does not descend from managed head %s: %w", head, base.Token, managed.ErrReindex)
+	var chain []sourceindex.Revision
+	for token := head; token != base.Token; {
+		commit, err := objects.ReadCommit(token)
+		if err != nil {
+			return nil, err
+		}
+		revision, err := readSourceRevisionTree(objects, commit.Tree, token)
+		if err != nil {
+			return nil, err
+		}
+		if revision.Height <= base.Height || len(commit.Parents) > 1 || len(commit.Parents) == 0 && revision.Predecessor != "" || len(commit.Parents) == 1 && commit.Parents[0] != revision.Predecessor {
+			return nil, unrelated
+		}
+		chain = append(chain, revision)
+		token = revision.Predecessor
+	}
+	return chain, nil
+}
+
+func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head model.SHA, base sourceindex.Revision) (*sourceAdoption, error) {
+	adoption := &sourceAdoption{base: base}
 	if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
-		for token := head; token != base.Token; {
-			commit, err := objects.ReadCommit(token)
-			if err != nil {
-				return err
-			}
-			revision, err := readSourceRevisionTree(objects, commit.Tree, token)
-			if err != nil {
-				return err
-			}
-			if revision.Height <= base.Height || len(commit.Parents) > 1 || len(commit.Parents) == 0 && revision.Predecessor != "" || len(commit.Parents) == 1 && commit.Parents[0] != revision.Predecessor {
-				return unrelated
-			}
-			adoption.chain = append(adoption.chain, revision)
-			token = revision.Predecessor
+		var err error
+		adoption.chain, err = walkSourceRevisionChain(objects, head, base)
+		if err != nil {
+			return err
 		}
 		return sourcegraph.New(objects).Diff(base.EntityRoot, adoption.chain[0].EntityRoot, func(change sourcegraph.Change) error {
 			var before, after sourceview.Entity
@@ -103,9 +116,6 @@ func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head mod
 				return nil
 			}
 			adoption.updates = append(adoption.updates, gitcmd.RefUpdate{Ref: change.Key, Old: before.Tip, New: after.Tip})
-			if change.AfterExists {
-				adoption.entities[change.Key] = after
-			}
 			return nil
 		})
 	}); err != nil {
@@ -121,41 +131,41 @@ func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head mod
 	return adoption, nil
 }
 
-func (s *Store) applySourceAdoption(ctx context.Context, tx *bolt.Tx, adoption *sourceAdoption, built sourceindex.Revision) ([]gitcmd.RefUpdate, error) {
+func (s *Store) applySourceAdoption(ctx context.Context, tx *bolt.Tx, adoption *sourceAdoption) error {
 	if err := s.validateManagedQueryGenerations(tx, adoption.updates); err != nil {
-		return nil, err
-	}
-	head := adoption.chain[0]
-	publication := &sourcePublication{Revision: &head, Revisions: adoption.chain[1:]}
-	var derived []gitcmd.RefUpdate
-	if built.Token != adoption.base.Token {
-		if err := applySource(tx, &sourcePublication{Revisions: adoption.chain}); err != nil {
-			return nil, err
-		}
-		content := built
-		content.EntityGeneration = head.EntityGeneration + built.EntityGeneration - adoption.base.EntityGeneration
-		var err error
-		if publication, derived, err = s.extendSource(ctx, tx, head, content, changedSourceRefs(tx, adoption.updates), adoption.entities); err != nil {
-			return nil, err
-		}
-	}
-	if err := s.applyManaged(ctx, tx, managedIntent{Updates: adoption.updates, Rows: adoption.rows, Source: publication}); err != nil {
-		return nil, err
+		return err
 	}
 	root, err := managedRoot(tx)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	hadLocalPending := root.Get(sourceRebuildKey) != nil
+	if !hadLocalPending {
+		if dirty := root.Bucket(sourceDirtyBucket); dirty != nil {
+			first, _ := dirty.Cursor().First()
+			hadLocalPending = first != nil
+		}
+	}
+	head := adoption.chain[0]
+	publication := &sourcePublication{Revision: &head, Revisions: adoption.chain[1:]}
+	if err := s.applyManaged(ctx, tx, managedIntent{Updates: adoption.updates, Rows: adoption.rows, Source: publication}); err != nil {
+		return err
+	}
+	if hadLocalPending {
+		if err := root.Put(sourceRebuildKey, []byte("1")); err != nil {
+			return err
+		}
 	}
 	for id, operation := range adoption.operations {
 		data, err := json.Marshal(operation)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if err := root.Bucket(sourceOperationsBucket).Put([]byte(id), data); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return derived, nil
+	return nil
 }
 
 func (s *Store) adoptedSourceOperations(ctx context.Context, db *bolt.DB) (map[string]sourceindex.Operation, error) {

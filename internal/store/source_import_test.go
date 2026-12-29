@@ -171,12 +171,13 @@ func TestReindexAllowsLiveSourceRefWithoutV2Head(t *testing.T) {
 	if err := s.Reindex(t.Context()); err != nil {
 		t.Fatalf("Reindex with live source ref and no v2 head: %v", err)
 	}
-	tips, err := s.ManagedTips(t.Context(), model.KindNote)
+	ref := refs.For(model.KindNote, snapshot.EntityID())
+	tips, err := s.ManagedTips(t.Context(), refs.Root(model.KindNote))
 	if err != nil {
 		t.Fatalf("ManagedTips: %v", err)
 	}
-	if tips[snapshot.EntityID()] != tip {
-		t.Fatalf("ManagedTips[%s] = %s; want %s", snapshot.EntityID(), tips[snapshot.EntityID()], tip)
+	if tips[ref] != tip {
+		t.Fatalf("ManagedTips[%s] = %s; want %s", ref, tips[ref], tip)
 	}
 	head, err := s.SourceHead(t.Context())
 	if err != nil {

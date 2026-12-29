@@ -85,7 +85,6 @@ func (g *projectionGraph) putEntity(entity sourceview.Entity) error {
 type managedPreparation struct {
 	Rows     []queryMetadata
 	Entities map[string]sourceview.Entity
-	Folds    []*cachePublication
 }
 
 func (s *Store) prepareManaged(ctx context.Context, updates []gitcmd.RefUpdate, snapshots map[model.SHA]model.Snapshot) (*managedPreparation, error) {
@@ -98,7 +97,6 @@ func (s *Store) prepareManaged(ctx context.Context, updates []gitcmd.RefUpdate, 
 	for tip, snapshot := range snapshots {
 		prepared[tip] = snapshot
 	}
-	var folds []*cachePublication
 	for _, update := range updates {
 		parsed, err := refs.Parse(update.Ref)
 		if errors.Is(err, refs.ErrNotCCNotes) {
@@ -116,22 +114,19 @@ func (s *Store) prepareManaged(ctx context.Context, updates []gitcmd.RefUpdate, 
 			if snapshot != nil && update.Old == "" && update.New == model.SHA(snapshot.EntityID()) {
 				root.SHA = update.New
 			} else {
-				rooted, publication, err := s.loadRootedAt(ctx, update.Ref, update.New)
+				rooted, _, err := s.loadRootedAt(ctx, update.Ref, update.New)
 				if err != nil {
 					return nil, err
 				}
-				folds = append(folds, publication)
 				root = rooted.Root
 				snapshot = rooted.Snapshot
 			}
 		}
 		if snapshot == nil {
-			var publication *cachePublication
-			snapshot, publication, err = s.loadAt(ctx, update.Ref, update.New)
+			snapshot, _, err = s.loadAt(ctx, update.Ref, update.New)
 			if err != nil {
 				return nil, err
 			}
-			folds = append(folds, publication)
 		}
 		if snapshot.EntityID() != parsed.ID || snapshot.Meta().Kind != parsed.Kind {
 			return nil, fmt.Errorf("source entity differs from %s", update.Ref)
@@ -147,7 +142,257 @@ func (s *Store) prepareManaged(ctx context.Context, updates []gitcmd.RefUpdate, 
 	if err != nil {
 		return nil, err
 	}
-	return &managedPreparation{Rows: rows, Entities: values, Folds: folds}, nil
+	return &managedPreparation{Rows: rows, Entities: values}, nil
+}
+
+func (s *Store) ensureSourceProjection(ctx context.Context) error {
+	var needed bool
+	if err := s.managedView(ctx, func(tx *bolt.Tx) error {
+		var err error
+		needed, err = sourceNeedsProjection(tx)
+		return err
+	}); err != nil || !needed {
+		return err
+	}
+	publications := newFoldPublicationBatch(ctx, s.cache)
+	defer publications.discard()
+	err := s.publishManagedIntent(ctx, func(db *bolt.DB) (*managedIntent, error) {
+		var head model.SHA
+		var rebuild bool
+		var dirty []string
+		var tips map[string]model.SHA
+		var previous sourceindex.Revision
+		var needed bool
+		if err := db.View(func(tx *bolt.Tx) error {
+			var err error
+			needed, err = sourceNeedsProjection(tx)
+			if err != nil || !needed {
+				return err
+			}
+			root, err := managedRoot(tx)
+			if err != nil {
+				return err
+			}
+			head = model.SHA(root.Get(sourceHeadKey))
+			rebuild = root.Get(sourceRebuildKey) != nil
+			refsBucket := root.Bucket([]byte("refs"))
+			if head != "" && !rebuild {
+				previous, err = sourceRevision(tx, "")
+				if err != nil {
+					return err
+				}
+				dirtyBucket := root.Bucket(sourceDirtyBucket)
+				tips = make(map[string]model.SHA)
+				return dirtyBucket.ForEach(func(key, _ []byte) error {
+					ref := string(key)
+					dirty = append(dirty, ref)
+					tips[ref] = model.SHA(refsBucket.Get(key))
+					return nil
+				})
+			}
+			if head != "" {
+				previous, err = sourceRevisionRaw(tx, head)
+				if err != nil {
+					return err
+				}
+			}
+			tips = make(map[string]model.SHA)
+			return refsBucket.ForEach(func(key, value []byte) error {
+				tips[string(key)] = model.SHA(value)
+				return nil
+			})
+		}); err != nil || !needed {
+			return nil, err
+		}
+		if head != "" && !rebuild {
+			changed, values, err := s.describeDirtySourceRefs(ctx, previous, dirty, tips, publications)
+			if err != nil {
+				return nil, err
+			}
+			if len(changed) == 0 {
+				return nil, db.Update(func(tx *bolt.Tx) error {
+					root, err := managedRoot(tx)
+					if err != nil {
+						return err
+					}
+					if root.Bucket(sourceDirtyBucket) != nil {
+						return root.DeleteBucket(sourceDirtyBucket)
+					}
+					return nil
+				})
+			}
+			var publication *sourcePublication
+			var derived []gitcmd.RefUpdate
+			if err := db.View(func(tx *bolt.Tx) error {
+				var err error
+				publication, derived, err = s.extendSource(ctx, tx, previous, previous, changed, values)
+				return err
+			}); err != nil {
+				return nil, err
+			}
+			updates, err := s.reconcileLiveSourceUpdate(ctx, derived, publication.Revision.RetentionRoot)
+			if err != nil {
+				return nil, err
+			}
+			return &managedIntent{Updates: updates, Source: publication}, nil
+		}
+		return s.buildFullSourceProjection(ctx, db, previous, tips, publications)
+	})
+	if err == nil || Published(err) {
+		publications.flush()
+	}
+	return err
+}
+
+func (s *Store) describeDirtySourceRefs(ctx context.Context, previous sourceindex.Revision, dirty []string, tips map[string]model.SHA, publications *foldPublicationBatch) ([]gitcmd.RefUpdate, map[string]sourceview.Entity, error) {
+	existing := make(map[string]sourceview.Entity, len(dirty))
+	if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+		graph := projectionGraph{index: sourcegraph.New(objects), revision: previous}
+		for _, ref := range dirty {
+			entity, found, err := graph.entityRef(ref)
+			if err != nil {
+				return err
+			}
+			if found {
+				existing[ref] = entity
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	changed := make([]gitcmd.RefUpdate, 0, len(dirty))
+	values := make(map[string]sourceview.Entity, len(dirty))
+	for _, ref := range dirty {
+		tip := tips[ref]
+		old := existing[ref]
+		if old.Tip == tip {
+			continue
+		}
+		changed = append(changed, gitcmd.RefUpdate{Ref: ref, Old: old.Tip, New: tip})
+		if tip == "" {
+			continue
+		}
+		var snapshot model.Snapshot
+		root := model.PackCommit{SHA: old.Root}
+		var publication *cachePublication
+		var err error
+		if root.SHA == "" {
+			var rooted rootedSnapshot
+			rooted, publication, err = s.loadRootedAt(ctx, ref, tip)
+			if err != nil {
+				return nil, nil, err
+			}
+			root, snapshot = rooted.Root, rooted.Snapshot
+		} else {
+			snapshot, publication, err = s.loadAt(ctx, ref, tip)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		publications.add(publication)
+		entity, err := sourceview.Describe(ref, tip, root, snapshot)
+		if err != nil {
+			return nil, nil, err
+		}
+		values[ref] = entity
+	}
+	return changed, values, nil
+}
+
+func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, previous sourceindex.Revision, tips map[string]model.SHA, publications *foldPublicationBatch) (*managedIntent, error) {
+	same := false
+	if previous.Token != "" {
+		var err error
+		same, err = sourceImportsSame(ctx, s, previous, tips)
+		if err != nil {
+			return nil, err
+		}
+	}
+	next := sourceindex.Revision{
+		Predecessor:         previous.Token,
+		Height:              previous.Height + 1,
+		EntityGeneration:    previous.EntityGeneration,
+		ProjectionAvailable: true,
+		RenderPolicy:        sourceview.RenderPolicy,
+	}
+	if !same && (previous.Token != "" || len(tips) > 0) {
+		next.EntityGeneration++
+	}
+	if previous.Token != "" {
+		if err := db.View(func(tx *bolt.Tx) error {
+			var err error
+			next.AncestorJumps, err = sourceJumps(tx, previous)
+			return err
+		}); err != nil {
+			return nil, err
+		}
+	}
+	entities := make(map[string]sourceview.Entity, len(tips))
+	if len(tips) > 0 {
+		manifest, err := gitobj.NewSourceManifest(tips)
+		if err != nil {
+			return nil, err
+		}
+		described, err := s.describeManifest(ctx, &importedSource{publications: publications}, manifest)
+		if err != nil {
+			return nil, err
+		}
+		for i, entry := range manifest {
+			d := described[i]
+			if d.loadErr != nil {
+				return nil, d.loadErr
+			}
+			if d.err != nil {
+				return nil, d.err
+			}
+			entities[entry.Ref] = d.entity
+		}
+	}
+	if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+		objects.HoldPacks()
+		var err error
+		next, err = s.buildSourceSnapshot(objects, next, entities)
+		if err != nil {
+			return err
+		}
+		next.Token, err = writeSourceRevision(objects, next)
+		if err != nil {
+			return err
+		}
+		if next.RetentionRoot == "" {
+			return objects.KeepOnly(next.Token)
+		}
+		return objects.KeepOnly(next.Token, next.RetentionRoot)
+	}); err != nil {
+		return nil, err
+	}
+	actualHead, err := s.sourceRefTip(ctx, sourceindex.Ref)
+	if err != nil {
+		return nil, err
+	}
+	updates, err := s.reconcileLiveSourceUpdate(ctx, []gitcmd.RefUpdate{{Ref: sourceindex.Ref, Old: actualHead, New: next.Token}}, next.RetentionRoot)
+	if err != nil {
+		return nil, err
+	}
+	return &managedIntent{Updates: updates, Source: &sourcePublication{Revision: &next}}, nil
+}
+
+func (s *Store) reconcileLiveSourceUpdate(ctx context.Context, derived []gitcmd.RefUpdate, retentionRoot model.SHA) ([]gitcmd.RefUpdate, error) {
+	actualLive, err := s.sourceRefTip(ctx, sourceindex.LiveRef)
+	if err != nil {
+		return nil, err
+	}
+	updates := make([]gitcmd.RefUpdate, 0, len(derived)+1)
+	for _, update := range derived {
+		if update.Ref != sourceindex.LiveRef {
+			updates = append(updates, update)
+		}
+	}
+	if actualLive != retentionRoot {
+		updates = append(updates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: actualLive, New: retentionRoot})
+	}
+	return updates, nil
 }
 
 func (s *Store) sourcePreparationRoots(ctx context.Context, updates []gitcmd.RefUpdate, captured map[string]sourceview.Entity) error {

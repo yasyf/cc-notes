@@ -25,122 +25,139 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
+var errSourceNeedsCatchUp = errors.New("source projection needs catch-up")
+
 // CommitSourceOperation checks stable identity before the source fence under the publication lease.
 func (s *Store) CommitSourceOperation(ctx context.Context, request sourceindex.CommitRequest) (operation sourceindex.Operation, err error) {
 	ref, err := sourceindex.OperationRef(request.OperationID)
 	if err != nil {
 		return operation, err
 	}
-	var preparation *managedPreparation
-	var preparationErr error
-	if _, found, readErr := s.ReadOperation(ctx, request.OperationID); readErr != nil {
-		preparationErr = readErr
-	} else if !found {
-		preparation, preparationErr = s.prepareManaged(ctx, request.Updates, request.Snapshots)
-	}
-	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) {
-		var current sourceindex.Revision
-		var existing sourceindex.Operation
-		var found bool
-		if err := db.View(func(tx *bolt.Tx) error {
-			var err error
-			existing, found, err = sourceOperation(tx, request.OperationID)
-			if err != nil || found {
-				return err
+	for {
+		var preparation *managedPreparation
+		var preparationErr error
+		if _, found, readErr := s.ReadOperation(ctx, request.OperationID); readErr != nil {
+			preparationErr = readErr
+		} else if !found {
+			if err := s.ensureSourceProjection(ctx); err != nil {
+				preparationErr = err
+			} else {
+				preparation, preparationErr = s.prepareManaged(ctx, request.Updates, request.Snapshots)
 			}
-			current, err = sourceRevision(tx, "")
-			return err
-		}); err != nil {
-			return nil, err
 		}
-		if found {
-			if existing.RequestDigest != request.RequestDigest || existing.State == gitobj.SourceOperationForgotten {
-				return nil, sourceindex.ErrOperationExists
-			}
-			operation = existing
-			return nil, nil
-		}
-		var expected sourceindex.Revision
-		if err := db.View(func(tx *bolt.Tx) error {
-			var err error
-			expected, err = sourceRevision(tx, request.Expected)
-			return err
-		}); err != nil {
-			return nil, err
-		}
-		if current.Token != request.Expected || current.EntityGeneration != expected.EntityGeneration {
-			return nil, &sourceindex.StaleRevisionError{Expected: request.Expected, Actual: current.Token}
-		}
-		if len(request.Updates) == 0 {
-			return nil, errors.New("source operation has no entity updates")
-		}
-		changes := sourceindex.Changes{}
-		seen := make(map[string]struct{}, len(request.Updates))
-		if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
-			index := sourcegraph.New(objects)
-			for _, update := range request.Updates {
-				if _, err := refs.Parse(update.Ref); err != nil {
+		err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) {
+			var current sourceindex.Revision
+			var existing sourceindex.Operation
+			var found bool
+			if err := db.View(func(tx *bolt.Tx) error {
+				var err error
+				existing, found, err = sourceOperation(tx, request.OperationID)
+				if err != nil || found {
 					return err
 				}
-				if _, found := seen[update.Ref]; found {
-					return fmt.Errorf("duplicate source entity %s", update.Ref)
-				}
-				seen[update.Ref] = struct{}{}
-				data, found, err := index.Get(current.EntityRoot, update.Ref)
+				needs, err := sourceNeedsProjection(tx)
 				if err != nil {
 					return err
 				}
-				var old sourceview.Entity
-				if found {
-					if err := json.Unmarshal(data, &old); err != nil {
+				if needs {
+					return errSourceNeedsCatchUp
+				}
+				current, err = sourceRevision(tx, "")
+				return err
+			}); err != nil {
+				return nil, err
+			}
+			if found {
+				if existing.RequestDigest != request.RequestDigest || existing.State == gitobj.SourceOperationForgotten {
+					return nil, sourceindex.ErrOperationExists
+				}
+				operation = existing
+				return nil, nil
+			}
+			var expected sourceindex.Revision
+			if err := db.View(func(tx *bolt.Tx) error {
+				var err error
+				expected, err = sourceRevision(tx, request.Expected)
+				return err
+			}); err != nil {
+				return nil, err
+			}
+			if current.Token != request.Expected || current.EntityGeneration != expected.EntityGeneration {
+				return nil, &sourceindex.StaleRevisionError{Expected: request.Expected, Actual: current.Token}
+			}
+			if len(request.Updates) == 0 {
+				return nil, errors.New("source operation has no entity updates")
+			}
+			changes := sourceindex.Changes{}
+			seen := make(map[string]struct{}, len(request.Updates))
+			if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+				index := sourcegraph.New(objects)
+				for _, update := range request.Updates {
+					if _, err := refs.Parse(update.Ref); err != nil {
 						return err
 					}
+					if _, found := seen[update.Ref]; found {
+						return fmt.Errorf("duplicate source entity %s", update.Ref)
+					}
+					seen[update.Ref] = struct{}{}
+					data, found, err := index.Get(current.EntityRoot, update.Ref)
+					if err != nil {
+						return err
+					}
+					var old sourceview.Entity
+					if found {
+						if err := json.Unmarshal(data, &old); err != nil {
+							return err
+						}
+					}
+					if old.Tip != update.Old && (old.Tip != "" || !sourceZero(update.Old)) {
+						return &sourceindex.StaleRevisionError{Expected: request.Expected, Actual: current.Token}
+					}
+					if update.New == "" {
+						changes.Deletes = append(changes.Deletes, update.Ref)
+					} else if update.New != old.Tip {
+						changes.Upserts = append(changes.Upserts, gitobj.SourceRefTip{Ref: update.Ref, Tip: update.New})
+					}
 				}
-				if old.Tip != update.Old && (old.Tip != "" || !sourceZero(update.Old)) {
-					return &sourceindex.StaleRevisionError{Expected: request.Expected, Actual: current.Token}
-				}
-				if update.New == "" {
-					changes.Deletes = append(changes.Deletes, update.Ref)
-				} else if update.New != old.Tip {
-					changes.Upserts = append(changes.Upserts, gitobj.SourceRefTip{Ref: update.Ref, Tip: update.New})
-				}
+				return nil
+			}); err != nil {
+				return nil, err
 			}
-			return nil
-		}); err != nil {
-			return nil, err
+			slices.SortFunc(changes.Upserts, func(a, b gitobj.SourceRefTip) int { return strings.Compare(a.Ref, b.Ref) })
+			slices.Sort(changes.Deletes)
+			if preparationErr != nil {
+				return nil, preparationErr
+			}
+			intent, err := s.buildManagedIntent(ctx, db, request.Updates, preparation)
+			if err != nil {
+				return nil, err
+			}
+			next := current
+			if intent.Source != nil {
+				next = *intent.Source.Revision
+			} else {
+				intent.Source = &sourcePublication{}
+			}
+			if next.RetentionConflicts != 0 {
+				return nil, errors.New("source retained content has invalid LFS declarations or unavailable bytes")
+			}
+			if err := sourceProjection(next); err != nil {
+				return nil, err
+			}
+			operation = sourceindex.Operation{Token: next.Token, Previous: request.Expected, Result: request.Result, RequestDigest: request.RequestDigest, State: gitobj.SourceOperationApplied, Changes: changes, RetentionRoot: next.RetentionRoot}
+			proof, err := s.writeManagedSourceProof(ctx, request.OperationID, operation)
+			if err != nil {
+				return nil, err
+			}
+			operation.Proof, operation.Pin = proof, proof
+			intent.Source.OperationID, intent.Source.Operation = request.OperationID, &operation
+			intent.Updates = append(intent.Updates, gitcmd.RefUpdate{Ref: ref, New: proof}, gitcmd.RefUpdate{Ref: sourceindex.OperationPinRef(request.OperationID), New: proof})
+			return intent, nil
+		})
+		if !errors.Is(err, errSourceNeedsCatchUp) {
+			return operation, err
 		}
-		slices.SortFunc(changes.Upserts, func(a, b gitobj.SourceRefTip) int { return strings.Compare(a.Ref, b.Ref) })
-		slices.Sort(changes.Deletes)
-		if preparationErr != nil {
-			return nil, preparationErr
-		}
-		intent, err := s.buildManagedIntent(ctx, db, request.Updates, preparation)
-		if err != nil {
-			return nil, err
-		}
-		next := current
-		if intent.Source != nil {
-			next = *intent.Source.Revision
-		} else {
-			intent.Source = &sourcePublication{}
-		}
-		if next.RetentionConflicts != 0 {
-			return nil, errors.New("source retained content has invalid LFS declarations or unavailable bytes")
-		}
-		if err := sourceProjection(next); err != nil {
-			return nil, err
-		}
-		operation = sourceindex.Operation{Token: next.Token, Previous: request.Expected, Result: request.Result, RequestDigest: request.RequestDigest, State: gitobj.SourceOperationApplied, Changes: changes, RetentionRoot: next.RetentionRoot}
-		proof, err := s.writeManagedSourceProof(ctx, request.OperationID, operation)
-		if err != nil {
-			return nil, err
-		}
-		operation.Proof, operation.Pin = proof, proof
-		intent.Source.OperationID, intent.Source.Operation = request.OperationID, &operation
-		intent.Updates = append(intent.Updates, gitcmd.RefUpdate{Ref: ref, New: proof}, gitcmd.RefUpdate{Ref: sourceindex.OperationPinRef(request.OperationID), New: proof})
-		return intent, nil
-	})
-	return operation, err
+	}
 }
 
 // SettleSourceOperation atomically replaces one proof and releases only its exact pin.

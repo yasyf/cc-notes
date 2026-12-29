@@ -17,6 +17,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/sourcegraph"
 	"github.com/yasyf/cc-notes/internal/sourceindex"
 	"github.com/yasyf/cc-notes/internal/sourceview"
 	"github.com/yasyf/cc-notes/model"
@@ -39,10 +40,19 @@ type rebuildHooks struct {
 }
 
 type reindexSnapshot struct {
-	entities      map[string]model.SHA
-	source        map[string]model.SHA
-	authorityHead model.SHA
-	settledActive map[string]uint64
+	entities         map[string]model.SHA
+	source           map[string]model.SHA
+	authoritySeq     uint64
+	hasAuthority     bool
+	matchesAuthority bool
+	settledActive    map[string]uint64
+}
+
+type reindexBase struct {
+	SourceHead       model.SHA `json:"source_head,omitempty"`
+	AuthoritySeq     uint64    `json:"authority_seq,omitempty"`
+	HasAuthority     bool      `json:"has_authority,omitempty"`
+	MatchesAuthority bool      `json:"matches_authority,omitempty"`
 }
 
 // Reindex explicitly imports current entities and known historical source receipts.
@@ -138,7 +148,7 @@ func (s *Store) snapshotReindex(ctx context.Context) (snapshot reindexSnapshot, 
 	if err != nil {
 		return snapshot, false, err
 	}
-	snapshot.authorityHead, snapshot.settledActive = s.readSettledActiveGenerations()
+	snapshot.authoritySeq, snapshot.hasAuthority, snapshot.matchesAuthority, snapshot.settledActive = s.prepareReindexLiveState(snapshot.entities)
 	return snapshot, false, nil
 }
 
@@ -225,49 +235,18 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 		return err
 	}
 	current := imported.revisions[imported.head]
-	same := false
+	keepHead := false
+	needRebuild := false
 	if current.Token != "" {
-		same, err = sourceImportsSame(ctx, s, current, tips)
+		same, err := sourceImportsSame(ctx, s, current, tips)
 		if err != nil {
 			return err
 		}
-	}
-	if !same || !current.ProjectionAvailable || current.RenderPolicy != sourceview.RenderPolicy {
-		manifest, err := gitobj.NewSourceManifest(tips)
-		if err != nil {
-			return err
-		}
-		next := sourceindex.Revision{Predecessor: current.Token, Height: current.Height + 1, EntityGeneration: current.EntityGeneration, ProjectionAvailable: true}
-		if !same && (current.Token != "" || len(tips) > 0) {
-			next.EntityGeneration++
-		}
-		if current.Token != "" {
-			if err := db.View(func(tx *bolt.Tx) error { var err error; next.AncestorJumps, err = sourceJumps(tx, current); return err }); err != nil {
-				return err
-			}
-		}
-		imported.manifests[""] = manifest
-		imported.revisions[""] = next
-		imported.legacy[""] = true
-		next, err = s.materializeSourceImport(ctx, imported, "", nil)
-		if err != nil {
-			return err
-		}
-		err = s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
-			var err error
-			next.Token, err = writeSourceRevision(objects, next)
-			return err
-		})
-		if err != nil {
-			return err
-		}
-		delete(imported.manifests, "")
-		delete(imported.revisions, "")
-		delete(imported.legacy, "")
-		current = next
+		keepHead = same && !imported.legacy[current.Token] && current.ProjectionAvailable && current.RenderPolicy == sourceview.RenderPolicy
+		needRebuild = !keepHead
 	}
 	rows := make([]queryMetadata, 0, len(updates))
-	missing := make([]gitcmd.RefUpdate, 0)
+	missing := make([]gitcmd.RefUpdate, 0, len(updates))
 	for _, update := range updates {
 		if row, found := imported.rows[update.Ref]; found {
 			rows = append(rows, row)
@@ -282,40 +261,58 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 	}
 	rows = append(rows, loadedRows...)
 	publications.flush()
-	catalog, err := s.writeSourceCatalog(ctx, imported)
-	if err != nil {
-		return err
-	}
 	sourceUpdates := slices.Clone(imported.proofUpdates)
+	if len(imported.revisions) > 0 {
+		catalog, err := s.writeSourceCatalog(ctx, imported)
+		if err != nil {
+			return err
+		}
+		if imported.catalog != catalog {
+			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.CatalogRef, Old: imported.catalog, New: catalog})
+		}
+	}
 	oldHead := snapshot.source[sourceindex.Ref]
-	base, err := json.Marshal(oldHead)
+	base, err := json.Marshal(reindexBase{
+		SourceHead:       oldHead,
+		AuthoritySeq:     snapshot.authoritySeq,
+		HasAuthority:     snapshot.hasAuthority,
+		MatchesAuthority: snapshot.matchesAuthority,
+	})
 	if err != nil {
 		return err
 	}
-	if oldHead != current.Token {
-		sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.Ref, Old: oldHead, New: current.Token})
+	if keepHead {
+		if oldHead != current.Token {
+			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.Ref, Old: oldHead, New: current.Token})
+		}
+		if imported.live != current.RetentionRoot {
+			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: imported.live, New: current.RetentionRoot})
+		}
 	}
-	if imported.live != current.RetentionRoot {
-		sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: imported.live, New: current.RetentionRoot})
-	}
-	if imported.catalog != catalog {
-		sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.CatalogRef, Old: imported.catalog, New: catalog})
+	var sourcePub *sourcePublication
+	if current.Token != "" {
+		sourcePub = &sourcePublication{Revision: &current}
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		if err := s.applyManaged(ctx, tx, managedIntent{Updates: updates, Rows: rows, Source: &sourcePublication{Revision: &current}}); err != nil {
+		if err := s.applyManaged(ctx, tx, managedIntent{Updates: updates, Rows: rows, Source: sourcePub}); err != nil {
 			return err
 		}
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
-		if err := root.Put(querySourceKey(s.queryMetadataBindingName(model.KindAnswer)), []byte(current.Token)); err != nil {
+		if needRebuild {
+			if err := root.Put(sourceRebuildKey, []byte("1")); err != nil {
+				return err
+			}
+		}
+		if err := root.Put(querySourceKey(s.queryMetadataBindingName(model.KindAnswer)), bytes.Clone(querySourceToken(root))); err != nil {
 			return err
 		}
 		if err := root.Put(managedReindexBase, base); err != nil {
 			return err
 		}
-		if oldHead != "" && current.Token == oldHead && snapshot.authorityHead == oldHead && len(snapshot.settledActive) > 0 {
+		if snapshot.hasAuthority && snapshot.matchesAuthority && len(snapshot.settledActive) > 0 {
 			generations := tx.Bucket(queryGenerationsBucket)
 			applied := make(map[string]uint64, len(snapshot.settledActive))
 			for atom, gen := range snapshot.settledActive {
@@ -561,13 +558,79 @@ func existingAnswerState(path string) (map[string]model.SHA, bool, bool, error) 
 	return tips, owed, true, nil
 }
 
+func (s *Store) readReindexLiveDelta(db *bolt.DB, base reindexBase) (updates []gitcmd.RefUpdate, oldHead model.SHA, sameCurrent bool, err error) {
+	if !base.HasAuthority {
+		return nil, "", false, nil
+	}
+	liveDB, err := s.openManaged(true)
+	if errors.Is(err, managed.ErrReindex) {
+		return nil, "", false, nil
+	}
+	if err != nil {
+		return nil, "", false, err
+	}
+	defer func() { err = errors.Join(err, liveDB.Close()) }()
+	var deltaRefs map[string]model.SHA
+	if err := liveDB.View(func(tx *bolt.Tx) error {
+		oldRoot, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		if oldRoot.Get(managedPendingKey) != nil {
+			return nil
+		}
+		oldHead = model.SHA(oldRoot.Get(sourceHeadKey))
+		if oldRoot.Sequence() == base.AuthoritySeq {
+			sameCurrent = true
+			return nil
+		}
+		delta := oldRoot.Bucket(managedRebuildDeltaBucket)
+		if delta == nil {
+			return nil
+		}
+		liveRefs := oldRoot.Bucket([]byte("refs"))
+		deltaRefs = make(map[string]model.SHA)
+		if err := delta.ForEach(func(k, _ []byte) error {
+			deltaRefs[string(k)] = model.SHA(liveRefs.Get(k))
+			return nil
+		}); err != nil {
+			return err
+		}
+		sameCurrent = true
+		return nil
+	}); err != nil {
+		return nil, "", false, err
+	}
+	if len(deltaRefs) == 0 {
+		return nil, oldHead, sameCurrent, nil
+	}
+	updates = make([]gitcmd.RefUpdate, 0, len(deltaRefs))
+	if err := db.View(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		destRefs := root.Bucket([]byte("refs"))
+		for ref, tip := range deltaRefs {
+			destTip := model.SHA(destRefs.Get([]byte(ref)))
+			if destTip != tip {
+				updates = append(updates, gitcmd.RefUpdate{Ref: ref, Old: destTip, New: tip})
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, "", false, err
+	}
+	return updates, oldHead, sameCurrent, nil
+}
+
 func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 	head, err := s.sourceRefTip(ctx, sourceindex.Ref)
 	if err != nil {
 		return err
 	}
-	var base, built sourceindex.Revision
-	var builtToken model.SHA
+	var base reindexBase
+	var baseRev sourceindex.Revision
 	var intent managedIntent
 	var settled map[string]uint64
 	staged := false
@@ -580,10 +643,9 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 		if staged = data != nil; !staged {
 			return nil
 		}
-		if err := json.Unmarshal(data, &base.Token); err != nil {
+		if err := json.Unmarshal(data, &base); err != nil {
 			return errors.Join(managed.ErrReindex, err)
 		}
-		builtToken = model.SHA(root.Get(sourceHeadKey))
 		if data := root.Get(managedReindexSettled); data != nil {
 			if err := json.Unmarshal(data, &settled); err != nil {
 				return errors.Join(managed.ErrReindex, err)
@@ -594,24 +656,98 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 				return err
 			}
 		}
-		if head == base.Token {
-			return nil
-		}
-		if built, err = sourceRevision(tx, ""); err != nil {
+		if head != base.SourceHead && base.SourceHead != "" {
+			baseRev, err = sourceRevisionRaw(tx, base.SourceHead)
 			return err
 		}
-		if base.Token == built.Token {
-			base = built
-		} else if base.Token != "" {
-			base, err = sourceRevision(tx, base.Token)
-		}
-		return err
+		return nil
 	}); err != nil || !staged {
 		return err
 	}
-	var adoption *sourceAdoption
-	if head != base.Token {
-		if adoption, err = s.prepareSourceAdoption(ctx, db, head, base); err != nil {
+	deltaUpdates, oldHead, sameCurrent, err := s.readReindexLiveDelta(db, base)
+	if err != nil {
+		return err
+	}
+	var chain []sourceindex.Revision
+	var operations map[string]sourceindex.Operation
+	if head != base.SourceHead {
+		var foreign []gitcmd.RefUpdate
+		if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+			var err error
+			chain, err = walkSourceRevisionChain(objects, head, baseRev)
+			if err != nil {
+				return err
+			}
+			if oldHead == head {
+				return nil
+			}
+			sameCurrent = false
+			return sourcegraph.New(objects).Diff(baseRev.EntityRoot, chain[0].EntityRoot, func(change sourcegraph.Change) error {
+				var before, after sourceview.Entity
+				if change.BeforeExists {
+					if err := json.Unmarshal(change.Before, &before); err != nil {
+						return err
+					}
+				}
+				if change.AfterExists {
+					if err := json.Unmarshal(change.After, &after); err != nil {
+						return err
+					}
+				}
+				if before.Tip == after.Tip {
+					return nil
+				}
+				foreign = append(foreign, gitcmd.RefUpdate{Ref: change.Key, Old: before.Tip, New: after.Tip})
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+		if len(foreign) > 0 {
+			seen := make(map[string]struct{}, len(deltaUpdates))
+			for _, u := range deltaUpdates {
+				seen[u.Ref] = struct{}{}
+			}
+			var destTips map[string]model.SHA
+			if base.SourceHead == "" {
+				destTips = make(map[string]model.SHA, len(foreign))
+				if err := db.View(func(tx *bolt.Tx) error {
+					root, err := managedRoot(tx)
+					if err != nil {
+						return err
+					}
+					destRefs := root.Bucket([]byte("refs"))
+					for _, u := range foreign {
+						destTips[u.Ref] = model.SHA(destRefs.Get([]byte(u.Ref)))
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+			}
+			for _, u := range foreign {
+				if _, exists := seen[u.Ref]; exists {
+					continue
+				}
+				if base.SourceHead == "" {
+					destTip := destTips[u.Ref]
+					if destTip == u.New {
+						continue
+					}
+					if destTip != "" {
+						gitTip, err := s.sourceRefTip(ctx, u.Ref)
+						if err != nil {
+							return err
+						}
+						if gitTip != u.New {
+							continue
+						}
+					}
+				}
+				deltaUpdates = append(deltaUpdates, u)
+			}
+		}
+		if operations, err = s.adoptedSourceOperations(ctx, db); err != nil {
 			return err
 		}
 		var kept managedIntent
@@ -623,26 +759,79 @@ func (s *Store) catchUpReindex(ctx context.Context, db *bolt.DB) error {
 		}
 		intent = kept
 	}
-	return db.Update(func(tx *bolt.Tx) error {
-		if adoption != nil {
-			derived, err := s.applySourceAdoption(ctx, tx, adoption, built)
+	var deltaRows []queryMetadata
+	if len(deltaUpdates) > 0 {
+		if deltaRows, err = s.managedRows(ctx, deltaUpdates, nil, nil); err != nil {
+			return err
+		}
+	}
+	needRebuild := false
+	if len(chain) > 0 {
+		merged := make(map[string]model.SHA)
+		if err := db.View(func(tx *bolt.Tx) error {
+			root, err := managedRoot(tx)
 			if err != nil {
 				return err
 			}
-			for _, update := range derived {
-				intent.Updates = append(intent.Updates, update)
-				intent.Before = append(intent.Before, update.Old)
+			return root.Bucket([]byte("refs")).ForEach(func(k, v []byte) error {
+				merged[string(k)] = model.SHA(v)
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+		for _, u := range deltaUpdates {
+			if u.New == "" {
+				delete(merged, u.Ref)
+			} else {
+				merged[u.Ref] = u.New
 			}
 		}
-		sameBase := builtToken != "" && builtToken == base.Token
-		if err := s.preserveActiveQueryGenerations(ctx, tx, settled, sameBase); err != nil {
+		same, err := sourceImportsSame(ctx, s, chain[0], merged)
+		if err != nil {
+			return err
+		}
+		needRebuild = !same || !chain[0].ProjectionAvailable || chain[0].RenderPolicy != sourceview.RenderPolicy
+	}
+	return db.Update(func(tx *bolt.Tx) error {
+		if len(deltaUpdates) > 0 || len(chain) > 0 {
+			if err := s.validateManagedQueryGenerations(tx, deltaUpdates); err != nil {
+				return err
+			}
+			var sourcePub *sourcePublication
+			if len(chain) > 0 {
+				sourcePub = &sourcePublication{Revision: &chain[0], Revisions: chain[1:]}
+			}
+			if err := s.applyManaged(ctx, tx, managedIntent{Updates: deltaUpdates, Rows: deltaRows, Source: sourcePub}); err != nil {
+				return err
+			}
+			root, err := managedRoot(tx)
+			if err != nil {
+				return err
+			}
+			if needRebuild {
+				if err := root.Put(sourceRebuildKey, []byte("1")); err != nil {
+					return err
+				}
+			}
+			for id, operation := range operations {
+				data, err := json.Marshal(operation)
+				if err != nil {
+					return err
+				}
+				if err := root.Bucket(sourceOperationsBucket).Put([]byte(id), data); err != nil {
+					return err
+				}
+			}
+		}
+		if err := s.preserveActiveQueryGenerations(ctx, tx, settled, base.MatchesAuthority, sameCurrent); err != nil {
 			return err
 		}
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
-		if err := errors.Join(root.Delete(managedReindexBase), root.Delete(managedReindexSettled)); err != nil || head == base.Token {
+		if err := errors.Join(root.Delete(managedReindexBase), root.Delete(managedReindexSettled)); err != nil || head == base.SourceHead {
 			return err
 		}
 		if len(intent.Updates) == 0 {

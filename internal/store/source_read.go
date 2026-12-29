@@ -25,6 +25,8 @@ var (
 	sourceHeadKey          = []byte("source-head")
 	sourceRevisionsBucket  = []byte("source-revisions")
 	sourceOperationsBucket = []byte("source-operations")
+	sourceDirtyBucket      = []byte("source-dirty")
+	sourceRebuildKey       = []byte("source-rebuild")
 )
 
 type sourcePublication struct {
@@ -34,8 +36,7 @@ type sourcePublication struct {
 	Operation   *sourceindex.Operation
 }
 
-func sourceRevision(tx *bolt.Tx, token model.SHA) (sourceindex.Revision, error) {
-	current := token == ""
+func sourceRevisionRaw(tx *bolt.Tx, token model.SHA) (sourceindex.Revision, error) {
 	root, err := managedRoot(tx)
 	if err != nil {
 		return sourceindex.Revision{}, err
@@ -55,10 +56,42 @@ func sourceRevision(tx *bolt.Tx, token model.SHA) (sourceindex.Revision, error) 
 	if err := json.Unmarshal(data, &revision); err != nil {
 		return revision, errors.Join(managed.ErrReindex, err)
 	}
-	if revision.Token != token || current && revision.ProjectionAvailable && revision.RenderPolicy != sourceview.RenderPolicy {
+	if revision.Token != token {
 		return revision, managed.ErrReindex
 	}
 	return revision, nil
+}
+
+func sourceRevision(tx *bolt.Tx, token model.SHA) (sourceindex.Revision, error) {
+	current := token == ""
+	revision, err := sourceRevisionRaw(tx, token)
+	if err != nil {
+		return revision, err
+	}
+	if current && revision.ProjectionAvailable && revision.RenderPolicy != sourceview.RenderPolicy {
+		return revision, managed.ErrReindex
+	}
+	return revision, nil
+}
+
+func sourceNeedsProjection(tx *bolt.Tx) (bool, error) {
+	root, err := managedRoot(tx)
+	if err != nil {
+		return false, err
+	}
+	if len(root.Get(sourceHeadKey)) == 0 || root.Get(sourceRebuildKey) != nil {
+		return true, nil
+	}
+	if _, err := sourceRevision(tx, ""); err != nil {
+		return false, err
+	}
+	if dirty := root.Bucket(sourceDirtyBucket); dirty != nil {
+		first, _ := dirty.Cursor().First()
+		if first != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func sourceOperation(tx *bolt.Tx, id string) (sourceindex.Operation, bool, error) {
@@ -71,7 +104,7 @@ func sourceOperation(tx *bolt.Tx, id string) (sourceindex.Operation, bool, error
 	}
 	bucket := root.Bucket(sourceOperationsBucket)
 	if bucket == nil {
-		return sourceindex.Operation{}, false, managed.ErrReindex
+		return sourceindex.Operation{}, false, nil
 	}
 	data := bucket.Get([]byte(id))
 	if data == nil {
@@ -121,6 +154,14 @@ func applySource(tx *bolt.Tx, publication *sourcePublication) error {
 		if err := root.Put(sourceHeadKey, []byte(publication.Revision.Token)); err != nil {
 			return err
 		}
+		if err := root.Delete(sourceRebuildKey); err != nil {
+			return err
+		}
+		if root.Bucket(sourceDirtyBucket) != nil {
+			if err := root.DeleteBucket(sourceDirtyBucket); err != nil {
+				return err
+			}
+		}
 	}
 	if publication.Operation != nil {
 		data, err := json.Marshal(publication.Operation)
@@ -134,17 +175,30 @@ func applySource(tx *bolt.Tx, publication *sourcePublication) error {
 
 // SourceHead returns the atomically published managed source fence.
 func (s *Store) SourceHead(ctx context.Context) (revision sourceindex.Revision, err error) {
+	if err := s.ensureSourceProjection(ctx); err != nil {
+		return revision, err
+	}
 	err = s.managedView(ctx, func(tx *bolt.Tx) error { revision, err = sourceRevision(tx, ""); return err })
 	return
 }
 
 // ResolveRevision reads normalized historical metadata without opening raw entity payloads.
 func (s *Store) ResolveRevision(ctx context.Context, token model.SHA) (revision sourceindex.Revision, err error) {
+	if token == "" {
+		if err := s.ensureSourceProjection(ctx); err != nil {
+			return revision, err
+		}
+	}
 	err = s.managedView(ctx, func(tx *bolt.Tx) error { revision, err = sourceRevision(tx, token); return err })
 	return
 }
 
 func (s *Store) sourceGraphView(ctx context.Context, token model.SHA, read func(*sourcegraph.Map, sourceindex.Revision) error) error {
+	if token == "" {
+		if err := s.ensureSourceProjection(ctx); err != nil {
+			return err
+		}
+	}
 	return s.managedView(ctx, func(tx *bolt.Tx) error {
 		revision, err := sourceRevision(tx, token)
 		if err != nil {
@@ -233,6 +287,11 @@ func sourceAncestor(tx *bolt.Tx, from, to model.SHA) error {
 }
 
 func (s *Store) sourceDiff(ctx context.Context, from, to model.SHA, objects bool, emit func(sourcegraph.Change) error) error {
+	if from == "" || to == "" {
+		if err := s.ensureSourceProjection(ctx); err != nil {
+			return err
+		}
+	}
 	return s.managedView(ctx, func(tx *bolt.Tx) error {
 		if err := sourceAncestor(tx, from, to); err != nil {
 			return err
@@ -422,6 +481,11 @@ func (s *Store) OpenSourceContent(ctx context.Context, token model.SHA, key stri
 }
 
 func (s *Store) openSourceContent(ctx context.Context, token model.SHA, key string) (value sourceview.Object, reader io.ReadCloser, err error) {
+	if token == "" {
+		if err := s.ensureSourceProjection(ctx); err != nil {
+			return value, nil, err
+		}
+	}
 	err = s.managedView(ctx, func(tx *bolt.Tx) error {
 		revision, err := sourceRevision(tx, token)
 		if err != nil {

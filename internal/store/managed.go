@@ -23,6 +23,7 @@ import (
 var (
 	managedPendingKey          = []byte("pending")
 	managedAnswersStampOwedKey = []byte("answers-stamp-owed")
+	managedRebuildDeltaBucket  = []byte("rebuild-delta")
 )
 
 type answersStampHookKey struct{}
@@ -379,7 +380,7 @@ func (s *Store) projectManagedRow(ctx context.Context, reader *Store, job manage
 }
 
 // ImportFetchedRef adopts the supplied canonical entity tip into managed authority
-// without moving it, publishing its query metadata and retained source projection.
+// without moving it, publishing its query metadata.
 func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip model.SHA) error {
 	if _, err := refs.Parse(ref); err != nil {
 		return err
@@ -388,12 +389,14 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 		return errors.New("import fetched ref: empty expected tip")
 	}
 	updates := []gitcmd.RefUpdate{{Ref: ref, Old: expectedTip, New: expectedTip}}
-	preparation, err := s.prepareManaged(ctx, updates, nil)
+	publications := newFoldPublicationBatch(ctx, s.cache)
+	defer publications.discard()
+	rows, err := s.managedRows(ctx, updates, nil, publications)
 	if err != nil {
 		return err
 	}
 	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) {
-		intent, err := s.buildManagedIntent(ctx, db, updates, preparation)
+		intent, err := s.buildDeferredManagedIntent(db, updates, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -401,7 +404,7 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 		return intent, nil
 	})
 	if err == nil || Published(err) {
-		s.cacheFolds(ctx, preparation.Folds)
+		publications.flush()
 	}
 	return err
 }
@@ -410,34 +413,48 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 // once the transaction stands caches every snapshot its preparation folded, so
 // the next fetch of those refs extends them instead of refolding their history.
 func (s *Store) PublishFetchedRefs(ctx context.Context, updates []gitcmd.RefUpdate) error {
-	preparation, err := s.prepareManaged(ctx, updates, nil)
+	publications := newFoldPublicationBatch(ctx, s.cache)
+	defer publications.discard()
+	rows, err := s.managedRows(ctx, updates, nil, publications)
 	if err != nil {
 		return err
 	}
-	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildManagedIntent(ctx, db, updates, preparation) })
+	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(db, updates, rows) })
 	if err == nil || Published(err) {
-		s.cacheFolds(ctx, preparation.Folds)
+		publications.flush()
 	}
 	return err
-}
-
-func (s *Store) cacheFolds(ctx context.Context, folds []*cachePublication) {
-	batch := newFoldPublicationBatch(ctx, s.cache)
-	for _, publication := range folds {
-		batch.add(publication)
-	}
-	batch.flush()
 }
 
 func (s *Store) publishManaged(ctx context.Context, updates []gitcmd.RefUpdate, snapshots map[model.SHA]model.Snapshot) error {
 	if len(updates) == 0 {
 		return errors.New("update refs: no updates")
 	}
-	preparation, err := s.prepareManaged(ctx, updates, snapshots)
+	rows, err := s.managedRows(ctx, updates, snapshots, nil)
 	if err != nil {
 		return err
 	}
-	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildManagedIntent(ctx, db, updates, preparation) })
+	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(db, updates, rows) })
+}
+
+func (s *Store) buildDeferredManagedIntent(db *bolt.DB, updates []gitcmd.RefUpdate, rows []queryMetadata) (*managedIntent, error) {
+	if err := db.View(func(tx *bolt.Tx) error {
+		if err := s.validateManagedQueryGenerations(tx, updates); err != nil {
+			return err
+		}
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		if len(root.Get(sourceHeadKey)) > 0 && root.Get(sourceRebuildKey) == nil {
+			_, err = sourceRevision(tx, "")
+			return err
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return &managedIntent{Updates: updates, Rows: rows}, nil
 }
 
 func (s *Store) buildManagedIntent(ctx context.Context, db *bolt.DB, updates []gitcmd.RefUpdate, preparation *managedPreparation) (*managedIntent, error) {
@@ -835,11 +852,14 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	}
 	tips := root.Bucket([]byte("refs"))
 	key := querySourceKey(s.queryMetadataBindingName(model.KindAnswer))
-	cursor := model.SHA(root.Get(key))
-	current := model.SHA(root.Get(sourceHeadKey))
+	cursor := bytes.Clone(root.Get(key))
+	beforeToken := bytes.Clone(querySourceToken(root))
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
-	initialize := cursor == "" && !bytes.HasPrefix(first, prefix)
+	initialize := len(cursor) == 0 && !bytes.HasPrefix(first, prefix)
+	markDirty := (intent.Source == nil || intent.Source.Revision == nil) && len(root.Get(sourceHeadKey)) > 0 && root.Get(sourceRebuildKey) == nil
+	var dirty *bolt.Bucket
+	rebuildDelta := root.Bucket(managedRebuildDeltaBucket)
 	updates := intent.Updates
 	if len(updates) > 1 && !slices.IsSortedFunc(updates, func(a, b gitcmd.RefUpdate) int { return bytes.Compare([]byte(a.Ref), []byte(b.Ref)) }) {
 		updates = slices.Clone(updates)
@@ -869,6 +889,22 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 		} else if err := tips.Put([]byte(update.Ref), []byte(update.New)); err != nil {
 			return err
 		}
+		if markDirty {
+			if dirty == nil {
+				dirty, err = root.CreateBucketIfNotExists(sourceDirtyBucket)
+				if err != nil {
+					return err
+				}
+			}
+			if err := dirty.Put([]byte(update.Ref), nil); err != nil {
+				return err
+			}
+		}
+		if rebuildDelta != nil {
+			if err := rebuildDelta.Put([]byte(update.Ref), nil); err != nil {
+				return err
+			}
+		}
 	}
 	for _, row := range intent.Rows {
 		if err := ctx.Err(); err != nil {
@@ -887,8 +923,8 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	if err := applySource(tx, intent.Source); err != nil {
 		return err
 	}
-	if initialize || cursor != "" && cursor == current {
-		if err := root.Put(key, root.Get(sourceHeadKey)); err != nil {
+	if initialize || len(cursor) > 0 && bytes.Equal(cursor, beforeToken) {
+		if err := root.Put(key, bytes.Clone(querySourceToken(root))); err != nil {
 			return err
 		}
 	}

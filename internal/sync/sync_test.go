@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
@@ -1541,6 +1542,7 @@ func TestSyncReconcileWorkersNeverWaitOutTheirOwnProcess(t *testing.T) {
 }
 
 func TestSyncCreatesAFreshCloneInOneManagedTransaction(t *testing.T) {
+	sequences := make(map[int]uint64)
 	revisions := make(map[int]string)
 	for _, notes := range []int{1, 40} {
 		bare := gittest.InitBare(t)
@@ -1557,10 +1559,34 @@ func TestSyncCreatesAFreshCloneInOneManagedTransaction(t *testing.T) {
 		if got, want := ccRefs(t, b.Git.Dir), ccRefs(t, bare); !maps.Equal(got, want) {
 			t.Fatalf("fresh clone of %d notes holds %v, want the remote's %v", notes, got, want)
 		}
+		if _, err := b.Repo.Tip(t.Context(), sourceindex.Ref); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("fresh clone sync built %s eagerly: %v", sourceindex.Ref, err)
+		}
+		db, err := bolt.Open(managed.Path(filepath.Join(b.Git.Dir, ".git")), 0o600, &bolt.Options{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seq uint64
+		if err := db.View(func(tx *bolt.Tx) error {
+			seq = tx.Bucket([]byte(managed.Format)).Sequence()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sequences[notes] = seq
+		if _, err := b.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		revisions[notes] = gittest.Git(t, b.Git.Dir, "rev-list", "--count", sourceindex.Ref)
 	}
+	if sequences[40] != sequences[1] {
+		t.Fatalf("fresh clone ran %d managed transactions for 40 notes and %d for 1, want one transaction however many it creates", sequences[40], sequences[1])
+	}
 	if revisions[40] != revisions[1] {
-		t.Fatalf("fresh clone wrote %s managed source revisions for 40 notes and %s for 1, want one transaction however many it creates", revisions[40], revisions[1])
+		t.Fatalf("fresh clone wrote %s managed source revisions for 40 notes and %s for 1, want one revision on first source use", revisions[40], revisions[1])
 	}
 }
 

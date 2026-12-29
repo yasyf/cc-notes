@@ -450,12 +450,18 @@ func TestAnswersStampOwedSurvivesKillBetweenCommitAndTouch(t *testing.T) {
 		s := initStore(t)
 		stamp := managed.AnswersStampPath(s.recordsCommonDir)
 		create(t, s, noteOps("seed source head"))
+		if _, err := s.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		path := managed.Path(s.recordsCommonDir)
 		behind, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		adopted := create(t, s, answerOps("adopted answer"))
+		if _, err := s.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		adoptedRef := refs.For(model.KindAnswer, adopted.EntityID())
 		if err := os.WriteFile(path, behind, 0o600); err != nil {
 			t.Fatal(err)
@@ -496,12 +502,18 @@ func TestAnswersStampOwedSurvivesKillBetweenCommitAndTouch(t *testing.T) {
 		s := initStore(t)
 		stamp := managed.AnswersStampPath(s.recordsCommonDir)
 		create(t, s, noteOps("seed source head"))
+		if _, err := s.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		path := managed.Path(s.recordsCommonDir)
 		behind, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		create(t, s, noteOps("adopted note only"))
+		if _, err := s.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(path, behind, 0o600); err != nil {
 			t.Fatal(err)
 		}

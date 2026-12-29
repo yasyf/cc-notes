@@ -464,3 +464,74 @@ func TestReindexSwapFoldsWritersIntoAMintedBuild(t *testing.T) {
 	}
 	requireManagedProjection(t, s, createdRef, later)
 }
+
+func TestDeferredSourceProjectionBuildsOnFirstSourceUse(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	note := create(t, s, noteOps("deferred note"))
+	create(t, s, answerOps("deferred answer"))
+	for _, ref := range []string{sourceindex.Ref, sourceindex.LiveRef} {
+		if _, err := s.Repo.Tip(ctx, ref); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("after Create %s err=%v; want ErrRefNotFound", ref, err)
+		}
+	}
+	status, hit, err := s.StatusMetadata(ctx, model.KindAnswer)
+	if err != nil || !hit || len(status.Records) != 1 {
+		t.Fatalf("StatusMetadata after Create = %d hit=%t err=%v", len(status.Records), hit, err)
+	}
+	if err := os.Remove(managed.Path(s.recordsCommonDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reindex(ctx); err != nil {
+		t.Fatalf("Reindex: %v", err)
+	}
+	for _, ref := range []string{sourceindex.Ref, sourceindex.LiveRef} {
+		if _, err := s.Repo.Tip(ctx, ref); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("after Reindex %s err=%v; want ErrRefNotFound", ref, err)
+		}
+	}
+	status, hit, err = s.StatusMetadata(ctx, model.KindAnswer)
+	if err != nil || !hit || len(status.Records) != 1 {
+		t.Fatalf("StatusMetadata after Reindex = %d hit=%t err=%v", len(status.Records), hit, err)
+	}
+	fetched, err := s.PrepareCreateExact(ctx, noteOps("fetched note"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishFetchedRefs(ctx, []gitcmd.RefUpdate{fetched.RefUpdate()}); err != nil {
+		t.Fatalf("PublishFetchedRefs: %v", err)
+	}
+	if _, err := s.Repo.Tip(ctx, sourceindex.Ref); !errors.Is(err, gitobj.ErrRefNotFound) {
+		t.Fatalf("after PublishFetchedRefs %s err=%v; want ErrRefNotFound", sourceindex.Ref, err)
+	}
+	head1, err := s.SourceHead(ctx)
+	if err != nil || head1.Token == "" {
+		t.Fatalf("first SourceHead = %+v err=%v", head1, err)
+	}
+	if tip, err := s.Repo.Tip(ctx, sourceindex.Ref); err != nil || tip != head1.Token {
+		t.Fatalf("source ref = %s err=%v; want %s", tip, err, head1.Token)
+	}
+	if tip, err := s.Repo.Tip(ctx, sourceindex.LiveRef); err != nil || tip != head1.RetentionRoot {
+		t.Fatalf("live ref = %s err=%v; want %s", tip, err, head1.RetentionRoot)
+	}
+	if _, found, err := s.SourceObject(ctx, head1.Token, "entity:note:"+string(fetched.Snapshot.EntityID())); err != nil || !found {
+		t.Fatalf("SourceObject fetched found=%t err=%v", found, err)
+	}
+	later := create(t, s, noteOps("after materialization"))
+	if tip, err := s.Repo.Tip(ctx, sourceindex.Ref); err != nil || tip != head1.Token {
+		t.Fatalf("write eagerly moved source ref = %s err=%v; want %s", tip, err, head1.Token)
+	}
+	head2, err := s.SourceHead(ctx)
+	if err != nil {
+		t.Fatalf("second SourceHead: %v", err)
+	}
+	if head2.Predecessor != head1.Token || head2.Height != head1.Height+1 {
+		t.Fatalf("second head = %+v; want successor of %+v", head2, head1)
+	}
+	if _, found, err := s.SourceObject(ctx, head2.Token, "entity:note:"+string(later.EntityID())); err != nil || !found {
+		t.Fatalf("SourceObject later found=%t err=%v", found, err)
+	}
+	if _, found, err := s.SourceObject(ctx, head2.Token, "entity:note:"+string(note.EntityID())); err != nil || !found {
+		t.Fatalf("SourceObject initial note found=%t err=%v", found, err)
+	}
+}
