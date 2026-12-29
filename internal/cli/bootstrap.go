@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
+	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/store"
 	ccsync "github.com/yasyf/cc-notes/internal/sync"
 	"github.com/yasyf/cc-notes/model"
@@ -210,7 +212,7 @@ func autoInstall(ctx context.Context, cmd *cobra.Command, s *store.Store) error 
 	if err != nil {
 		return err
 	}
-	report, err := installRecords(ctx, s, remote)
+	report, err := installRecords(ctx, s, remote, false)
 	switch {
 	case errors.Is(err, ccsync.ErrRemoteNotFound):
 		return nil
@@ -250,13 +252,18 @@ func autoInstall(ctx context.Context, cmd *cobra.Command, s *store.Store) error 
 // installRecords installs remote's records refspecs through the store's
 // records handle, then rechecks the binding, so config written into a
 // context bound meanwhile fails naming that config.
-func installRecords(ctx context.Context, s *store.Store, remote string) (ccsync.InstallReport, error) {
+func installRecords(ctx context.Context, s *store.Store, remote string, alwaysReconcile bool) (ccsync.InstallReport, error) {
 	report, err := ccsync.Install(ctx, s.RecordsGit, remote)
 	if err != nil {
 		return ccsync.InstallReport{}, err
 	}
 	if err := s.CheckRecords(); err != nil {
 		return ccsync.InstallReport{}, fmt.Errorf("installed refspecs in %s: %w", recordsConfig(s), err)
+	}
+	if alwaysReconcile || slices.Contains(report.Added, "remote."+remote+".push="+refs.PushRefspec) {
+		if err := s.ReconcileSeclusion(ctx); err != nil {
+			return ccsync.InstallReport{}, err
+		}
 	}
 	return report, nil
 }

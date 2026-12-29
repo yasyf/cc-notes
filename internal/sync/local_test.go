@@ -2,12 +2,20 @@ package sync_test
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/yasyf/cc-notes/internal/gittest"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/store"
 	ccsync "github.com/yasyf/cc-notes/internal/sync"
+	"github.com/yasyf/cc-notes/internal/visibility"
 	"github.com/yasyf/cc-notes/model"
 )
 
@@ -118,5 +126,302 @@ func TestPolicyReasons(t *testing.T) {
 		if got := policy.Reason(c.meta); got != c.want {
 			t.Errorf("%s: Reason = %q, want %q", c.name, got, c.want)
 		}
+	}
+
+	pubPolicy := store.DefaultLocalPolicy
+	pubPolicy.AnswerReason = store.PublicRemoteReason("origin")
+	answerCases := []struct {
+		name string
+		meta model.Meta
+		want string
+	}{
+		{"plain answer on public remote", model.Meta{Kind: model.KindAnswer}, "public remote origin"},
+		{"note unaffected by answer reason", model.Meta{Kind: model.KindNote}, ""},
+		{"synced answer overrides public remote", model.Meta{Kind: model.KindAnswer, Labels: []string{store.SyncedLabel}}, ""},
+		{"local answer beats public remote", model.Meta{Kind: model.KindAnswer, Labels: []string{store.LocalLabel}}, "label local"},
+		{"default label precedes answer reason", model.Meta{Kind: model.KindAnswer, Labels: []string{"lane-brief"}}, "label lane-brief"},
+	}
+	for _, c := range answerCases {
+		if got := pubPolicy.Reason(c.meta); got != c.want {
+			t.Errorf("%s: Reason = %q, want %q", c.name, got, c.want)
+		}
+	}
+
+	if store.NoticeableDefault(store.PublicRemoteReason("origin")) {
+		t.Error("NoticeableDefault(PublicRemoteReason) = true, want false")
+	}
+	if store.NoticeableDefault(store.UnknownRemoteReason("origin")) {
+		t.Error("NoticeableDefault(UnknownRemoteReason) = true, want false")
+	}
+	if !store.NoticeableDefault("label lane-brief") {
+		t.Error("NoticeableDefault(label lane-brief) = false, want true")
+	}
+	if remote, ok := store.RemoteAnswerName(store.PublicRemoteReason("origin")); !ok || remote != "origin" {
+		t.Errorf("RemoteAnswerName(public) = (%q, %v), want (origin, true)", remote, ok)
+	}
+	if remote, ok := store.RemoteAnswerName(store.UnknownRemoteReason("upstream")); !ok || remote != "upstream" {
+		t.Errorf("RemoteAnswerName(unknown) = (%q, %v), want (upstream, true)", remote, ok)
+	}
+}
+
+func createAnswer(t *testing.T, s *store.Store, title, body string, tags ...string) model.Answer {
+	t.Helper()
+	snap, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{Nonce: model.NewNonce(), Title: title, Body: body, Tags: tags}})
+	if err != nil {
+		t.Fatalf("create answer: %v", err)
+	}
+	return snap.(model.Answer)
+}
+
+func withFakeVisibilityAPI(t *testing.T, handler http.Handler) {
+	t.Helper()
+	t.Setenv("GH_TOKEN", "test-token")
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	prev := visibility.GitHubAPIBase
+	visibility.GitHubAPIBase = srv.URL
+	t.Cleanup(func() { visibility.GitHubAPIBase = prev })
+}
+
+func installSSHRedirect(t *testing.T, dir string, targets map[string]string) {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\ncmd=\"\"\nfor arg in \"$@\"; do cmd=\"$arg\"; done\ncase \"$cmd\" in\n")
+	for pattern, bare := range targets {
+		fmt.Fprintf(&b, "  *%q*) target=%q ;;\n", pattern, bare)
+	}
+	b.WriteString("  *) echo \"unmapped ssh command: $cmd\" >&2; exit 1 ;;\nesac\ncase \"$cmd\" in\n")
+	b.WriteString("  git-upload-pack*|*\"git upload-pack\"*) exec git upload-pack \"$target\" ;;\n")
+	b.WriteString("  git-receive-pack*|*\"git receive-pack\"*) exec git receive-pack \"$target\" ;;\n")
+	b.WriteString("  *) echo \"unexpected ssh command: $cmd\" >&2; exit 1 ;;\nesac\n")
+	script := filepath.Join(t.TempDir(), "ssh-redirect.sh")
+	if err := os.WriteFile(script, []byte(b.String()), 0o755); err != nil {
+		t.Fatalf("write ssh redirect: %v", err)
+	}
+	gittest.Git(t, dir, "config", "core.sshCommand", "'"+script+"'")
+}
+
+func cloneWithSSHRemote(t *testing.T, bare, remoteURL string) *store.Store {
+	t.Helper()
+	dir := t.TempDir()
+	gittest.Git(t, dir, "init", "-q", "-b", "main")
+	gittest.Git(t, dir, "remote", "add", "origin", remoteURL)
+	gittest.Git(t, dir, "config", "user.name", "Alice")
+	gittest.Git(t, dir, "config", "user.email", "alice@example.com")
+	installSSHRedirect(t, dir, map[string]string{remotePath(remoteURL): bare})
+	gittest.InitializeEmpty(t, dir)
+	gittest.Git(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("Open(%s): %v", dir, err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := ccsync.Install(t.Context(), s.RecordsGit, "origin"); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	return s
+}
+
+func remotePath(rawURL string) string {
+	_, rest, _ := strings.Cut(rawURL, ":")
+	return rest
+}
+
+func TestPublicRemoteKeepsAnswersLocal(t *testing.T) {
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/org/public-repo" {
+			_, _ = w.Write([]byte(`{"private":false,"visibility":"public"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/public-repo.git")
+
+	noteRef := refs.For(model.KindNote, createNote(t, s, "public note").ID)
+	taskRef := refs.For(model.KindTask, createTask(t, s, "public task", "main").ID)
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "Keep local?", "Yes").ID)
+	optedInRef := refs.For(model.KindAnswer, createAnswer(t, s, "Share this?", "Yes", store.SyncedLabel).ID)
+
+	gittest.Git(t, s.Git.Dir, "push", "-q", "origin")
+	if !remoteHas(t, bare, noteRef) || !remoteHas(t, bare, taskRef) || !remoteHas(t, bare, optedInRef) {
+		t.Fatalf("plain push missed note/task/synced answer")
+	}
+	if remoteHas(t, bare, answerRef) {
+		t.Fatalf("plain push published answer %s to public remote", answerRef)
+	}
+
+	report := sync(t, s)
+	if report.Withheld != 1 {
+		t.Errorf("Withheld = %d, want 1", report.Withheld)
+	}
+	if remoteHas(t, bare, answerRef) {
+		t.Fatalf("sync published answer %s to public remote", answerRef)
+	}
+
+	appendOps(t, s, answerRef, model.AddTag{Tag: store.SyncedLabel})
+	report = sync(t, s)
+	if report.Withheld != 0 || !remoteHas(t, bare, answerRef) {
+		t.Fatalf("synced opt-in failed: report=%+v remoteHas=%v", report, remoteHas(t, bare, answerRef))
+	}
+
+	appendOps(t, s, answerRef, model.RemoveTag{Tag: store.SyncedLabel}, model.SetBody{Body: "Updated already-published"})
+	report = sync(t, s)
+	if report.Withheld != 0 || report.Pushed != 1 {
+		t.Fatalf("already-published answer update: report=%+v, want Pushed=1 Withheld=0", report)
+	}
+}
+
+func TestPrivateRemoteSyncsAnswers(t *testing.T) {
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/org/private-repo" {
+			_, _ = w.Write([]byte(`{"private":true,"visibility":"private"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/private-repo.git")
+
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "Private decision?", "Yes").ID)
+	noteRef := refs.For(model.KindNote, createNote(t, s, "note").ID)
+
+	report := sync(t, s)
+	if report.Withheld != 0 || report.Pushed != 2 {
+		t.Fatalf("private sync report = %+v, want Pushed=2 Withheld=0", report)
+	}
+	if !remoteHas(t, bare, answerRef) || !remoteHas(t, bare, noteRef) {
+		t.Fatalf("private remote missing pushed refs: answer=%v note=%v", remoteHas(t, bare, answerRef), remoteHas(t, bare, noteRef))
+	}
+}
+
+func TestUnknownVisibilityFailsClosedAndUnsecludesWhenPrivate(t *testing.T) {
+	var confirmPrivate atomic.Bool
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/org/flaky-repo" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if !confirmPrivate.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"private":true,"visibility":"private"}`))
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/flaky-repo.git")
+
+	noteRef := refs.For(model.KindNote, createNote(t, s, "note").ID)
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "Offline answer?", "Yes").ID)
+
+	cachePath := filepath.Join(s.RecordsCommonDir(), visibility.CacheFile)
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("transient failure wrote cache file: stat=%v", err)
+	}
+
+	gittest.Git(t, s.Git.Dir, "push", "-q", "origin")
+	if !remoteHas(t, bare, noteRef) || remoteHas(t, bare, answerRef) {
+		t.Fatalf("plain push with unknown visibility: note=%v answer=%v, want true/false", remoteHas(t, bare, noteRef), remoteHas(t, bare, answerRef))
+	}
+
+	report := sync(t, s)
+	if report.Withheld != 1 || remoteHas(t, bare, answerRef) {
+		t.Fatalf("offline sync = %+v remoteHas=%v, want Withheld=1 remoteHas=false", report, remoteHas(t, bare, answerRef))
+	}
+	if _, err := os.Stat(cachePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("offline sync cached transient failure: stat=%v", err)
+	}
+
+	confirmPrivate.Store(true)
+	report = sync(t, s)
+	if report.Withheld != 0 || report.Pushed != 1 || !remoteHas(t, bare, answerRef) {
+		t.Fatalf("recovered private sync = %+v remoteHas=%v, want Pushed=1 Withheld=0 remoteHas=true", report, remoteHas(t, bare, answerRef))
+	}
+	secluded, err := s.Secluded()
+	if err != nil {
+		t.Fatalf("Secluded: %v", err)
+	}
+	if secluded[answerRef] {
+		t.Fatalf("answer %s remained secluded after remote confirmed private", answerRef)
+	}
+}
+
+func TestNonGitHubRemoteFailsClosedForAnswers(t *testing.T) {
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@gitlab.com:org/repo.git")
+
+	noteRef := refs.For(model.KindNote, createNote(t, s, "note").ID)
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "GitLab answer?", "Stay local").ID)
+
+	gittest.Git(t, s.Git.Dir, "push", "-q", "origin")
+	if !remoteHas(t, bare, noteRef) || remoteHas(t, bare, answerRef) {
+		t.Fatalf("plain push to non-GitHub remote: note=%v answer=%v, want true/false", remoteHas(t, bare, noteRef), remoteHas(t, bare, answerRef))
+	}
+	report := sync(t, s)
+	if report.Withheld != 1 || remoteHas(t, bare, answerRef) {
+		t.Fatalf("sync to non-GitHub remote: report=%+v remoteHas=%v, want Withheld=1 remoteHas=false", report, remoteHas(t, bare, answerRef))
+	}
+}
+
+func TestDualRemotePushesPrivateWithholdsPublic(t *testing.T) {
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/org/priv":
+			_, _ = w.Write([]byte(`{"private":true,"visibility":"private"}`))
+		case "/repos/org/pub":
+			_, _ = w.Write([]byte(`{"private":false,"visibility":"public"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	privBare := gittest.InitBare(t)
+	pubBare := gittest.InitBare(t)
+	dir := t.TempDir()
+	gittest.Git(t, dir, "init", "-q", "-b", "main")
+	gittest.Git(t, dir, "remote", "add", "origin", "git@github.com:org/priv.git")
+	gittest.Git(t, dir, "remote", "add", "mirror", "git@github.com:org/pub.git")
+	gittest.Git(t, dir, "config", "user.name", "Alice")
+	gittest.Git(t, dir, "config", "user.email", "alice@example.com")
+	installSSHRedirect(t, dir, map[string]string{
+		"org/priv.git": privBare,
+		"org/pub.git":  pubBare,
+	})
+	gittest.InitializeEmpty(t, dir)
+	gittest.Git(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
+	s, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := ccsync.Install(t.Context(), s.RecordsGit, "origin"); err != nil {
+		t.Fatalf("Install origin: %v", err)
+	}
+	if _, err := ccsync.Install(t.Context(), s.RecordsGit, "mirror"); err != nil {
+		t.Fatalf("Install mirror: %v", err)
+	}
+
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "Private only?", "Yes").ID)
+
+	gittest.Git(t, dir, "push", "-q", "mirror")
+	if remoteHas(t, pubBare, answerRef) {
+		t.Fatalf("plain git push mirror published answer %s", answerRef)
+	}
+
+	privReport, err := ccsync.Sync(t.Context(), s, "origin", false)
+	if err != nil {
+		t.Fatalf("Sync origin: %v", err)
+	}
+	if privReport.Pushed != 1 || privReport.Withheld != 0 || !remoteHas(t, privBare, answerRef) {
+		t.Fatalf("Sync origin = %+v remoteHas=%v, want Pushed=1 Withheld=0 remoteHas=true", privReport, remoteHas(t, privBare, answerRef))
+	}
+
+	pubReport, err := ccsync.Sync(t.Context(), s, "mirror", false)
+	if err != nil {
+		t.Fatalf("Sync mirror: %v", err)
+	}
+	if pubReport.Pushed != 0 || pubReport.Withheld != 1 || remoteHas(t, pubBare, answerRef) {
+		t.Fatalf("Sync mirror = %+v remoteHas=%v, want Pushed=0 Withheld=1 remoteHas=false", pubReport, remoteHas(t, pubBare, answerRef))
 	}
 }

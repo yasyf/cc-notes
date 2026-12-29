@@ -32,7 +32,7 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := c.s.LocalPolicy(ctx)
+	checker, err := c.s.NewLocalChecker(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +40,7 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err != nil {
 		return nil, err
 	}
-	published, err := c.publishedRefs(ctx)
+	published, publishedByRemote, err := c.publishedRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -55,8 +55,13 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 			return nil, err
 		}
 		meta := snap.Meta()
-		reason := policy.Reason(meta)
-		if published[ref] && store.Defaulted(reason) {
+		reason, err := checker.RepoReason(ctx, meta, func(remote string) (bool, error) {
+			return publishedByRemote[remote][ref], nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if _, remoteAnswer := store.RemoteAnswerName(reason); !remoteAnswer && store.Defaulted(reason) && published[ref] {
 			continue
 		}
 		if reason != "" {
@@ -76,18 +81,23 @@ type WithheldEntity struct {
 	Reason string
 }
 
-func (c *Client) publishedRefs(ctx context.Context) (map[string]bool, error) {
+func (c *Client) publishedRefs(ctx context.Context) (anyPublished map[string]bool, byRemote map[string]map[string]bool, err error) {
 	tracked, err := c.s.RecordsGit.Refs(ctx, "refs/cc-notes-sync/")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	published := map[string]bool{}
+	anyPublished = map[string]bool{}
+	byRemote = map[string]map[string]bool{}
 	for name := range tracked {
-		if _, canonical, err := refs.ParseTracking(name); err == nil {
-			published[canonical] = true
+		if remote, canonical, err := refs.ParseTracking(name); err == nil {
+			anyPublished[canonical] = true
+			if byRemote[remote] == nil {
+				byRemote[remote] = map[string]bool{}
+			}
+			byRemote[remote][canonical] = true
 		}
 	}
-	return published, nil
+	return anyPublished, byRemote, nil
 }
 
 func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]WithheldEntity, error) {
@@ -99,7 +109,11 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 	if err != nil {
 		return nil, err
 	}
-	published, err := c.publishedRefs(ctx)
+	policy, err := c.s.LocalPolicy(ctx)
+	if err != nil {
+		return nil, err
+	}
+	published, _, err := c.publishedRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -108,11 +122,12 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 		if !secluded[ref] || published[ref] {
 			continue
 		}
-		reason, err := c.s.LocalReason(ctx, ref)
+		snap, err := c.s.Load(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
-		if !store.Defaulted(reason) {
+		reason := policy.Reason(snap.Meta())
+		if !store.NoticeableDefault(reason) {
 			continue
 		}
 		parsed, err := refs.Parse(ref)

@@ -13,10 +13,11 @@ func newLocalCmd() *cobra.Command {
 		Use:   "local",
 		Short: "Keep entities on this clone: never synced, never pushed by a plain git push",
 		Long: "An entity is local when it carries the local label, or when it lacks the synced label and\n" +
-			"carries a cc-notes.localLabel label (default lane-brief, raw-capture) or an attachment over\n" +
+			"carries a cc-notes.localLabel label (default lane-brief, raw-capture), an attachment over\n" +
 			"cc-notes.localAttachBytes (default 10 MiB) or matching a cc-notes.localAttachGlob (default\n" +
-			"*.log, *.out, *.jsonl). Sync withholds local entities and their attachment content, and every\n" +
-			"write keeps a negative push refspec for each one in .git/cc-notes/local-push.config.",
+			"*.log, *.out, *.jsonl), or is an answer on a public or unknown-visibility remote. Sync\n" +
+			"withholds local entities and their attachment content, and every write keeps a negative\n" +
+			"push refspec for each one in .git/cc-notes/local-push.config.",
 		Args: noUnknownSubcommand,
 		RunE: runHelp,
 	}

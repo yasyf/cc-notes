@@ -63,7 +63,7 @@ func newInitCmd() *cobra.Command {
 			if err := s.Reindex(ctx); err != nil {
 				return err
 			}
-			if _, err := installRecords(ctx, s, remote); err != nil {
+			if _, err := installRecords(ctx, s, remote, true); err != nil {
 				return err
 			}
 			root, err := s.Git.Root(ctx)
