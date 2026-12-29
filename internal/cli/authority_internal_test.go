@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/gittest"
 	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/store"
+	"github.com/yasyf/cc-notes/model"
 )
 
 func openColdAuthorityStore(t *testing.T) (*store.Store, string) {
@@ -22,6 +24,9 @@ func openColdAuthorityStore(t *testing.T) (*store.Store, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	if err := os.Remove(managed.Path(s.RecordsCommonDir())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
 	if s.AuthorityExists() {
 		t.Fatal("fresh repo already has managed authority")
 	}
@@ -32,13 +37,19 @@ func openColdAuthorityStore(t *testing.T) (*store.Store, string) {
 	return s, logPath
 }
 
-func TestEnsureAuthorityConcurrentCallersPreserveImportLog(t *testing.T) {
+func TestEnsureAuthorityConcurrentCallersWaitAcrossImportLogAndRebuildLocks(t *testing.T) {
 	s, logPath := openColdAuthorityStore(t)
 	held, locked, err := tryLockImportLog(logPath)
 	if err != nil || !locked {
 		t.Fatalf("tryLockImportLog = (%v, %v, %v)", held, locked, err)
 	}
-	const wantLog = "fatal: real importer failure\n"
+	rebuild, err := managed.TryLockRebuild(s.RecordsCommonDir())
+	if err != nil || rebuild == nil {
+		_ = held.Close()
+		t.Fatalf("TryLockRebuild = (%v, %v)", rebuild, err)
+	}
+	defer func() { _ = rebuild.Close() }()
+	const wantLog = "importing records\n"
 	if _, err := held.WriteString(wantLog); err != nil {
 		t.Fatal(err)
 	}
@@ -49,10 +60,19 @@ func TestEnsureAuthorityConcurrentCallersPreserveImportLog(t *testing.T) {
 	for range 2 {
 		go func() { results <- ensureAuthority(t.Context(), s, io.Discard) }()
 	}
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-results:
+		t.Fatalf("waiter returned while import log lock was held: %v", err)
+	default:
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(120 * time.Millisecond)
 	select {
 	case err := <-results:
-		t.Fatalf("waiter returned while importer log lock was held: %v", err)
+		t.Fatalf("waiter returned while rebuild lock remained held: %v", err)
 	default:
 	}
 	data, err := os.ReadFile(logPath)
@@ -60,23 +80,69 @@ func TestEnsureAuthorityConcurrentCallersPreserveImportLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(data) != wantLog {
-		t.Fatalf("concurrent callers modified import log: %q; want %q", data, wantLog)
+		t.Fatalf("concurrent callers modified import log during rebuild: %q; want %q", data, wantLog)
 	}
-	if err := held.Close(); err != nil {
+	if err := managed.Initialize(t.Context(), s.RecordsCommonDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := rebuild.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		err := <-results
-		if err == nil || !strings.Contains(err.Error(), "fatal: real importer failure") {
-			t.Fatalf("waiter error = %v; want real importer failure", err)
+		if err := <-results; err != nil {
+			t.Fatalf("waiter after rebuild release: %v", err)
 		}
 	}
-	after, err := os.ReadFile(logPath)
+}
+
+func TestEnsureAuthoritySpawnPathBuildsAuthority(t *testing.T) {
+	dir := gittest.InitRepo(t)
+	s, err := store.OpenContext(t.Context(), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(after) != wantLog {
-		t.Fatalf("import log after release = %q; want %q", after, wantLog)
+	t.Cleanup(func() { _ = s.Close() })
+	if _, err := s.Create(t.Context(), []model.Op{model.CreateAnswer{
+		Nonce: model.NewNonce(),
+		Title: "spawned import proof",
+		Body:  "body",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(managed.Path(s.RecordsCommonDir())); err != nil {
+		t.Fatal(err)
+	}
+	if s.AuthorityExists() {
+		t.Fatal("authority still exists after removal")
+	}
+	home := t.TempDir()
+	type runResult struct {
+		out string
+		err error
+	}
+	results := make(chan runResult, 2)
+	for i := range 2 {
+		go func(idx int) {
+			cmd := exec.CommandContext(t.Context(), TestBinary, "note", "add", "spawned write "+string(rune('A'+idx)), "--repo", dir)
+			cmd.Env = append(os.Environ(), "CC_NOTES_HOME="+home)
+			out, err := cmd.CombinedOutput()
+			results <- runResult{out: string(out), err: err}
+		}(i)
+	}
+	for range 2 {
+		res := <-results
+		if res.err != nil {
+			t.Fatalf("concurrent cold note add failed: %v\n%s", res.err, res.out)
+		}
+	}
+	if !s.AuthorityExists() {
+		t.Fatal("authority was not created by spawned importer")
+	}
+	cmd := exec.CommandContext(t.Context(), TestBinary, "answer", "list", "--repo", dir)
+	cmd.Env = append(os.Environ(), "CC_NOTES_HOME="+home)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "spawned import proof") {
+		t.Fatalf("answer list after spawn = %v\n%s", err, out)
 	}
 }
 

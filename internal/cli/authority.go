@@ -59,10 +59,7 @@ func ensureAuthority(ctx context.Context, s *store.Store, progress io.Writer) er
 			if err != nil {
 				return err
 			}
-			if s.AuthorityExists() {
-				return nil
-			}
-			return readImportLogError(logPath, nil)
+			continue
 		}
 		if s.AuthorityExists() {
 			return log.Close()
@@ -148,6 +145,8 @@ func startAuthorityImporter(ctx context.Context, s *store.Store, log *os.File, l
 	if _, err := log.Seek(0, io.SeekStart); err != nil {
 		return errors.Join(fmt.Errorf("import managed authority: %w", err), log.Close())
 	}
+	// Hooks kill their command at a deadline, so an import in the command's own
+	// session would never finish in a repository large enough to outlast it.
 	//nolint:gosec,noctx // G204: re-executes this binary; the import outlives ctx by design.
 	importer := exec.Command(exe, "reindex", "--if-missing", "--repo="+s.Git.Dir)
 	importer.Env = withoutEnv(os.Environ(), managed.LockWaitEnv)
@@ -182,14 +181,7 @@ func startAuthorityImporter(ctx context.Context, s *store.Store, log *os.File, l
 
 func readImportLogError(logPath string, cause error) error {
 	output, _ := os.ReadFile(logPath) //nolint:gosec // G304: The log path is a fixed child of the records common directory.
-	text := strings.TrimSpace(string(output))
-	if cause != nil {
-		return fmt.Errorf("import managed authority: %w: %s", cause, text)
-	}
-	if text != "" {
-		return fmt.Errorf("import managed authority: %s", text)
-	}
-	return errors.New("import managed authority: importer exited without creating authority")
+	return fmt.Errorf("import managed authority: %w: %s", cause, strings.TrimSpace(string(output)))
 }
 
 func writeImportProgress(progress io.Writer, started time.Time) error {
