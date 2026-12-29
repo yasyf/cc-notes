@@ -501,13 +501,13 @@ func TestManagedAuthorityBatchCASAndAuxiliaryRef(t *testing.T) {
 	}
 }
 
-func TestManagedLargeBatchPublishAndRowlessRecovery(t *testing.T) {
+func TestManagedLargeBatchPublishAndPendingRecovery(t *testing.T) {
 	s := initStore(t)
 	sig, _, err := s.signature(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	const count = managedPendingInlineRowLimit + 6
+	const count = bulkRefTipsThreshold + 6
 	updates := make([]gitcmd.RefUpdate, 0, count)
 	for i := range count {
 		ops := []model.Op{model.CreateAnswer{Nonce: model.NewNonce(), Title: fmt.Sprintf("bulk %d", i), Body: "body"}}
@@ -534,12 +534,17 @@ func TestManagedLargeBatchPublishAndRowlessRecovery(t *testing.T) {
 		}
 		crashUpdates = append(crashUpdates, gitcmd.RefUpdate{Ref: refs.For(model.KindAnswer, model.EntityID(sha)), New: sha})
 	}
+	crashRows, err := s.managedRows(t.Context(), crashUpdates, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.RecordsGit.UpdateRefs(t.Context(), crashUpdates); err != nil {
 		t.Fatal(err)
 	}
 	pendingData, err := json.Marshal(&managedIntent{
 		Updates: crashUpdates,
 		Before:  []model.SHA{"", ""},
+		Rows:    crashRows,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -563,7 +568,7 @@ func TestManagedLargeBatchPublishAndRowlessRecovery(t *testing.T) {
 	}
 	status, hit, err = s.StatusMetadata(t.Context(), model.KindAnswer)
 	if err != nil || !hit || len(status.Records) != count+2 {
-		t.Fatalf("after rowless crash recovery: hit=%v records=%d err=%v, want %d", hit, len(status.Records), err, count+2)
+		t.Fatalf("after crash recovery: hit=%v records=%d err=%v, want %d", hit, len(status.Records), err, count+2)
 	}
 	db, err = s.openManaged(true)
 	if err != nil {
@@ -576,7 +581,7 @@ func TestManagedLargeBatchPublishAndRowlessRecovery(t *testing.T) {
 			return err
 		}
 		if root.Get(managedPendingKey) != nil {
-			t.Fatal("pending key remained after rowless recovery")
+			t.Fatal("pending key remained after recovery")
 		}
 		return nil
 	}); err != nil {

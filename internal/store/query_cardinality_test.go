@@ -50,7 +50,10 @@ func TestQueryMetadataCardinalityLifecycle(t *testing.T) {
 			if err := replaceQueryMetadata(t.Context(), tx, row); err != nil {
 				return err
 			}
-			return deleteQueryMetadataTip(queryMetadataBinding(tx, "binding"), queryMetadata{StatusRecord: StatusRecord{ID: "absent", Kind: model.KindDoc}})
+			return applyQueryMetadataTipBatch(queryMetadataBinding(tx, "binding"), queryMetadataKindTipBatch{
+				kind:    model.KindDoc,
+				changes: []queryMetadataTipMutation{{id: "absent", delete: true}},
+			})
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -198,12 +201,21 @@ func TestQueryMetadataCardinalityRejectsImpossibleCounts(t *testing.T) {
 				}
 				switch mode {
 				case "delete underflow":
-					return deleteQueryMetadataTip(queryMetadataBinding(tx, "binding"), row)
+					return applyQueryMetadataTipBatch(queryMetadataBinding(tx, "binding"), queryMetadataKindTipBatch{
+						kind:    row.Kind,
+						changes: []queryMetadataTipMutation{{id: row.ID, delete: true}},
+					})
 				case "replace zero":
-					return putQueryMetadataTip(queryMetadataBinding(tx, "binding"), row)
+					return applyQueryMetadataTipBatch(queryMetadataBinding(tx, "binding"), queryMetadataKindTipBatch{
+						kind:    row.Kind,
+						changes: []queryMetadataTipMutation{{id: row.ID, value: encodeQueryMetadataTip(row)}},
+					})
 				case "insert overflow":
 					row.ID = "new"
-					return putQueryMetadataTip(queryMetadataBinding(tx, "binding"), row)
+					return applyQueryMetadataTipBatch(queryMetadataBinding(tx, "binding"), queryMetadataKindTipBatch{
+						kind:    row.Kind,
+						changes: []queryMetadataTipMutation{{id: row.ID, value: encodeQueryMetadataTip(row)}},
+					})
 				default:
 					_, err := diffQueryMetadata(t.Context(), tx, "binding", model.KindDoc, map[model.EntityID]model.SHA{"id": "tip"})
 					return err

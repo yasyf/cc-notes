@@ -51,6 +51,7 @@ func (s *Store) importSourceMetadata(ctx context.Context, publications *foldPubl
 	result.head = snapshot.source[sourceindex.Ref]
 	result.catalog = snapshot.source[sourceindex.CatalogRef]
 	result.live = snapshot.source[sourceindex.LiveRef]
+	modernHead := result.head
 	legacyHead := snapshot.source[sourceindex.LegacyRef]
 	if result.head != "" {
 		queue = append(queue, result.head)
@@ -195,6 +196,12 @@ func (s *Store) importSourceMetadata(ctx context.Context, publications *foldPubl
 		result.revisions[token] = revision
 		if revision.Predecessor != "" {
 			queue = append(queue, revision.Predecessor)
+		}
+	}
+	if modernHead != "" && result.live != "" {
+		revision, found := result.revisions[modernHead]
+		if !found || revision.RetentionRoot != result.live {
+			return nil, fmt.Errorf("reserved live source ref differs from its owned v2 head: %s", sourceindex.LiveRef)
 		}
 	}
 	return result, nil

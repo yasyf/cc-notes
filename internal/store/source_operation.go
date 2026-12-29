@@ -25,6 +25,8 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
+const maxSourceOperationRetries = 16
+
 var errSourceNeedsCatchUp = errors.New("source projection needs catch-up")
 
 // CommitSourceOperation checks stable identity before the source fence under the publication lease.
@@ -33,7 +35,7 @@ func (s *Store) CommitSourceOperation(ctx context.Context, request sourceindex.C
 	if err != nil {
 		return operation, err
 	}
-	for {
+	for range maxSourceOperationRetries {
 		var preparation *managedPreparation
 		var preparationErr error
 		if _, found, readErr := s.ReadOperation(ctx, request.OperationID); readErr != nil {
@@ -158,6 +160,7 @@ func (s *Store) CommitSourceOperation(ctx context.Context, request sourceindex.C
 			return operation, err
 		}
 	}
+	return operation, fmt.Errorf("commit source operation %s: %w", request.OperationID, errSourceNeedsCatchUp)
 }
 
 // SettleSourceOperation atomically replaces one proof and releases only its exact pin.

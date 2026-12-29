@@ -13,7 +13,6 @@ import (
 	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/sourcegraph"
-	"github.com/yasyf/cc-notes/internal/sourceindex"
 	"github.com/yasyf/cc-notes/internal/sourceview"
 	"github.com/yasyf/cc-notes/model"
 )
@@ -26,17 +25,8 @@ const (
 	answerSourceStale
 )
 
-var querySourceDeferred = []byte("deferred")
-
 func querySourceKey(binding string) []byte {
 	return []byte("query-source/" + binding)
-}
-
-func querySourceToken(root *bolt.Bucket) []byte {
-	if head := root.Get(sourceHeadKey); len(head) > 0 {
-		return head
-	}
-	return querySourceDeferred
 }
 
 func (q queryMetadataSource) answerSourceState(tx *bolt.Tx) (answerSourceState, error) {
@@ -47,8 +37,8 @@ func (q queryMetadataSource) answerSourceState(tx *bolt.Tx) (answerSourceState, 
 	if err != nil {
 		return answerSourceSynced, err
 	}
-	token := root.Get(querySourceKey(q.binding))
-	if len(token) == 0 {
+	token := model.SHA(root.Get(querySourceKey(q.binding)))
+	if token == "" {
 		prefix := []byte(refs.Root(model.KindAnswer))
 		first, _ := root.Bucket([]byte("refs")).Cursor().Seek(prefix)
 		if !bytes.HasPrefix(first, prefix) {
@@ -56,14 +46,11 @@ func (q queryMetadataSource) answerSourceState(tx *bolt.Tx) (answerSourceState, 
 		}
 		return answerSourceMissingBinding, nil
 	}
-	if len(root.Get(sourceHeadKey)) == 0 {
-		return answerSourceSynced, nil
-	}
-	after, err := sourceRevisionRaw(tx, "")
+	after, err := sourceRevision(tx, "")
 	if err != nil {
 		return answerSourceSynced, err
 	}
-	if bytes.Equal(token, []byte(after.Token)) {
+	if token == after.Token {
 		return answerSourceSynced, nil
 	}
 	return answerSourceStale, nil
@@ -107,18 +94,14 @@ func (q queryMetadataSource) synchronizeSource(ctx context.Context, tx *bolt.Tx)
 		return err
 	}
 	key := querySourceKey(q.binding)
-	raw := root.Get(key)
-	token := model.SHA(raw)
+	token := model.SHA(root.Get(key))
 	after, err := sourceRevision(tx, "")
 	if err != nil || token == "" || token == after.Token {
 		return err
 	}
-	var before sourceindex.Revision
-	if !bytes.Equal(raw, querySourceDeferred) {
-		before, err = sourceRevision(tx, token)
-		if err != nil {
-			return err
-		}
+	before, err := sourceRevision(tx, token)
+	if err != nil {
+		return err
 	}
 	batch := make(queryGenerationBatch)
 	var updates []gitcmd.RefUpdate

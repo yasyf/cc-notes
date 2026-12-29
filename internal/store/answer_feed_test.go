@@ -590,7 +590,7 @@ func TestAnswerFeedOldWriterGapAndEpochRotation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		sourceHead = bytes.Clone(querySourceToken(root))
+		sourceHead = bytes.Clone(root.Get(sourceHeadKey))
 		querySource = bytes.Clone(root.Get(querySourceKey(q.binding)))
 		gen, err := readQueryGeneration(queryGenerationBinding(tx, q.binding), queryCurrentRoot)
 		if err != nil {

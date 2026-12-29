@@ -19,6 +19,7 @@ import (
 	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/sourceindex"
 	"github.com/yasyf/cc-notes/model"
 )
 
@@ -30,16 +31,25 @@ var (
 
 type answersStampHookKey struct{}
 
+// RefFoldError reports that one ref in a batch failed to fold or validate
+// against its ref identity before any ref moved.
+type RefFoldError struct {
+	Ref string
+	Err error
+}
+
+func (e *RefFoldError) Error() string { return e.Err.Error() }
+func (e *RefFoldError) Unwrap() error { return e.Err }
+
 const (
-	readChainsBatch              = 256
-	managedPendingInlineRowLimit = 64
-	bulkRefTipsThreshold         = 4
+	readChainsBatch      = 256
+	bulkRefTipsThreshold = 4
 )
 
 type managedIntent struct {
 	Updates  []gitcmd.RefUpdate `json:"updates"`
 	Before   []model.SHA        `json:"before"`
-	Rows     []queryMetadata    `json:"rows,omitempty"`
+	Rows     []queryMetadata    `json:"rows"`
 	Source   *sourcePublication `json:"source,omitempty"`
 	Imported string             `json:"imported,omitempty"`
 }
@@ -371,16 +381,29 @@ func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, sna
 				}
 				chains, err := reader.Repo.ReadChains(wctx, tips)
 				if err != nil {
-					return err
+					if wctx.Err() != nil {
+						return wctx.Err()
+					}
+					if checkErr := reader.CheckRecords(); checkErr != nil {
+						return checkErr
+					}
+					for _, idx := range chunk {
+						row, rowErr := s.projectManagedRow(wctx, reader, jobs[idx], cached, publications)
+						if rowErr != nil {
+							return rowErr
+						}
+						rows[idx] = row
+					}
+					continue
 				}
 				for i, idx := range chunk {
 					job := jobs[idx]
 					snapshot, err := fold.Fold(chains[i])
 					if err != nil {
-						return fmt.Errorf("load at %s: %w", job.update.New, err)
+						return &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("load at %s: %w", job.update.New, err)}
 					}
 					if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
-						return fmt.Errorf("managed projection differs from %s", job.update.Ref)
+						return &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("managed projection differs from %s", job.update.Ref)}
 					}
 					if work, ok := wctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
 						work.Add(1)
@@ -431,11 +454,14 @@ func (s *Store) projectManagedRow(ctx context.Context, reader *Store, job manage
 		var err error
 		snapshot, publication, err = reader.loadAt(ctx, job.update.Ref, job.update.New)
 		if err != nil {
-			return queryMetadata{}, err
+			if ctx.Err() != nil || errors.Is(err, ErrBindingChanged) {
+				return queryMetadata{}, err
+			}
+			return queryMetadata{}, &RefFoldError{Ref: job.update.Ref, Err: err}
 		}
 	}
 	if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
-		return queryMetadata{}, fmt.Errorf("managed projection differs from %s", job.update.Ref)
+		return queryMetadata{}, &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("managed projection differs from %s", job.update.Ref)}
 	}
 	if work, ok := ctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
 		work.Add(1)
@@ -463,7 +489,7 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 		return err
 	}
 	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) {
-		intent, err := s.buildDeferredManagedIntent(db, updates, rows)
+		intent, err := s.buildDeferredManagedIntent(ctx, db, updates, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -486,7 +512,7 @@ func (s *Store) PublishFetchedRefs(ctx context.Context, updates []gitcmd.RefUpda
 	if err != nil {
 		return err
 	}
-	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(db, updates, rows) })
+	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(ctx, db, updates, rows) })
 	if err == nil || Published(err) {
 		publications.flush()
 	}
@@ -501,10 +527,11 @@ func (s *Store) publishManaged(ctx context.Context, updates []gitcmd.RefUpdate, 
 	if err != nil {
 		return err
 	}
-	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(db, updates, rows) })
+	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(ctx, db, updates, rows) })
 }
 
-func (s *Store) buildDeferredManagedIntent(db *bolt.DB, updates []gitcmd.RefUpdate, rows []queryMetadata) (*managedIntent, error) {
+func (s *Store) buildDeferredManagedIntent(ctx context.Context, db *bolt.DB, updates []gitcmd.RefUpdate, rows []queryMetadata) (*managedIntent, error) {
+	var needHead bool
 	if err := db.View(func(tx *bolt.Tx) error {
 		if err := s.validateManagedQueryGenerations(tx, updates); err != nil {
 			return err
@@ -513,7 +540,11 @@ func (s *Store) buildDeferredManagedIntent(db *bolt.DB, updates []gitcmd.RefUpda
 		if err != nil {
 			return err
 		}
-		if len(root.Get(sourceHeadKey)) > 0 && root.Get(sourceRebuildKey) == nil {
+		if len(root.Get(sourceHeadKey)) == 0 {
+			needHead = true
+			return nil
+		}
+		if root.Get(sourceRebuildKey) == nil {
 			_, err = sourceRevision(tx, "")
 			return err
 		}
@@ -521,7 +552,26 @@ func (s *Store) buildDeferredManagedIntent(db *bolt.DB, updates []gitcmd.RefUpda
 	}); err != nil {
 		return nil, err
 	}
-	return &managedIntent{Updates: updates, Rows: rows}, nil
+	if !needHead {
+		return &managedIntent{Updates: updates, Rows: rows}, nil
+	}
+	placeholder, err := s.writeDeferredSourceRevision(ctx, sourceindex.Revision{}, nil, true)
+	if err != nil {
+		return nil, err
+	}
+	actualHead, err := s.sourceRefTip(ctx, sourceindex.Ref)
+	if err != nil {
+		return nil, err
+	}
+	derived, err := s.reconcileLiveSourceUpdate(ctx, []gitcmd.RefUpdate{{Ref: sourceindex.Ref, Old: actualHead, New: placeholder.Token}}, "")
+	if err != nil {
+		return nil, err
+	}
+	return &managedIntent{
+		Updates: slices.Concat(updates, derived),
+		Rows:    rows,
+		Source:  &sourcePublication{Revision: &placeholder},
+	}, nil
 }
 
 func (s *Store) buildManagedIntent(ctx context.Context, db *bolt.DB, updates []gitcmd.RefUpdate, preparation *managedPreparation) (*managedIntent, error) {
@@ -668,6 +718,10 @@ func (s *Store) bulkRefTips(ctx context.Context, names []string) (map[string]mod
 	return s.Repo.ListPrefixes(ctx, prefixes...)
 }
 
+// restoreTrailing re-points each of names a git command deleted, or rewound to
+// an ancestor of its authority tip, back at that tip under lock, so the
+// records refs again hold every entry the authority published; it returns how
+// many it restored.
 func (s *Store) restoreTrailing(ctx context.Context, lock *os.File, db *bolt.DB, names []string) (int, error) {
 	authoritative := make(map[string]model.SHA, len(names))
 	var check []string
@@ -834,12 +888,7 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 			}
 			intent.Before[i] = tip
 		}
-		knownRows := intent.Rows
-		persisted := *intent
-		if len(persisted.Rows) > managedPendingInlineRowLimit {
-			persisted.Rows = nil
-		}
-		data, err := json.Marshal(&persisted)
+		data, err := json.Marshal(intent)
 		if err != nil {
 			return err
 		}
@@ -855,7 +904,7 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 		publishedUpdates = intent.Updates
 		publishErr := s.RecordsGit.Holding(lock).UpdateRefs(ctx, intent.Updates)
 		published = publishErr == nil
-		recoverErr := s.recoverManagedWithRows(context.WithoutCancel(ctx), db, knownRows)
+		recoverErr := s.recoverManaged(context.WithoutCancel(ctx), db)
 		if published {
 			return errors.Join(recoverErr, s.CheckRecords())
 		}
@@ -864,11 +913,7 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 }
 
 func (s *Store) recoverManaged(ctx context.Context, db *bolt.DB) error {
-	return s.recoverManagedWithRows(ctx, db, nil)
-}
-
-func (s *Store) recoverManagedWithRows(ctx context.Context, db *bolt.DB, knownRows []queryMetadata) error {
-	owed, err := s.recoverPendingWithRows(ctx, db, knownRows)
+	owed, err := s.recoverPending(ctx, db)
 	if err != nil || !owed {
 		return err
 	}
@@ -876,10 +921,6 @@ func (s *Store) recoverManagedWithRows(ctx context.Context, db *bolt.DB, knownRo
 }
 
 func (s *Store) recoverPending(ctx context.Context, db *bolt.DB) (bool, error) {
-	return s.recoverPendingWithRows(ctx, db, nil)
-}
-
-func (s *Store) recoverPendingWithRows(ctx context.Context, db *bolt.DB, knownRows []queryMetadata) (bool, error) {
 	var data []byte
 	var owed bool
 	if err := db.View(func(tx *bolt.Tx) error {
@@ -919,17 +960,6 @@ func (s *Store) recoverPendingWithRows(ctx context.Context, db *bolt.DB, knownRo
 	}
 	if !applied && !unchanged {
 		return false, fmt.Errorf("pending refs differ from managed transaction: %w", managed.ErrReindex)
-	}
-	if applied && len(intent.Rows) == 0 {
-		if len(knownRows) > 0 {
-			intent.Rows = knownRows
-		} else {
-			rows, err := s.managedRows(ctx, intent.Updates, nil, nil)
-			if err != nil {
-				return false, err
-			}
-			intent.Rows = rows
-		}
 	}
 	touch := applied && updatesContainAnswer(intent.Updates)
 	if err := db.Update(func(tx *bolt.Tx) error {
@@ -996,7 +1026,7 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	tips := root.Bucket([]byte("refs"))
 	key := querySourceKey(s.queryMetadataBindingName(model.KindAnswer))
 	cursor := bytes.Clone(root.Get(key))
-	beforeToken := bytes.Clone(querySourceToken(root))
+	beforeToken := bytes.Clone(root.Get(sourceHeadKey))
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
 	initialize := len(cursor) == 0 && !bytes.HasPrefix(first, prefix)
@@ -1067,7 +1097,7 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 		return err
 	}
 	if initialize || len(cursor) > 0 && bytes.Equal(cursor, beforeToken) {
-		if err := root.Put(key, bytes.Clone(querySourceToken(root))); err != nil {
+		if err := root.Put(key, bytes.Clone(root.Get(sourceHeadKey))); err != nil {
 			return err
 		}
 	}

@@ -181,16 +181,20 @@ func (s *Store) ensureSourceProjection(ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				dirtyBucket := root.Bucket(sourceDirtyBucket)
-				tips = make(map[string]model.SHA)
-				return dirtyBucket.ForEach(func(key, _ []byte) error {
-					ref := string(key)
-					dirty = append(dirty, ref)
-					tips[ref] = model.SHA(refsBucket.Get(key))
-					return nil
-				})
+				if !previous.ProjectionAvailable {
+					rebuild = true
+				} else {
+					dirtyBucket := root.Bucket(sourceDirtyBucket)
+					tips = make(map[string]model.SHA)
+					return dirtyBucket.ForEach(func(key, _ []byte) error {
+						ref := string(key)
+						dirty = append(dirty, ref)
+						tips[ref] = model.SHA(refsBucket.Get(key))
+						return nil
+					})
+				}
 			}
-			if head != "" {
+			if head != "" && previous.Token == "" {
 				previous, err = sourceRevisionRaw(tx, head)
 				if err != nil {
 					return err
@@ -278,7 +282,7 @@ func (s *Store) describeDirtySourceRefs(ctx context.Context, previous sourceinde
 		var publication *cachePublication
 		var err error
 		if root.SHA == "" {
-			var rooted rootedSnapshot
+			var rooted RootedSnapshot
 			rooted, publication, err = s.loadRootedAt(ctx, ref, tip)
 			if err != nil {
 				return nil, nil, err
@@ -376,6 +380,33 @@ func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, prev
 		return nil, err
 	}
 	return &managedIntent{Updates: updates, Source: &sourcePublication{Revision: &next}}, nil
+}
+
+func (s *Store) writeDeferredSourceRevision(ctx context.Context, previous sourceindex.Revision, jumps []model.SHA, hold bool) (sourceindex.Revision, error) {
+	next := sourceindex.Revision{
+		Predecessor:      previous.Token,
+		Height:           previous.Height + 1,
+		EntityGeneration: previous.EntityGeneration,
+		AncestorJumps:    jumps,
+	}
+	if previous.Token != "" {
+		next.EntityGeneration++
+	}
+	err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+		if hold {
+			objects.HoldPacks()
+		}
+		var err error
+		next.Token, err = writeSourceRevision(objects, next)
+		if err != nil {
+			return err
+		}
+		if hold {
+			return objects.KeepOnly(next.Token)
+		}
+		return nil
+	})
+	return next, err
 }
 
 func (s *Store) reconcileLiveSourceUpdate(ctx context.Context, derived []gitcmd.RefUpdate, retentionRoot model.SHA) ([]gitcmd.RefUpdate, error) {

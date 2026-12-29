@@ -91,20 +91,6 @@ func applyQueryMetadataTipBatch(binding *bolt.Bucket, batch queryMetadataKindTip
 	return nil
 }
 
-func putQueryMetadataTip(binding *bolt.Bucket, row queryMetadata) error {
-	return applyQueryMetadataTipBatch(binding, queryMetadataKindTipBatch{
-		kind:    row.Kind,
-		changes: []queryMetadataTipMutation{{id: row.ID, value: encodeQueryMetadataTip(row)}},
-	})
-}
-
-func deleteQueryMetadataTip(binding *bolt.Bucket, row queryMetadata) error {
-	return applyQueryMetadataTipBatch(binding, queryMetadataKindTipBatch{
-		kind:    row.Kind,
-		changes: []queryMetadataTipMutation{{id: row.ID, delete: true}},
-	})
-}
-
 func queryMetadataKindTips(tx *bolt.Tx, binding string, kind model.Kind) *bolt.Bucket {
 	bucket := queryMetadataBinding(tx, binding)
 	if bucket == nil {

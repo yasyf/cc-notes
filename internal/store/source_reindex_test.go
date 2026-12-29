@@ -468,13 +468,25 @@ func TestReindexSwapFoldsWritersIntoAMintedBuild(t *testing.T) {
 func TestDeferredSourceProjectionBuildsOnFirstSourceUse(t *testing.T) {
 	s := initStore(t)
 	ctx := t.Context()
+	assertPlaceholder := func(stage string) model.SHA {
+		t.Helper()
+		tip, err := s.Repo.Tip(ctx, sourceindex.Ref)
+		if err != nil {
+			t.Fatalf("%s %s err=%v", stage, sourceindex.Ref, err)
+		}
+		if _, err := s.Repo.Tip(ctx, sourceindex.LiveRef); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("%s %s err=%v; want ErrRefNotFound", stage, sourceindex.LiveRef, err)
+		}
+		rev, err := s.ResolveRevision(ctx, tip)
+		if err != nil || rev.ProjectionAvailable || rev.EntityRoot != "" || rev.RetentionRoot != "" {
+			t.Fatalf("%s placeholder revision = %+v err=%v", stage, rev, err)
+		}
+		return tip
+	}
+
 	note := create(t, s, noteOps("deferred note"))
 	create(t, s, answerOps("deferred answer"))
-	for _, ref := range []string{sourceindex.Ref, sourceindex.LiveRef} {
-		if _, err := s.Repo.Tip(ctx, ref); !errors.Is(err, gitobj.ErrRefNotFound) {
-			t.Fatalf("after Create %s err=%v; want ErrRefNotFound", ref, err)
-		}
-	}
+	placeholder1 := assertPlaceholder("after Create")
 	status, hit, err := s.StatusMetadata(ctx, model.KindAnswer)
 	if err != nil || !hit || len(status.Records) != 1 {
 		t.Fatalf("StatusMetadata after Create = %d hit=%t err=%v", len(status.Records), hit, err)
@@ -485,10 +497,8 @@ func TestDeferredSourceProjectionBuildsOnFirstSourceUse(t *testing.T) {
 	if err := s.Reindex(ctx); err != nil {
 		t.Fatalf("Reindex: %v", err)
 	}
-	for _, ref := range []string{sourceindex.Ref, sourceindex.LiveRef} {
-		if _, err := s.Repo.Tip(ctx, ref); !errors.Is(err, gitobj.ErrRefNotFound) {
-			t.Fatalf("after Reindex %s err=%v; want ErrRefNotFound", ref, err)
-		}
+	if tip := assertPlaceholder("after Reindex"); tip != placeholder1 {
+		t.Fatalf("Reindex replaced clean placeholder %s with %s", placeholder1, tip)
 	}
 	status, hit, err = s.StatusMetadata(ctx, model.KindAnswer)
 	if err != nil || !hit || len(status.Records) != 1 {
@@ -501,11 +511,11 @@ func TestDeferredSourceProjectionBuildsOnFirstSourceUse(t *testing.T) {
 	if err := s.PublishFetchedRefs(ctx, []gitcmd.RefUpdate{fetched.RefUpdate()}); err != nil {
 		t.Fatalf("PublishFetchedRefs: %v", err)
 	}
-	if _, err := s.Repo.Tip(ctx, sourceindex.Ref); !errors.Is(err, gitobj.ErrRefNotFound) {
-		t.Fatalf("after PublishFetchedRefs %s err=%v; want ErrRefNotFound", sourceindex.Ref, err)
+	if tip := assertPlaceholder("after PublishFetchedRefs"); tip != placeholder1 {
+		t.Fatalf("PublishFetchedRefs moved placeholder %s to %s", placeholder1, tip)
 	}
 	head1, err := s.SourceHead(ctx)
-	if err != nil || head1.Token == "" {
+	if err != nil || head1.Token == "" || !head1.ProjectionAvailable {
 		t.Fatalf("first SourceHead = %+v err=%v", head1, err)
 	}
 	if tip, err := s.Repo.Tip(ctx, sourceindex.Ref); err != nil || tip != head1.Token {
@@ -533,5 +543,61 @@ func TestDeferredSourceProjectionBuildsOnFirstSourceUse(t *testing.T) {
 	}
 	if _, found, err := s.SourceObject(ctx, head2.Token, "entity:note:"+string(note.EntityID())); err != nil || !found {
 		t.Fatalf("SourceObject initial note found=%t err=%v", found, err)
+	}
+}
+
+func TestDeferredSourceProjectionDeletesAfterMaterialization(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	softDeleted := create(t, s, noteOps("tombstone target"))
+	hardDeleted := create(t, s, noteOps("hard delete target"))
+	kept := create(t, s, noteOps("kept note"))
+
+	head1, err := s.SourceHead(ctx)
+	if err != nil {
+		t.Fatalf("initial SourceHead: %v", err)
+	}
+	softKey := "entity:note:" + string(softDeleted.EntityID())
+	hardKey := "entity:note:" + string(hardDeleted.EntityID())
+	keptKey := "entity:note:" + string(kept.EntityID())
+	for _, key := range []string{softKey, hardKey, keptKey} {
+		if _, found, err := s.SourceObject(ctx, head1.Token, key); err != nil || !found {
+			t.Fatalf("initial SourceObject %s found=%t err=%v", key, found, err)
+		}
+	}
+
+	softRef := refs.For(model.KindNote, softDeleted.EntityID())
+	if _, err := s.Append(ctx, softRef, []model.Op{model.DeleteNote{}}); err != nil {
+		t.Fatalf("soft delete: %v", err)
+	}
+	hardRef := refs.For(model.KindNote, hardDeleted.EntityID())
+	if err := s.PublishRefs(ctx, []gitcmd.RefUpdate{{Ref: hardRef, Old: hardDeleted.Meta().Head, New: ""}}); err != nil {
+		t.Fatalf("hard delete: %v", err)
+	}
+	if tip, err := s.Repo.Tip(ctx, sourceindex.Ref); err != nil || tip != head1.Token {
+		t.Fatalf("deletes eagerly moved source ref = %s err=%v; want %s", tip, err, head1.Token)
+	}
+
+	head2, err := s.SourceHead(ctx)
+	if err != nil {
+		t.Fatalf("post-delete SourceHead: %v", err)
+	}
+	if head2.Predecessor != head1.Token || head2.Height != head1.Height+1 {
+		t.Fatalf("post-delete head = %+v; want successor of %+v", head2, head1)
+	}
+	if entity, found, err := s.SourceEntityAt(ctx, head2.Token, softRef); err != nil || !found || !entity.Deleted {
+		t.Fatalf("soft-deleted SourceEntityAt = %+v found=%t err=%v", entity, found, err)
+	}
+	if _, found, err := s.SourceObject(ctx, head2.Token, softKey); err != nil || found {
+		t.Fatalf("soft-deleted SourceObject found=%t err=%v; want false", found, err)
+	}
+	if _, found, err := s.SourceEntityAt(ctx, head2.Token, hardRef); err != nil || found {
+		t.Fatalf("hard-deleted SourceEntityAt found=%t err=%v; want false", found, err)
+	}
+	if _, found, err := s.SourceObject(ctx, head2.Token, hardKey); err != nil || found {
+		t.Fatalf("hard-deleted SourceObject found=%t err=%v; want false", found, err)
+	}
+	if _, found, err := s.SourceObject(ctx, head2.Token, keptKey); err != nil || !found {
+		t.Fatalf("kept SourceObject found=%t err=%v; want true", found, err)
 	}
 }

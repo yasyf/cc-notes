@@ -82,8 +82,12 @@ func sourceNeedsProjection(tx *bolt.Tx) (bool, error) {
 	if len(root.Get(sourceHeadKey)) == 0 || root.Get(sourceRebuildKey) != nil {
 		return true, nil
 	}
-	if _, err := sourceRevision(tx, ""); err != nil {
+	revision, err := sourceRevision(tx, "")
+	if err != nil {
 		return false, err
+	}
+	if !revision.ProjectionAvailable {
+		return true, nil
 	}
 	if dirty := root.Bucket(sourceDirtyBucket); dirty != nil {
 		first, _ := dirty.Cursor().First()
@@ -154,7 +158,11 @@ func applySource(tx *bolt.Tx, publication *sourcePublication) error {
 		if err := root.Put(sourceHeadKey, []byte(publication.Revision.Token)); err != nil {
 			return err
 		}
-		if err := root.Delete(sourceRebuildKey); err != nil {
+		if publication.Revision.ProjectionAvailable {
+			if err := root.Delete(sourceRebuildKey); err != nil {
+				return err
+			}
+		} else if err := root.Put(sourceRebuildKey, []byte("1")); err != nil {
 			return err
 		}
 		if root.Bucket(sourceDirtyBucket) != nil {

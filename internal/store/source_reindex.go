@@ -148,7 +148,10 @@ func (s *Store) snapshotReindex(ctx context.Context) (snapshot reindexSnapshot, 
 	if err != nil {
 		return snapshot, false, err
 	}
-	snapshot.authoritySeq, snapshot.hasAuthority, snapshot.matchesAuthority, snapshot.settledActive = s.prepareReindexLiveState(snapshot.entities)
+	snapshot.authoritySeq, snapshot.hasAuthority, snapshot.matchesAuthority, snapshot.settledActive, err = s.prepareReindexLiveState(snapshot.entities)
+	if err != nil {
+		return snapshot, false, err
+	}
 	return snapshot, false, nil
 }
 
@@ -235,15 +238,35 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 		return err
 	}
 	current := imported.revisions[imported.head]
+	oldHead := snapshot.source[sourceindex.Ref]
 	keepHead := false
-	needRebuild := false
-	if current.Token != "" {
-		same, err := sourceImportsSame(ctx, s, current, tips)
+	reusePlaceholder := false
+	if current.Token != "" && !imported.legacy[current.Token] {
+		if current.ProjectionAvailable && current.RenderPolicy == sourceview.RenderPolicy {
+			same, err := sourceImportsSame(ctx, s, current, tips)
+			if err != nil {
+				return err
+			}
+			keepHead = same
+		} else if !current.ProjectionAvailable && current.EntityRoot == "" && current.RetentionRoot == "" && oldHead == current.Token && imported.live == "" {
+			reusePlaceholder = true
+		}
+	}
+	if !keepHead && !reusePlaceholder {
+		var jumps []model.SHA
+		if current.Token != "" {
+			if err := db.View(func(tx *bolt.Tx) error {
+				var err error
+				jumps, err = sourceJumps(tx, current)
+				return err
+			}); err != nil {
+				return err
+			}
+		}
+		current, err = s.writeDeferredSourceRevision(ctx, current, jumps, false)
 		if err != nil {
 			return err
 		}
-		keepHead = same && !imported.legacy[current.Token] && current.ProjectionAvailable && current.RenderPolicy == sourceview.RenderPolicy
-		needRebuild = !keepHead
 	}
 	rows := make([]queryMetadata, 0, len(updates))
 	missing := make([]gitcmd.RefUpdate, 0, len(updates))
@@ -271,7 +294,6 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.CatalogRef, Old: imported.catalog, New: catalog})
 		}
 	}
-	oldHead := snapshot.source[sourceindex.Ref]
 	base, err := json.Marshal(reindexBase{
 		SourceHead:       oldHead,
 		AuthoritySeq:     snapshot.authoritySeq,
@@ -281,32 +303,21 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 	if err != nil {
 		return err
 	}
-	if keepHead {
-		if oldHead != current.Token {
-			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.Ref, Old: oldHead, New: current.Token})
-		}
-		if imported.live != current.RetentionRoot {
-			sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: imported.live, New: current.RetentionRoot})
-		}
+	if oldHead != current.Token {
+		sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.Ref, Old: oldHead, New: current.Token})
 	}
-	var sourcePub *sourcePublication
-	if current.Token != "" {
-		sourcePub = &sourcePublication{Revision: &current}
+	if imported.live != current.RetentionRoot {
+		sourceUpdates = append(sourceUpdates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: imported.live, New: current.RetentionRoot})
 	}
 	if err := db.Update(func(tx *bolt.Tx) error {
-		if err := s.applyManaged(ctx, tx, managedIntent{Updates: updates, Rows: rows, Source: sourcePub}); err != nil {
+		if err := s.applyManaged(ctx, tx, managedIntent{Updates: updates, Rows: rows, Source: &sourcePublication{Revision: &current}}); err != nil {
 			return err
 		}
 		root, err := managedRoot(tx)
 		if err != nil {
 			return err
 		}
-		if needRebuild {
-			if err := root.Put(sourceRebuildKey, []byte("1")); err != nil {
-				return err
-			}
-		}
-		if err := root.Put(querySourceKey(s.queryMetadataBindingName(model.KindAnswer)), bytes.Clone(querySourceToken(root))); err != nil {
+		if err := root.Put(querySourceKey(s.queryMetadataBindingName(model.KindAnswer)), []byte(current.Token)); err != nil {
 			return err
 		}
 		if err := root.Put(managedReindexBase, base); err != nil {

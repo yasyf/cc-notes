@@ -348,10 +348,10 @@ func TestQueryGenerationBatchWritesBucketsInKeyOrder(t *testing.T) {
 			switch i % 3 {
 			case 0:
 				row := projectQueryMetadata("binding", "tip", model.Answer{
-					ID:     id,
-					Title:  fmt.Sprintf("answer %d alpha beta", i),
-					Body:   fmt.Sprintf("body gamma %d", i),
-					Tags:   []string{"zebra", "alpha"},
+					ID:      id,
+					Title:   fmt.Sprintf("answer %d alpha beta", i),
+					Body:    fmt.Sprintf("body gamma %d", i),
+					Tags:    []string{"zebra", "alpha"},
 					Anchors: []model.Anchor{{Kind: "branch", Value: "main"}},
 				})
 				if err := batch.replaceMetadata(tx, row); err != nil {

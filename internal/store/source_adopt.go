@@ -121,6 +121,25 @@ func (s *Store) prepareSourceAdoption(ctx context.Context, db *bolt.DB, head mod
 	}); err != nil {
 		return nil, err
 	}
+	if len(adoption.updates) > 0 {
+		if err := db.View(func(tx *bolt.Tx) error {
+			root, err := managedRoot(tx)
+			if err != nil {
+				return err
+			}
+			refsBucket := root.Bucket([]byte("refs"))
+			kept := adoption.updates[:0]
+			for _, u := range adoption.updates {
+				if model.SHA(refsBucket.Get([]byte(u.Ref))) != u.New {
+					kept = append(kept, u)
+				}
+			}
+			adoption.updates = kept
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
 	var err error
 	if adoption.rows, err = s.managedRows(ctx, adoption.updates, nil, nil); err != nil {
 		return nil, err
