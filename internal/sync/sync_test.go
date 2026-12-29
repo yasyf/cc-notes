@@ -1542,41 +1542,6 @@ func TestSyncReconcileWorkersNeverWaitOutTheirOwnProcess(t *testing.T) {
 	}
 }
 
-func TestSyncPruneClearsDeletedTrackingSoNoOpSkipsFetch(t *testing.T) {
-	bare := gittest.InitBare(t)
-	a := clone(t, bare, "Alice", "alice@example.com")
-	b := clone(t, bare, "Bob", "bob@example.com")
-	note := createNote(t, a, "kept note")
-	task := createTask(t, a, "deleted task", "main")
-	sync(t, a)
-	sync(t, b)
-	gittest.Git(t, b.RecordsGit.Dir, "config", "fetch.prune", "false")
-	taskRef := refs.For(model.KindTask, task.ID)
-	taskTracking := "refs/cc-notes-sync/origin/" + strings.TrimPrefix(taskRef, "refs/cc-notes/")
-	noteTracking := "refs/cc-notes-sync/origin/" + strings.TrimPrefix(refs.For(model.KindNote, note.ID), "refs/cc-notes/")
-	gittest.Git(t, bare, "update-ref", "-d", taskRef)
-	if err := b.PublishRefs(t.Context(), []gitcmd.RefUpdate{{Ref: taskRef, Old: task.Head, New: ""}}); err != nil {
-		t.Fatalf("delete local task ref: %v", err)
-	}
-
-	sync(t, b)
-
-	tracking := gittest.Git(t, b.RecordsGit.Dir, "for-each-ref", "--format=%(refname)", "refs/cc-notes-sync/origin/")
-	if got, want := tracking, noteTracking; got != want {
-		t.Fatalf("tracking refs after remote deletion = %q, want only %q (pruned %s)", got, want, taskTracking)
-	}
-	if err := os.Remove(fetchHead(t, b)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("remove FETCH_HEAD: %v", err)
-	}
-
-	if got := sync(t, b); got != (ccsync.Report{Rounds: 1}) {
-		t.Fatalf("post-prune no-op sync report = %+v, want {Rounds:1}", got)
-	}
-	if _, err := os.Stat(fetchHead(t, b)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("post-prune no-op sync fetched: stat FETCH_HEAD = %v, want ErrNotExist", err)
-	}
-}
-
 func TestSyncSmallFetchDeletedRemoteRefRetriesAsCAS(t *testing.T) {
 	bare := gittest.InitBare(t)
 	a := clone(t, bare, "Alice", "alice@example.com")

@@ -31,16 +31,6 @@ var (
 
 type answersStampHookKey struct{}
 
-// RefFoldError reports that one ref in a batch failed to fold or validate
-// against its ref identity before any ref moved.
-type RefFoldError struct {
-	Ref string
-	Err error
-}
-
-func (e *RefFoldError) Error() string { return e.Err.Error() }
-func (e *RefFoldError) Unwrap() error { return e.Err }
-
 const (
 	readChainsBatch      = 256
 	bulkRefTipsThreshold = 4
@@ -400,10 +390,10 @@ func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, sna
 					job := jobs[idx]
 					snapshot, err := fold.Fold(chains[i])
 					if err != nil {
-						return &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("load at %s: %w", job.update.New, err)}
+						return fmt.Errorf("load at %s: %w", job.update.New, err)
 					}
 					if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
-						return &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("managed projection differs from %s", job.update.Ref)}
+						return fmt.Errorf("managed projection differs from %s", job.update.Ref)
 					}
 					if work, ok := wctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
 						work.Add(1)
@@ -454,14 +444,11 @@ func (s *Store) projectManagedRow(ctx context.Context, reader *Store, job manage
 		var err error
 		snapshot, publication, err = reader.loadAt(ctx, job.update.Ref, job.update.New)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, ErrBindingChanged) {
-				return queryMetadata{}, err
-			}
-			return queryMetadata{}, &RefFoldError{Ref: job.update.Ref, Err: err}
+			return queryMetadata{}, err
 		}
 	}
 	if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
-		return queryMetadata{}, &RefFoldError{Ref: job.update.Ref, Err: fmt.Errorf("managed projection differs from %s", job.update.Ref)}
+		return queryMetadata{}, fmt.Errorf("managed projection differs from %s", job.update.Ref)
 	}
 	if work, ok := ctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
 		work.Add(1)

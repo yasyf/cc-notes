@@ -46,7 +46,7 @@ func TestReconcileNamesEveryRefAMovedBindingHid(t *testing.T) {
 	gittest.Git(t, thin, "config", "cc-notes.storage", store.Binding{CommonDir: other, Device: device, Inode: inode}.String())
 
 	e := &engine{store: s, remote: "origin"}
-	err = e.reconcile(ctx, scope, nil)
+	err = e.reconcile(ctx, scope)
 	if !errors.Is(err, store.ErrBindingChanged) {
 		t.Fatalf("reconcile = %v, want ErrBindingChanged", err)
 	}
