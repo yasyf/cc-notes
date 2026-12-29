@@ -746,7 +746,7 @@ def pick_prompt_answer(evt: BaseHookEvent, text: str, fresh: list[dict[str, Any]
     },
 )
 def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
-    if not (owner := owner_prompt_for_event(evt)):
+    if not (owner := owner_prompt_for_event(evt, capture=False)):
         return
     if repeats_recent_prompts(evt, owner.query):
         return
@@ -814,7 +814,7 @@ def stage_prompt_answers(evt: UserPromptSubmitEvent) -> None:
     },
 )
 def float_prompt_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
-    if not owner_prompt_for_event(evt):
+    if not owner_prompt_for_event(evt, capture=False):
         return None
     with evt.ctx.s[PromptAnswerPicks].mutate() as state:
         staged, state.lines = state.lines, {}

@@ -666,6 +666,7 @@ def owner_prompt_for_event(
     *,
     first: bool | None = None,
     read_transcript: bool = True,
+    capture: bool = True,
 ) -> OwnerPrompt | None:
     raw = evt.user_prompt or ""
     has_root = evt.ctx.root_transcript is not None
@@ -680,7 +681,8 @@ def owner_prompt_for_event(
             is_first = evt.ctx.window_start == 0 and first_idx is None
     else:
         is_first = bool(first)
-    if not (origin := owner_prompt_origin(source, first=is_first, has_root=has_root, harness=evt.harness_origin)):
+    classify = owner_prompt_origin if capture else prompt_origin
+    if not (origin := classify(source, first=is_first, has_root=has_root, harness=evt.harness_origin)) or origin not in OWNER_PROMPT_ORIGINS:
         return None
     if origin == "slack_dm":
         return OwnerPrompt(origin, text, text) if (text := _slack_dm_text(raw)) else None
