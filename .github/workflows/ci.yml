@@ -242,7 +242,7 @@ jobs:
               continue
             fi
             case "$f" in
-              plugin/capt-hook/*|plugin/skills/*|docs/*|helper-app/*|.claude/*|.github/formula/*|.github/scripts/*) ;;
+              plugin/capt-hook/*|plugin/pi/*|plugin/skills/*|package.json|docs/*|helper-app/*|.claude/*|.github/formula/*|.github/scripts/*) ;;
               .github/workflows/guides.yml|.github/workflows/macos.yml|.github/workflows/autobump.yml|.github/workflows/release-hourly.yml|.github/workflows/release-tag.yml|.github/workflows/release.yml) ;;
               */*) go=true ;;
               *.md) ;;
@@ -312,10 +312,11 @@ jobs:
               echo "rel=true"
               echo "deps=true"
               echo "hooks=true"
+              echo "pi=true"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          go=false web=false store=false rel=false deps=false hooks=false
+          go=false web=false store=false rel=false deps=false hooks=false pi=false
           files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
           while IFS= read -r f; do
             if [ -z "$f" ]; then
@@ -323,9 +324,9 @@ jobs:
             fi
             case "$f" in
               .github/workflows/ci.yml|.github/actions/*)
-                go=true web=true store=true rel=true deps=true hooks=true
+                go=true web=true store=true rel=true deps=true hooks=true pi=true
                 ;;
-              plugin/capt-hook/*|plugin/skills/*|docs/*|helper-app/*|.claude/*|.github/formula/*|.github/scripts/*) ;;
+              plugin/capt-hook/*|plugin/pi/*|plugin/skills/*|package.json|docs/*|helper-app/*|.claude/*|.github/formula/*|.github/scripts/*) ;;
               .github/workflows/guides.yml|.github/workflows/macos.yml|.github/workflows/autobump.yml|.github/workflows/release-hourly.yml|.github/workflows/release-tag.yml|.github/workflows/release.yml) ;;
               */*) go=true ;;
               *.md) ;;
@@ -346,6 +347,9 @@ jobs:
             case "$f" in
               plugin/capt-hook/*) hooks=true ;;
             esac
+            case "$f" in
+              plugin/pi/*|package.json) pi=true ;;
+            esac
           done <<< "$files"
           {
             echo "go=$go"
@@ -354,10 +358,11 @@ jobs:
             echo "rel=$rel"
             echo "deps=$deps"
             echo "hooks=$hooks"
+            echo "pi=$pi"
           } >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/setup
-        if: ${{ steps.scope.outputs.go == 'true' || steps.scope.outputs.deps == 'true' || steps.scope.outputs.rel == 'true' || steps.scope.outputs.store == 'true' || steps.scope.outputs.hooks == 'true' }}
+        if: ${{ steps.scope.outputs.go == 'true' || steps.scope.outputs.deps == 'true' || steps.scope.outputs.rel == 'true' || steps.scope.outputs.store == 'true' || steps.scope.outputs.hooks == 'true' || steps.scope.outputs.pi == 'true' }}
 
       - name: golangci-lint
         if: ${{ !cancelled() && steps.scope.outputs.go == 'true' }}
@@ -406,7 +411,7 @@ jobs:
           CCN_ANSWER_V8_WRITER="$RUNNER_TEMP/ccn-answer-v8-writer.test" ./scripts/test.sh -race -count=1 -v -run '^TestIndexedAnswerMatchesPriorV8Writer$' ./internal/store
 
       - uses: actions/setup-node@v6
-        if: ${{ !cancelled() && (steps.scope.outputs.go == 'true' || steps.scope.outputs.web == 'true') }}
+        if: ${{ !cancelled() && (steps.scope.outputs.go == 'true' || steps.scope.outputs.web == 'true' || steps.scope.outputs.pi == 'true') }}
         with:
           node-version: "22"
           cache: npm
@@ -454,10 +459,11 @@ jobs:
           python-version: "3.13"
 
       - name: Build cc-notes binary onto PATH
-        if: ${{ !cancelled() && (steps.scope.outputs.hooks == 'true' || steps.scope.outputs.go == 'true') }}
+        if: ${{ !cancelled() && (steps.scope.outputs.hooks == 'true' || steps.scope.outputs.go == 'true' || steps.scope.outputs.pi == 'true') }}
         run: |
           mkdir -p "$HOME/.local/bin"
           go build -o "$HOME/.local/bin/cc-notes" ./cmd/cc-notes
+          ln -sf cc-notes "$HOME/.local/bin/ccn"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Cache NLP resources
@@ -482,6 +488,13 @@ jobs:
       - name: pack unit tests
         if: ${{ !cancelled() && (steps.scope.outputs.hooks == 'true' || steps.scope.outputs.go == 'true') }}
         run: uv run plugin/capt-hook/hooks/tests/test_cc_notes.py
+
+      - name: Pi extension typecheck and test
+        if: ${{ !cancelled() && (steps.scope.outputs.pi == 'true' || steps.scope.outputs.go == 'true') }}
+        run: |
+          npm install --no-package-lock --no-audit --no-fund --ignore-scripts
+          ./node_modules/.bin/tsc --noEmit --strict --target es2022 --module esnext --moduleResolution bundler --allowImportingTsExtensions --skipLibCheck --types node plugin/pi/*.ts
+          node --test plugin/pi/*.test.ts
 
   # A new advisory can turn main red with no code change.
   vuln:

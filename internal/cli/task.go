@@ -368,7 +368,21 @@ func newTaskReadyCmd() *cobra.Command {
 }
 
 func newTaskShowCmd() *cobra.Command {
-	return taskSpec.showVerb("Show one task", showTask)
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "show ID...",
+		Short: "Show one or more tasks",
+		Args:  minArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, c, err := openStoreClient(cmd)
+			if err != nil {
+				return err
+			}
+			return showTasks(cmd, s, c, args, jsonOut)
+		},
+	}
+	bindJSON(cmd.Flags(), &jsonOut)
+	return cmd
 }
 
 func newTaskStartCmd() *cobra.Command {

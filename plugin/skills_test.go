@@ -127,7 +127,7 @@ func countLines(t *testing.T, path string) int {
 }
 
 func TestPackageLineBudget(t *testing.T) {
-	const maxLines = 6099
+	const maxLines = 6149
 	total := countLines(t, filepath.Join("..", "package.json"))
 	if err := filepath.WalkDir("skills", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -141,7 +141,18 @@ func TestPackageLineBudget(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	piEntries, err := os.ReadDir("pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range piEntries {
+		name := d.Name()
+		if d.IsDir() || !strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".test.ts") {
+			continue
+		}
+		total += countLines(t, filepath.Join("pi", name))
+	}
 	if total > maxLines {
-		t.Errorf("pi package and skills = %d lines, want <= %d", total, maxLines)
+		t.Errorf("pi package, skills, and extensions = %d lines, want <= %d", total, maxLines)
 	}
 }

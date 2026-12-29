@@ -933,14 +933,14 @@ $ cc-notes task backlog
 5d3e9c1	open	P2	-	Rotate signing keys quarterly
 ```
 
-### `cc-notes task show ID`
+### `cc-notes task show ID...`
 
 MCP: — (CLI-only)
 
-Show one task: a fixed-order header block (id, branch, title, type, status, priority, assignee,
-labels, blocked_by, blocks, parent, created, updated, started, closed), the description after a
-blank line, each comment as a `-- <author> <rfc3339>` block, then the list of commits that
-implemented it.
+Show one or more tasks: a fixed-order header block (id, branch, title, type, status, priority,
+assignee, labels, blocked_by, blocks, parent, created, updated, started, closed), the description
+after a blank line, each comment as a `-- <author> <rfc3339>` block, then linked commits. With
+multiple IDs, `--json` emits an array; one ID keeps the single-object shape.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
