@@ -11955,6 +11955,193 @@ def test_pi_native_compaction_resume_and_stop(monkeypatch, tmp_path) -> None:
         check("pi agent_before_settle: allows stop when recurring session_crons active", allowed is None, repr(allowed))
 
 
+def test_pi_rpc_and_extension_prompts_float_durable_answers(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    prompt = "Never merge without asking me; which codename should the release use on the small linux runners?"
+    branch_row = durable_answer("brn0001aaaa", title="Which codename should the release use?", body="Use PURPLE-OTTER-4417.")
+    matched_row = durable_answer("mtc0001aaaa", title="Release runner tier?", body="Stay on small linux runners.")
+    staged_row = durable_answer("stg0001aaaa", title="Deploy gate?", body="Never deploy on Friday.")
+    git_stub = stub_git(
+        {
+            ("rev-parse", "--abbrev-ref", "HEAD"): "proof-branch\n",
+            ("symbolic-ref", "--short", "refs/remotes/origin/HEAD"): "origin/main\n",
+        }
+    )
+
+    for source in ("rpc", "extension"):
+        monkeypatch.setattr(common, "state_root", lambda _s=source: tmp_path / f"state-{_s}")
+        overrides = reqenv.RequestOverrides(
+            env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": f"pi-sess-{source}-float", "PI_PROJECT_DIR": str(tmp_path)},
+            cwd=str(tmp_path),
+            client_ppid=0,
+            session_id="",
+        )
+        with reqenv.use_request(overrides):
+            sdir = tmp_path / f"float-{source}"
+            evt = _pi_event(
+                "input",
+                {"text": prompt, "source": source},
+                session_dir=sdir,
+                cwd=tmp_path,
+            )
+
+            def fake_cli(args, _matched=matched_row, _branch=branch_row, **_kwargs):
+                if args[:3] == ["cc-notes", "answer", "match"]:
+                    return json.dumps([_matched])
+                if args[:3] == ["cc-notes", "answer", "list"] and "--branch" in args:
+                    return json.dumps([_branch])
+                return "[]"
+
+            monkeypatch.setattr(evt.ctx, "call_cli", fake_cli)
+            monkeypatch.setattr(evt.ctx, "git", git_stub)
+            monkeypatch.setattr(evt.ctx, "decide", stub_decide({"answer": label("mtc0001aaaa")}))
+            res = float_session_answers(evt)
+            msg = res.message or "" if res else ""
+            check(
+                f"pi {source} input: float_session_answers floats matched and branch durable answers",
+                res is not None and res.action is Action.warn and "mtc0001" in msg and "brn0001" in msg and "PURPLE-OTTER-4417" in msg,
+                repr(res),
+            )
+
+            stage_evt = _pi_event(
+                "input",
+                {"text": "Should we deploy on Friday?", "source": source},
+                session_dir=sdir,
+                cwd=tmp_path,
+            )
+            monkeypatch.setattr(
+                stage_evt.ctx,
+                "call_cli",
+                lambda args, _staged=staged_row, **_kw: json.dumps([_staged]) if args[:3] == ["cc-notes", "answer", "match"] else "[]",
+            )
+            monkeypatch.setattr(stage_evt.ctx, "git", git_stub)
+            monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label("stg0001aaaa")}))
+            stage_prompt_answers(stage_evt)
+            check(
+                f"pi {source} input: stage_prompt_answers stages matching durable answer",
+                "stg0001aaaa" in stage_evt.ctx.s.load(PromptAnswerPicks).lines,
+                repr(stage_evt.ctx.s.load(PromptAnswerPicks)),
+            )
+
+            next_evt = _pi_event(
+                "input",
+                {"text": "proceed with the release", "source": source},
+                session_dir=sdir,
+                cwd=tmp_path,
+            )
+            floated = float_prompt_answers(next_evt)
+            check(
+                f"pi {source} input: float_prompt_answers floats staged answer",
+                floated is not None and "stg0001" in (floated.message or "") and "Never deploy on Friday." in (floated.message or ""),
+                repr(floated),
+            )
+
+            with next_evt.ctx.s[DeferredNotices].mutate() as state:
+                state.by_agent = {"main": ["Durable cc-notes records anchored to `m.py`."]}
+            deferred = float_deferred_notices(next_evt)
+            check(
+                f"pi {source} input: float_deferred_notices floats staged advisory",
+                deferred is not None and "m.py" in (deferred.message or ""),
+                repr(deferred),
+            )
+
+    overrides = reqenv.RequestOverrides(
+        env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": "pi-sess-rpc-envelope", "PI_PROJECT_DIR": str(tmp_path)},
+        cwd=str(tmp_path),
+        client_ppid=0,
+        session_id="",
+    )
+    with reqenv.use_request(overrides):
+        env_dir = tmp_path / "rpc-channel"
+        chan_evt = _pi_event(
+            "input",
+            {
+                "text": '<channel source="plugin:cc-inbox:channel" kind="note" lane="worker-a" seq="1001">\n@12:00 PM\n1001 note worker-a>peer:00000001 Placeholder status note.\n</channel>',
+                "source": "rpc",
+            },
+            session_dir=env_dir,
+            cwd=tmp_path,
+        )
+        monkeypatch.setattr(chan_evt.ctx, "call_cli", lambda *_a, **_kw: json.dumps([branch_row]))
+        monkeypatch.setattr(chan_evt.ctx, "git", git_stub)
+        monkeypatch.setattr(chan_evt.ctx, "decide", _llm_boom)
+        check("pi rpc channel envelope: float_session_answers skips", float_session_answers(chan_evt) is None)
+        with chan_evt.ctx.s[PromptAnswerPicks].mutate() as picks:
+            picks.lines = {"stg0001aaaa": "stg0001 Deploy gate? → Never deploy on Friday."}
+        with chan_evt.ctx.s[DeferredNotices].mutate() as state:
+            state.by_agent = {"main": ["Durable cc-notes records anchored to `m.py`."]}
+        check(
+            "pi rpc channel envelope: float_prompt_answers holds staged pick",
+            float_prompt_answers(chan_evt) is None and "stg0001aaaa" in chan_evt.ctx.s.load(PromptAnswerPicks).lines,
+            repr(chan_evt.ctx.s.load(PromptAnswerPicks)),
+        )
+        check(
+            "pi rpc channel envelope: float_deferred_notices holds staged advisory",
+            float_deferred_notices(chan_evt) is None
+            and chan_evt.ctx.s.load(DeferredNotices).by_agent.get("main") == ["Durable cc-notes records anchored to `m.py`."],
+            repr(chan_evt.ctx.s.load(DeferredNotices)),
+        )
+
+
+def test_pi_rpc_prompt_records_no_owner_answer_or_correction(monkeypatch, tmp_path) -> None:
+    prompt = "Never merge without asking me; which codename should the release use on the small linux runners?"
+    session_file = _write_pi_transcript(
+        tmp_path / "pi-rpc-nocap.jsonl",
+        "pi-sess-rpc-nocap",
+        tmp_path,
+        [
+            {
+                "type": "message",
+                "id": "m1",
+                "parentId": None,
+                "timestamp": "2026-12-27T10:00:01Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "Which codename should the release use?"}]},
+            },
+            {
+                "type": "message",
+                "id": "m2",
+                "parentId": "m1",
+                "timestamp": "2026-12-27T10:00:02Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+            },
+        ],
+    )
+    for source in ("rpc", "extension"):
+        overrides = reqenv.RequestOverrides(
+            env={"CAPT_HOOK_PROVIDER": "pi", "PI_SESSION_ID": f"pi-sess-{source}-nocap", "PI_PROJECT_DIR": str(tmp_path)},
+            cwd=str(tmp_path),
+            client_ppid=0,
+            session_id="",
+        )
+        with reqenv.use_request(overrides):
+            sdir = tmp_path / f"nocap-{source}"
+            evt = _pi_event(
+                "input",
+                {"text": prompt, "source": source},
+                session_dir=sdir,
+                transcript_path=session_file,
+                cwd=tmp_path,
+            )
+            calls: list[list[str]] = []
+            monkeypatch.setattr(evt.ctx, "call_cli", lambda args, _calls=calls, **_kw: _calls.append(list(args)) or json.dumps({"id": "bad0001aaaa"}))
+            monkeypatch.setattr(evt.ctx, "git", stub_git({("rev-parse", "--abbrev-ref", "HEAD"): "proof-branch\n"}))
+            monkeypatch.setattr(evt.ctx, "decide", _llm_boom)
+            monkeypatch.setattr(evt.ctx, "call_llm", _llm_boom)
+            check(f"pi {source} nocap: owner_prompt_for_event rejects without transcript", owner_prompt_for_event(evt, read_transcript=False) is None)
+            check(f"pi {source} nocap: owner_prompt_for_event rejects with transcript", owner_prompt_for_event(evt) is None)
+            check(
+                f"pi {source} nocap: stage_chat_orders stages nothing",
+                stage_chat_orders(evt) is None and evt.ctx.s.load(ChatOrderState).pending == [],
+                repr(evt.ctx.s.load(ChatOrderState)),
+            )
+            record_chat_orders(evt)
+            check(
+                f"pi {source} nocap: record_chat_orders writes no answer or correction",
+                not calls and not evt.ctx.s.load(DeferredNotices).by_agent,
+                repr((calls, evt.ctx.s.load(DeferredNotices))),
+            )
+
+
 def main() -> int:
     import inspect
     import tempfile

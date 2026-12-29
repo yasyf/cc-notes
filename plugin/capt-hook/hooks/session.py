@@ -191,7 +191,7 @@ def float_session_tasks(evt: UserPromptSubmitEvent) -> HookResult | None:
     },
 )
 def float_session_answers(evt: UserPromptSubmitEvent) -> HookResult | None:
-    if not (owner := owner_prompt_for_event(evt)):
+    if not (owner := owner_prompt_for_event(evt, capture=False)):
         return None
     if not evt.ctx.s.once("first", scope="session-answers"):
         return None
