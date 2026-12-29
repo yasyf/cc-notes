@@ -22,54 +22,87 @@ type queryMetadataDiff struct {
 	Removed []model.EntityID
 }
 
-func putQueryMetadataTip(binding *bolt.Bucket, row queryMetadata) error {
-	tips, err := binding.CreateBucketIfNotExists(queryMetadataTipsBucket)
-	if err != nil {
-		return err
-	}
-	kind, err := tips.CreateBucketIfNotExists(queryMetadataAtom(string(row.Kind)))
-	if err != nil {
-		return err
-	}
+func encodeQueryMetadataTip(row queryMetadata) []byte {
 	partial := byte(0)
 	if row.SkippedOps > 0 {
 		partial = 1
 	}
-	key := []byte(row.ID)
-	present := kind.Get(key) != nil
+	value := make([]byte, 1+len(row.Tip))
+	value[0] = partial
+	copy(value[1:], row.Tip)
+	return value
+}
+
+func applyQueryMetadataTipBatch(binding *bolt.Bucket, batch queryMetadataKindTipBatch) error {
+	hasPut := slices.ContainsFunc(batch.changes, func(change queryMetadataTipMutation) bool { return !change.delete })
+	var kind *bolt.Bucket
+	if hasPut {
+		tips, err := binding.CreateBucketIfNotExists(queryMetadataTipsBucket)
+		if err != nil {
+			return err
+		}
+		kind, err = tips.CreateBucketIfNotExists(queryMetadataAtom(string(batch.kind)))
+		if err != nil {
+			return err
+		}
+	} else {
+		tips := binding.Bucket(queryMetadataTipsBucket)
+		if tips != nil {
+			kind = tips.Bucket(queryMetadataAtom(string(batch.kind)))
+		}
+		if kind == nil {
+			return fmt.Errorf("missing metadata tip summaries for %s", batch.kind)
+		}
+	}
 	count := kind.Sequence()
-	if present && count == 0 {
-		return fmt.Errorf("zero metadata tip count for existing %s", row.Kind)
+	initial := count
+	for _, change := range batch.changes {
+		key := []byte(change.id)
+		if change.delete {
+			if kind.Get(key) == nil {
+				continue
+			}
+			if count == 0 {
+				return fmt.Errorf("metadata tip count underflow for %s", batch.kind)
+			}
+			if err := kind.Delete(key); err != nil {
+				return err
+			}
+			count--
+			continue
+		}
+		present := kind.Get(key) != nil
+		if present && count == 0 {
+			return fmt.Errorf("zero metadata tip count for existing %s", batch.kind)
+		}
+		if !present && count == math.MaxUint64 {
+			return fmt.Errorf("metadata tip count overflow for %s", batch.kind)
+		}
+		if err := kind.Put(key, change.value); err != nil {
+			return err
+		}
+		if !present {
+			count++
+		}
 	}
-	if !present && count == math.MaxUint64 {
-		return fmt.Errorf("metadata tip count overflow for %s", row.Kind)
-	}
-	if err := kind.Put(key, append([]byte{partial}, string(row.Tip)...)); err != nil {
-		return err
-	}
-	if !present {
-		return kind.SetSequence(count + 1)
+	if count != initial {
+		return kind.SetSequence(count)
 	}
 	return nil
 }
 
+func putQueryMetadataTip(binding *bolt.Bucket, row queryMetadata) error {
+	return applyQueryMetadataTipBatch(binding, queryMetadataKindTipBatch{
+		kind:    row.Kind,
+		changes: []queryMetadataTipMutation{{id: row.ID, value: encodeQueryMetadataTip(row)}},
+	})
+}
+
 func deleteQueryMetadataTip(binding *bolt.Bucket, row queryMetadata) error {
-	kind := binding.Bucket(queryMetadataTipsBucket).Bucket(queryMetadataAtom(string(row.Kind)))
-	if kind == nil {
-		return fmt.Errorf("missing metadata tip summaries for %s", row.Kind)
-	}
-	key := []byte(row.ID)
-	if kind.Get(key) == nil {
-		return nil
-	}
-	count := kind.Sequence()
-	if count == 0 {
-		return fmt.Errorf("metadata tip count underflow for %s", row.Kind)
-	}
-	if err := kind.Delete(key); err != nil {
-		return err
-	}
-	return kind.SetSequence(count - 1)
+	return applyQueryMetadataTipBatch(binding, queryMetadataKindTipBatch{
+		kind:    row.Kind,
+		changes: []queryMetadataTipMutation{{id: row.ID, delete: true}},
+	})
 }
 
 func queryMetadataKindTips(tx *bolt.Tx, binding string, kind model.Kind) *bolt.Bucket {

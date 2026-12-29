@@ -59,7 +59,7 @@ func readQueryGeneration(bucket *bolt.Bucket, key []byte) (queryGeneration, erro
 func queryRowKey(id model.EntityID) string     { return "rows/" + string(id) }
 func queryPostingKey(index, key []byte) string { return string(index) + "/" + string(key) }
 func queryRowPostings(row queryMetadata) []sourcegraph.Mutation {
-	var entries []sourcegraph.Mutation
+	entries := make([]sourcegraph.Mutation, 0, 2+len(row.AnswerTerms)+len(row.Labels)+len(row.Anchors)+len(row.SupersededBy)+len(row.BlockedBy)+len(row.RunTasks))
 	if row.Kind == model.KindAnswer {
 		data, err := json.Marshal(answerMatchRow(row))
 		if err != nil {
@@ -120,8 +120,31 @@ func queryPostingChanges(previous, next []sourcegraph.Mutation) []sourcegraph.Mu
 	return changes
 }
 
+type queryMetadataTipChange struct {
+	delete bool
+	value  []byte
+}
+
+type queryMetadataTipMutation struct {
+	id     model.EntityID
+	delete bool
+	value  []byte
+}
+
+type queryMetadataKindTipBatch struct {
+	kind    model.Kind
+	changes []queryMetadataTipMutation
+}
+
+type queryBatchRow struct {
+	row     *queryMetadata
+	existed bool
+}
+
 type queryGenerationDelta struct {
 	mutations  map[string]sourcegraph.Mutation
+	tips       map[model.Kind]map[model.EntityID]queryMetadataTipChange
+	rows       map[model.EntityID]queryBatchRow
 	added      uint64
 	removed    uint64
 	answerFeed []model.EntityID
@@ -129,44 +152,106 @@ type queryGenerationDelta struct {
 
 type queryGenerationBatch map[string]*queryGenerationDelta
 
-func (b queryGenerationBatch) recordAnswerFeed(binding string, id model.EntityID) {
-	b[binding].answerFeed = append(b[binding].answerFeed, id)
-}
-
-func (b queryGenerationBatch) replace(binding string, id model.EntityID, previous, next []byte) error {
+func (b queryGenerationBatch) delta(binding string) *queryGenerationDelta {
 	delta := b[binding]
 	if delta == nil {
-		delta = &queryGenerationDelta{mutations: make(map[string]sourcegraph.Mutation)}
+		delta = &queryGenerationDelta{
+			mutations: make(map[string]sourcegraph.Mutation),
+			tips:      make(map[model.Kind]map[model.EntityID]queryMetadataTipChange),
+			rows:      make(map[model.EntityID]queryBatchRow),
+		}
 		b[binding] = delta
 	}
-	var before, after []sourcegraph.Mutation
-	if previous != nil {
-		var row queryMetadata
-		if err := json.Unmarshal(previous, &row); err != nil {
-			return err
+	return delta
+}
+
+func (d *queryGenerationDelta) recordTip(kind model.Kind, id model.EntityID, change queryMetadataTipChange) {
+	byKind := d.tips[kind]
+	if byKind == nil {
+		byKind = make(map[model.EntityID]queryMetadataTipChange)
+		d.tips[kind] = byKind
+	}
+	byKind[id] = change
+}
+
+func (d *queryGenerationDelta) dropTip(kind model.Kind, id model.EntityID) {
+	byKind := d.tips[kind]
+	delete(byKind, id)
+	if len(byKind) == 0 {
+		delete(d.tips, kind)
+	}
+}
+
+func (d *queryGenerationDelta) ordered() ([]sourcegraph.Mutation, []queryMetadataKindTipBatch) {
+	mutations := slices.Collect(maps.Values(d.mutations))
+	slices.SortFunc(mutations, func(a, b sourcegraph.Mutation) int { return cmp.Compare(a.Key, b.Key) })
+	tipBatches := make([]queryMetadataKindTipBatch, 0, len(d.tips))
+	for _, kind := range slices.Sorted(maps.Keys(d.tips)) {
+		byID := d.tips[kind]
+		changes := make([]queryMetadataTipMutation, 0, len(byID))
+		for _, id := range slices.Sorted(maps.Keys(byID)) {
+			change := byID[id]
+			changes = append(changes, queryMetadataTipMutation{id: id, delete: change.delete, value: change.value})
 		}
-		before = queryRowPostings(row)
+		tipBatches = append(tipBatches, queryMetadataKindTipBatch{kind: kind, changes: changes})
 	}
-	if next == nil {
-		delta.mutations[queryRowKey(id)] = sourcegraph.Mutation{Key: queryRowKey(id), Delete: true}
-	} else {
-		var row queryMetadata
-		if err := json.Unmarshal(next, &row); err != nil {
-			return err
-		}
-		after = queryRowPostings(row)
-		delta.mutations[queryRowKey(id)] = sourcegraph.Mutation{Key: queryRowKey(id), Value: next}
-	}
-	for _, entry := range queryPostingChanges(before, after) {
-		delta.mutations[entry.Key] = entry
-	}
-	if previous == nil && next != nil {
+	return mutations, tipBatches
+}
+
+func (b queryGenerationBatch) replaceRow(binding string, prev *queryMetadata, existed bool, row queryMetadata, data []byte) {
+	delta := b.delta(binding)
+	copied := row
+	delta.rows[row.ID] = queryBatchRow{row: &copied, existed: existed}
+	delta.mutations[queryRowKey(row.ID)] = sourcegraph.Mutation{Key: queryRowKey(row.ID), Value: data}
+	after := queryRowPostings(row)
+	if prev == nil {
 		delta.added++
+		for _, entry := range after {
+			delta.mutations[entry.Key] = entry
+		}
+	} else {
+		for _, entry := range queryPostingChanges(queryRowPostings(*prev), after) {
+			if entry.Delete && !existed {
+				delete(delta.mutations, entry.Key)
+			} else {
+				delta.mutations[entry.Key] = entry
+			}
+		}
+		if prev.Kind != row.Kind {
+			if existed {
+				delta.recordTip(prev.Kind, prev.ID, queryMetadataTipChange{delete: true})
+			} else {
+				delta.dropTip(prev.Kind, prev.ID)
+			}
+		}
 	}
-	if previous != nil && next == nil {
-		delta.removed++
+	delta.recordTip(row.Kind, row.ID, queryMetadataTipChange{value: encodeQueryMetadataTip(row)})
+	if row.Kind == model.KindAnswer || (prev != nil && prev.Kind == model.KindAnswer) {
+		delta.answerFeed = append(delta.answerFeed, row.ID)
 	}
-	return nil
+}
+
+func (b queryGenerationBatch) deleteRow(binding string, prev *queryMetadata, existed bool, id model.EntityID) {
+	delta := b.delta(binding)
+	delta.rows[id] = queryBatchRow{existed: existed}
+	if !existed {
+		delta.added--
+		delete(delta.mutations, queryRowKey(id))
+		for _, entry := range queryRowPostings(*prev) {
+			delete(delta.mutations, entry.Key)
+		}
+		delta.dropTip(prev.Kind, id)
+		return
+	}
+	delta.removed++
+	delta.mutations[queryRowKey(id)] = sourcegraph.Mutation{Key: queryRowKey(id), Delete: true}
+	for _, entry := range queryRowPostings(*prev) {
+		delta.mutations[entry.Key] = sourcegraph.Mutation{Key: entry.Key, Delete: true}
+	}
+	delta.recordTip(prev.Kind, id, queryMetadataTipChange{delete: true})
+	if prev.Kind == model.KindAnswer {
+		delta.answerFeed = append(delta.answerFeed, id)
+	}
 }
 
 func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
@@ -178,11 +263,19 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 		return err
 	}
 	for _, binding := range slices.Sorted(maps.Keys(b)) {
+		delta := b[binding]
+		metaBinding, err := ensureQueryMetadataBinding(tx, binding)
+		if err != nil {
+			return err
+		}
+		mutations, tipBatches := delta.ordered()
+		if err := applySortedQueryMetadata(ctx, metaBinding, mutations, tipBatches); err != nil {
+			return err
+		}
 		bucket, err := root.CreateBucketIfNotExists(queryMetadataAtom(binding))
 		if err != nil {
 			return err
 		}
-		delta := b[binding]
 		var before queryGeneration
 		if len(delta.answerFeed) > 0 {
 			before, err = readQueryGeneration(bucket, queryCurrentRoot)
@@ -190,7 +283,7 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 				return err
 			}
 		}
-		if err := advanceQueryGeneration(ctx, bucket, slices.Collect(maps.Values(delta.mutations)), delta.added, delta.removed); err != nil {
+		if err := advanceSortedQueryGeneration(ctx, bucket, mutations, delta.added, delta.removed); err != nil {
 			return err
 		}
 		if len(delta.answerFeed) == 0 {
@@ -203,7 +296,7 @@ func (b queryGenerationBatch) flush(ctx context.Context, tx *bolt.Tx) error {
 		if after.Number == before.Number {
 			continue
 		}
-		if err := writeAnswerFeed(queryMetadataBinding(tx, binding), delta.answerFeed, before.Number, after.Number); err != nil {
+		if err := writeAnswerFeed(metaBinding, delta.answerFeed, before.Number, after.Number); err != nil {
 			return err
 		}
 	}

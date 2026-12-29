@@ -840,9 +840,14 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
 	initialize := cursor == "" && !bytes.HasPrefix(first, prefix)
+	updates := intent.Updates
+	if len(updates) > 1 && !slices.IsSortedFunc(updates, func(a, b gitcmd.RefUpdate) int { return bytes.Compare([]byte(a.Ref), []byte(b.Ref)) }) {
+		updates = slices.Clone(updates)
+		slices.SortFunc(updates, func(a, b gitcmd.RefUpdate) int { return bytes.Compare([]byte(a.Ref), []byte(b.Ref)) })
+	}
 	writes, _ := ctx.Value(managedRowWriteWorkKey{}).(*atomic.Int64)
 	batch := make(queryGenerationBatch)
-	for _, update := range intent.Updates {
+	for _, update := range updates {
 		parsed, err := refs.Parse(update.Ref)
 		if errors.Is(err, refs.ErrNotCCNotes) {
 			continue

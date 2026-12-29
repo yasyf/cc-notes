@@ -65,58 +65,65 @@ func replaceQueryMetadata(ctx context.Context, tx *bolt.Tx, row queryMetadata) e
 	return batch.flush(ctx, tx)
 }
 
-func (b queryGenerationBatch) replaceMetadata(tx *bolt.Tx, row queryMetadata) error {
-	binding, err := ensureQueryMetadataBinding(tx, row.Binding)
-	if err != nil {
-		return err
+func previousQueryRow(tx *bolt.Tx, delta *queryGenerationDelta, binding string, id model.EntityID) (*queryMetadata, bool, error) {
+	if delta != nil {
+		if prev, tracked := delta.rows[id]; tracked {
+			return prev.row, prev.existed, nil
+		}
 	}
+	bucket := queryMetadataBinding(tx, binding)
+	if bucket == nil {
+		return nil, false, nil
+	}
+	data := bucket.Bucket(queryMetadataRowsBucket).Get([]byte(id))
+	if data == nil {
+		return nil, false, nil
+	}
+	var previous queryMetadata
+	if err := json.Unmarshal(data, &previous); err != nil {
+		return nil, false, err
+	}
+	return &previous, true, nil
+}
+
+func (b queryGenerationBatch) replaceMetadata(tx *bolt.Tx, row queryMetadata) error {
 	data, err := json.Marshal(row)
 	if err != nil {
 		return err
 	}
-	if err := b.replace(row.Binding, row.ID, binding.Bucket(queryMetadataRowsBucket).Get([]byte(row.ID)), data); err != nil {
+	prev, existed, err := previousQueryRow(tx, b[row.Binding], row.Binding, row.ID)
+	if err != nil {
 		return err
 	}
-	if err := putQueryMetadata(binding, row, data); err != nil {
-		return err
-	}
-	if row.Kind == model.KindAnswer {
-		b.recordAnswerFeed(row.Binding, row.ID)
-	}
+	b.replaceRow(row.Binding, prev, existed, row, data)
 	return nil
 }
 
-func putQueryMetadata(binding *bolt.Bucket, row queryMetadata, data []byte) error {
-	rows := binding.Bucket(queryMetadataRowsBucket)
-	var before []sourcegraph.Mutation
-	if previousData := rows.Get([]byte(row.ID)); previousData != nil {
-		var previous queryMetadata
-		if err := json.Unmarshal(previousData, &previous); err != nil {
+func applySortedQueryMetadata(ctx context.Context, binding *bolt.Bucket, mutations []sourcegraph.Mutation, tipBatches []queryMetadataKindTipBatch) error {
+	var currentIndex string
+	var bucket *bolt.Bucket
+	for _, mutation := range mutations {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		before = queryRowPostings(previous)
-		if err := deleteQueryMetadataTip(binding, previous); err != nil {
-			return err
+		index, key, _ := strings.Cut(mutation.Key, "/")
+		if index != currentIndex {
+			currentIndex = index
+			bucket = binding.Bucket([]byte(index))
 		}
-	}
-	if err := rows.Put([]byte(row.ID), data); err != nil {
-		return err
-	}
-	if err := applyQueryPostingChanges(binding, queryPostingChanges(before, queryRowPostings(row))); err != nil {
-		return err
-	}
-	return putQueryMetadataTip(binding, row)
-}
-
-func applyQueryPostingChanges(binding *bolt.Bucket, changes []sourcegraph.Mutation) error {
-	for _, change := range changes {
-		index, key, _ := strings.Cut(change.Key, "/")
-		bucket := binding.Bucket([]byte(index))
-		if change.Delete {
+		if mutation.Delete {
 			if err := bucket.Delete([]byte(key)); err != nil {
 				return err
 			}
-		} else if err := bucket.Put([]byte(key), change.Value); err != nil {
+		} else if err := bucket.Put([]byte(key), mutation.Value); err != nil {
+			return err
+		}
+	}
+	for _, batch := range tipBatches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := applyQueryMetadataTipBatch(binding, batch); err != nil {
 			return err
 		}
 	}
@@ -132,39 +139,12 @@ func deleteQueryMetadata(ctx context.Context, tx *bolt.Tx, binding string, id mo
 }
 
 func (b queryGenerationBatch) deleteMetadata(tx *bolt.Tx, binding string, id model.EntityID) error {
-	bucket := queryMetadataBinding(tx, binding)
-	if bucket == nil {
-		return nil
-	}
-	if err := b.replace(binding, id, bucket.Bucket(queryMetadataRowsBucket).Get([]byte(id)), nil); err != nil {
+	prev, existed, err := previousQueryRow(tx, b[binding], binding, id)
+	if err != nil || prev == nil {
 		return err
 	}
-	kind, err := removeQueryMetadataPostings(bucket, id)
-	if err != nil {
-		return err
-	}
-	if err := bucket.Bucket(queryMetadataRowsBucket).Delete([]byte(id)); err != nil {
-		return err
-	}
-	if kind == model.KindAnswer {
-		b.recordAnswerFeed(binding, id)
-	}
+	b.deleteRow(binding, prev, existed, id)
 	return nil
-}
-
-func removeQueryMetadataPostings(binding *bolt.Bucket, id model.EntityID) (model.Kind, error) {
-	data := binding.Bucket(queryMetadataRowsBucket).Get([]byte(id))
-	if data == nil {
-		return "", nil
-	}
-	var previous queryMetadata
-	if err := json.Unmarshal(data, &previous); err != nil {
-		return "", err
-	}
-	if err := applyQueryPostingChanges(binding, queryPostingChanges(queryRowPostings(previous), nil)); err != nil {
-		return "", err
-	}
-	return previous.Kind, deleteQueryMetadataTip(binding, previous)
 }
 
 func readQueryMetadata(tx *bolt.Tx, binding string, id model.EntityID) []byte {
