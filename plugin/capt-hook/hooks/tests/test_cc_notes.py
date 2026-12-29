@@ -12142,6 +12142,18 @@ def test_pi_rpc_prompt_records_no_owner_answer_or_correction(monkeypatch, tmp_pa
             )
 
 
+def test_headless_runs_do_not_sync_current_or_other_repositories(monkeypatch, tmp_path) -> None:
+    evt = mock_event("SessionEnd", reason="other", session_dir=tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(evt.ctx, "call_cli", lambda args, **_kw: calls.append(list(args)))
+    monkeypatch.setattr(workflow.subprocess, "run", _llm_boom)
+    monkeypatch.setattr(workflow.subprocess, "Popen", _llm_boom)
+    with reqenv.use_request(reqenv.RequestOverrides(env={"CLAUDE_CODE_ENTRYPOINT": "sdk-test"}, cwd=str(tmp_path), client_ppid=0, session_id="headless-sync")):
+        check("headless sync: session repository skipped", workflow.run_sync(evt) is None)
+        check("headless sync: other repository skipped", workflow.run_sync(evt, remote="origin", cwd=str(tmp_path)) is None)
+    check("headless sync: no CLI publication attempt", calls == [], repr(calls))
+
+
 def main() -> int:
     import inspect
     import tempfile

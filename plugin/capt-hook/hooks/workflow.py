@@ -244,6 +244,8 @@ def should_autosync(evt: PostToolUseEvent, target: str = "") -> bool:
 
 
 def run_sync(evt: BaseHookEvent, *, remote: str | None = None, cwd: str | None = None) -> bool | None:
+    if reqenv.is_headless():
+        return None
     args = ["cc-notes", "sync", *(("--remote", remote) if remote is not None else ())]
     try:
         if cwd is None:
