@@ -381,14 +381,34 @@ func (s *Store) prune(ctx context.Context, remote, ref string, head model.SHA, t
 // than spelling it out is load-bearing: a kind missing here is a kind whose
 // cache entries GCLocal evicts on every run, silently costing a re-fold.
 func (s *Store) liveTips(ctx context.Context) (map[model.SHA]bool, error) {
-	live := map[model.SHA]bool{}
-	for _, kind := range model.Kinds() {
-		entries, err := s.children(ctx, refs.Root(kind))
-		if err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.CheckRecords(); err != nil {
+		return nil, err
+	}
+	kinds := model.Kinds()
+	tips := s.pins
+	if tips == nil {
+		prefixes := make([]string, len(kinds))
+		for i, kind := range kinds {
+			prefixes[i] = refs.Root(kind)
+		}
+		var err error
+		if tips, err = s.EntityTips(ctx, prefixes...); err != nil {
 			return nil, err
 		}
-		for _, e := range entries {
-			live[e.tip] = true
+	}
+	roots := make(map[string]struct{}, len(kinds))
+	for _, kind := range kinds {
+		roots[refs.Root(kind)] = struct{}{}
+	}
+	live := make(map[model.SHA]bool, len(tips))
+	for ref, tip := range tips {
+		if slash := strings.LastIndexByte(ref, '/'); slash >= 0 && slash+1 < len(ref) {
+			if _, ok := roots[ref[:slash+1]]; ok {
+				live[tip] = true
+			}
 		}
 	}
 	return live, nil

@@ -31,7 +31,7 @@ func (s *Store) currentQueryBindings() map[string]currentQueryBinding {
 	return bindings
 }
 
-func queryBindingAtHead(tx *bolt.Tx, kind model.Kind, binding string, head model.SHA) bool {
+func queryBindingAtHead(tx *bolt.Tx, kind model.Kind, binding string, token []byte) bool {
 	if kind != model.KindAnswer {
 		return true
 	}
@@ -39,56 +39,85 @@ func queryBindingAtHead(tx *bolt.Tx, kind model.Kind, binding string, head model
 	if err != nil {
 		return false
 	}
-	return model.SHA(root.Get(querySourceKey(binding))) == head
+	return bytes.Equal(root.Get(querySourceKey(binding)), token)
 }
 
-func (s *Store) readSettledActiveGenerations() (head model.SHA, settled map[string]uint64) {
-	db, err := s.openManaged(true)
-	if err != nil {
-		return "", nil
+func (s *Store) prepareReindexLiveState(entities map[string]model.SHA) (seq uint64, hasAuthority, matchesAuthority bool, settled map[string]uint64, err error) {
+	db, err := s.openManaged(false)
+	if errors.Is(err, managed.ErrReindex) {
+		return 0, false, false, nil, nil
 	}
-	defer func() { _ = db.Close() }()
+	if err != nil {
+		return 0, false, false, nil, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
 	currentBindings := s.currentQueryBindings()
-	_ = db.View(func(tx *bolt.Tx) error {
+	err = db.Update(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
-		if err != nil || root.Get(managedPendingKey) != nil {
+		if errors.Is(err, managed.ErrReindex) {
 			return nil
 		}
-		head = model.SHA(root.Get(sourceHeadKey))
-		if head == "" {
+		if err != nil {
+			return err
+		}
+		if root.Get(managedPendingKey) != nil {
 			return nil
 		}
-		generations := tx.Bucket(queryGenerationsBucket)
-		if generations == nil {
+		hasAuthority = true
+		seq = root.Sequence()
+		matches := true
+		count := 0
+		if err := root.Bucket([]byte("refs")).ForEach(func(k, v []byte) error {
+			count++
+			if tip, ok := entities[string(k)]; !ok || string(tip) != string(v) {
+				matches = false
+			}
 			return nil
+		}); err != nil {
+			return err
 		}
-		for atom, info := range currentBindings {
-			if !queryBindingAtHead(tx, info.kind, info.binding, head) {
-				continue
+		matchesAuthority = matches && count == len(entities)
+		if matchesAuthority {
+			token := root.Get(sourceHeadKey)
+			if generations := tx.Bucket(queryGenerationsBucket); generations != nil {
+				for atom, info := range currentBindings {
+					if !queryBindingAtHead(tx, info.kind, info.binding, token) {
+						continue
+					}
+					binding := generations.Bucket([]byte(atom))
+					if binding == nil || binding.Get(queryActiveRoot) == nil || binding.Get(queryCurrentRoot) == nil {
+						continue
+					}
+					active, err := readQueryGeneration(binding, queryActiveRoot)
+					if err != nil {
+						return err
+					}
+					current, err := readQueryGeneration(binding, queryCurrentRoot)
+					if err != nil {
+						return err
+					}
+					if active != current {
+						continue
+					}
+					if settled == nil {
+						settled = make(map[string]uint64)
+					}
+					settled[atom] = active.Number
+				}
 			}
-			binding := generations.Bucket([]byte(atom))
-			if binding == nil || binding.Get(queryActiveRoot) == nil || binding.Get(queryCurrentRoot) == nil {
-				continue
-			}
-			active, err := readQueryGeneration(binding, queryActiveRoot)
-			if err != nil {
-				continue
-			}
-			current, err := readQueryGeneration(binding, queryCurrentRoot)
-			if err != nil || active != current {
-				continue
-			}
-			if settled == nil {
-				settled = make(map[string]uint64)
-			}
-			settled[atom] = active.Number
 		}
-		return nil
+		if root.Bucket(managedRebuildDeltaBucket) != nil {
+			if err := root.DeleteBucket(managedRebuildDeltaBucket); err != nil {
+				return err
+			}
+		}
+		_, err = root.CreateBucket(managedRebuildDeltaBucket)
+		return err
 	})
-	return head, settled
+	return seq, hasAuthority, matchesAuthority, settled, err
 }
 
-func (s *Store) preserveActiveQueryGenerations(ctx context.Context, destination *bolt.Tx, settled map[string]uint64, sameBase bool) (err error) {
+func (s *Store) preserveActiveQueryGenerations(ctx context.Context, destination *bolt.Tx, settled map[string]uint64, sameBase, sameCurrent bool) (err error) {
 	db, err := s.openManaged(true)
 	if errors.Is(err, managed.ErrReindex) {
 		return nil
@@ -112,6 +141,7 @@ func (s *Store) preserveActiveQueryGenerations(ctx context.Context, destination 
 			return err
 		}
 		oldHead := model.SHA(oldRoot.Get(sourceHeadKey))
+		oldToken := oldRoot.Get(sourceHeadKey)
 		oldClean := oldRoot.Get(managedPendingKey) == nil
 		next := destination.Bucket(queryGenerationsBucket)
 		return old.ForEach(func(key, _ []byte) error {
@@ -132,7 +162,7 @@ func (s *Store) preserveActiveQueryGenerations(ctx context.Context, destination 
 					return nil
 				}
 			}
-			if sameBase && oldClean && oldHead != "" && oldHead == destHead && binding.Get(queryCurrentRoot) != nil && queryBindingAtHead(source, info.kind, info.binding, oldHead) {
+			if sameBase && sameCurrent && oldClean && oldHead == destHead && binding.Get(queryCurrentRoot) != nil && queryBindingAtHead(source, info.kind, info.binding, oldToken) {
 				current, err := readQueryGeneration(binding, queryCurrentRoot)
 				if err != nil {
 					return err

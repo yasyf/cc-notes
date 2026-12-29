@@ -16,7 +16,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
@@ -1540,27 +1542,127 @@ func TestSyncReconcileWorkersNeverWaitOutTheirOwnProcess(t *testing.T) {
 	}
 }
 
+func TestSyncSmallFetchDeletedRemoteRefRetriesAsCAS(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+	createNote(t, a, "initial note")
+	sync(t, a)
+	sync(t, b)
+
+	kept := createNote(t, a, "kept delta")
+	vanished := createNote(t, a, "vanished delta")
+	sync(t, a)
+
+	vanishedRef := refs.For(model.KindNote, vanished.ID)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "deleted")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ ! -e %q ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *"%s"*)
+        : > %q
+        env -u GIT_OBJECT_DIRECTORY -u GIT_SHALLOW_FILE -u GIT_REFERENCE_BACKEND %q -C %q update-ref -d %q
+        break
+        ;;
+    esac
+  done
+fi
+exec %q "$@"
+`, marker, vanishedRef, marker, realGit, bare, vanishedRef, realGit)
+	//nolint:gosec // G306: executable git stub for PATH override in test.
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write git stub: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	report := sync(t, b)
+	if report.Rounds < 2 {
+		t.Fatalf("sync rounds = %d; want CAS retry (>= 2)", report.Rounds)
+	}
+	if report.Created != 1 {
+		t.Fatalf("sync created = %d; want 1", report.Created)
+	}
+	local := ccRefs(t, b.Git.Dir)
+	if _, ok := local[refs.For(model.KindNote, kept.ID)]; !ok {
+		t.Fatalf("kept delta note missing after CAS retry")
+	}
+	if _, ok := local[vanishedRef]; ok {
+		t.Fatalf("deleted remote ref %s appeared locally", vanishedRef)
+	}
+}
+
 func TestSyncCreatesAFreshCloneInOneManagedTransaction(t *testing.T) {
+	sequences := make(map[int]uint64)
 	revisions := make(map[int]string)
-	for _, notes := range []int{1, 40} {
+	sig := gitobj.Signature{Name: "Alice", Email: "alice@example.com", When: time.Unix(1700000000, 0).UTC()}
+	for _, notes := range []int{1, 520} {
 		bare := gittest.InitBare(t)
-		a := clone(t, bare, "Alice", "alice@example.com")
-		for i := range notes {
-			createNote(t, a, fmt.Sprintf("note %d", i))
+		bareRepo, err := gitobj.Open(bare, bare)
+		if err != nil {
+			t.Fatal(err)
 		}
-		sync(t, a)
+		updates := make([]gitcmd.RefUpdate, 0, notes)
+		for i := range notes {
+			ops := []model.Op{model.CreateNote{Nonce: model.NewNonce(), Title: fmt.Sprintf("note %d", i)}}
+			sha, err := bareRepo.WriteOpsCommit(t.Context(), nil, sig, "seed", model.Pack{Lamport: 1, Ops: ops})
+			if err != nil {
+				t.Fatal(err)
+			}
+			updates = append(updates, gitcmd.RefUpdate{Ref: refs.For(model.KindNote, model.EntityID(sha)), New: sha})
+		}
+		if err := (gitcmd.Git{Dir: bare}).UpdateRefs(t.Context(), updates); err != nil {
+			t.Fatal(err)
+		}
 		b := clone(t, bare, "Bob", "bob@example.com")
 
 		if report := sync(t, b); report.Created != notes {
 			t.Fatalf("fresh clone sync of %d notes created %d", notes, report.Created)
 		}
 		if got, want := ccRefs(t, b.Git.Dir), ccRefs(t, bare); !maps.Equal(got, want) {
-			t.Fatalf("fresh clone of %d notes holds %v, want the remote's %v", notes, got, want)
+			t.Fatalf("fresh clone of %d notes holds %d refs, want %d", notes, len(got), len(want))
+		}
+		if _, err := b.Repo.Tip(t.Context(), sourceindex.LiveRef); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("fresh clone sync built %s eagerly: %v", sourceindex.LiveRef, err)
+		}
+		sourceTip, err := b.Repo.Tip(t.Context(), sourceindex.Ref)
+		if err != nil {
+			t.Fatalf("fresh clone sync missing placeholder %s: %v", sourceindex.Ref, err)
+		}
+		rev, err := b.ResolveRevision(t.Context(), sourceTip)
+		if err != nil || rev.ProjectionAvailable || rev.EntityRoot != "" {
+			t.Fatalf("fresh clone sync placeholder = %+v err=%v", rev, err)
+		}
+		db, err := bolt.Open(managed.Path(filepath.Join(b.Git.Dir, ".git")), 0o600, &bolt.Options{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seq uint64
+		if err := db.View(func(tx *bolt.Tx) error {
+			seq = tx.Bucket([]byte(managed.Format)).Sequence()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sequences[notes] = seq
+		if _, err := b.SourceHead(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 		revisions[notes] = gittest.Git(t, b.Git.Dir, "rev-list", "--count", sourceindex.Ref)
 	}
-	if revisions[40] != revisions[1] {
-		t.Fatalf("fresh clone wrote %s managed source revisions for 40 notes and %s for 1, want one transaction however many it creates", revisions[40], revisions[1])
+	if sequences[520] != sequences[1] {
+		t.Fatalf("fresh clone ran %d managed transactions for 520 notes and %d for 1, want one transaction however many it creates", sequences[520], sequences[1])
+	}
+	if revisions[520] != revisions[1] {
+		t.Fatalf("fresh clone wrote %s managed source revisions for 520 notes and %s for 1, want one revision on first source use", revisions[520], revisions[1])
 	}
 }
 
@@ -1753,5 +1855,49 @@ func TestSyncTouchesAnswersStampOnlyForAnswers(t *testing.T) {
 	}
 	if got := info.ModTime().UnixNano(); got <= t3 {
 		t.Fatalf("merge sync stamp = %d, want > %d", got, t3)
+	}
+}
+
+func TestSyncSmallTopUpDeltaConvergesAndKeepsUnchangedRefs(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+
+	var movedRef string
+	for i := range 80 {
+		note := createNote(t, a, fmt.Sprintf("seed %d", i))
+		if i == 0 {
+			movedRef = refs.For(model.KindNote, note.ID)
+		}
+	}
+	sync(t, a)
+	first := sync(t, b)
+	if first.Created != 80 || first.Reconciled != 80 {
+		t.Fatalf("cold sync report = %+v, want 80 created/reconciled", first)
+	}
+	noop := sync(t, b)
+	if noop != (ccsync.Report{Rounds: 1}) {
+		t.Fatalf("no-op sync report = %+v, want 1 round and zero changes", noop)
+	}
+
+	appendOps(t, a, movedRef, model.SetTitle{Title: "updated seed 0"})
+	added := createNote(t, a, "fresh top-up note")
+	addedRef := refs.For(model.KindNote, added.ID)
+	sync(t, a)
+
+	topup := sync(t, b)
+	if topup.Created != 1 || topup.FastForwarded != 1 || topup.Reconciled != 2 || topup.Rounds != 1 {
+		t.Fatalf("top-up sync report = %+v, want created=1 fast_forwarded=1 reconciled=2 rounds=1", topup)
+	}
+	snap, err := b.Load(t.Context(), movedRef)
+	if err != nil || snap.(model.Note).Title != "updated seed 0" {
+		t.Fatalf("moved ref after top-up = %v, %v", snap, err)
+	}
+	if _, err := b.Load(t.Context(), addedRef); err != nil {
+		t.Fatalf("added ref after top-up: %v", err)
+	}
+	after := sync(t, b)
+	if after != (ccsync.Report{Rounds: 1}) {
+		t.Fatalf("post-top-up no-op sync = %+v, want 1 round and zero changes", after)
 	}
 }

@@ -117,7 +117,7 @@ func (s *SourceObjects) ObjectType(sha model.SHA) (plumbing.ObjectType, error) {
 	if !errors.Is(err, plumbing.ErrObjectNotFound) {
 		return plumbing.InvalidObject, err
 	}
-	batch, err := s.repo.storage.scope.batch(s.repo.storage.backend)
+	batch, err := s.repo.storage.scope.batch(s.ctx, s.repo.storage.backend)
 	if err != nil {
 		return plumbing.InvalidObject, err
 	}

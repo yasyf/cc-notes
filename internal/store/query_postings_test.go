@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	bolt "go.etcd.io/bbolt"
@@ -335,5 +336,112 @@ func TestQueryMetadataReplacementPreservesUnchangedPostingPages(t *testing.T) {
 	}
 	if !reflect.DeepEqual(rows[0], replacement) {
 		t.Fatalf("updated indexed row = %#v; want %#v", rows[0], replacement)
+	}
+}
+
+func TestQueryGenerationBatchWritesBucketsInKeyOrder(t *testing.T) {
+	db := newQueryMetadataDB(t)
+	batch := make(queryGenerationBatch)
+	if err := db.Update(func(tx *bolt.Tx) error {
+		for i := 63; i >= 0; i-- {
+			id := model.EntityID(fmt.Sprintf("id-%03d", i))
+			switch i % 3 {
+			case 0:
+				row := projectQueryMetadata("binding", "tip", model.Answer{
+					ID:      id,
+					Title:   fmt.Sprintf("answer %d alpha beta", i),
+					Body:    fmt.Sprintf("body gamma %d", i),
+					Tags:    []string{"zebra", "alpha"},
+					Anchors: []model.Anchor{{Kind: "branch", Value: "main"}},
+				})
+				if err := batch.replaceMetadata(tx, row); err != nil {
+					return err
+				}
+			case 1:
+				row := projectQueryMetadata("binding", "tip", model.Task{
+					ID:        id,
+					Title:     fmt.Sprintf("task %d", i),
+					Labels:    []string{"beta", "alpha"},
+					Parent:    "parent-1",
+					BlockedBy: []model.EntityID{"blocker-2", "blocker-1"},
+				})
+				if err := batch.replaceMetadata(tx, row); err != nil {
+					return err
+				}
+			default:
+				row := projectQueryMetadata("binding", "tip", model.Doc{
+					ID:   id,
+					Tags: []string{"doc-tag"},
+				})
+				if err := batch.replaceMetadata(tx, row); err != nil {
+					return err
+				}
+			}
+		}
+		if err := batch.deleteMetadata(tx, "binding", "id-002"); err != nil {
+			return err
+		}
+		mutations, tipBatches := batch["binding"].ordered()
+		seenBuckets := make(map[string]bool)
+		var prevBucket, prevKey string
+		for i, mutation := range mutations {
+			bucket, key, ok := strings.Cut(mutation.Key, "/")
+			if !ok {
+				t.Fatalf("mutation key missing bucket prefix: %q", mutation.Key)
+			}
+			if i > 0 && mutation.Key <= mutations[i-1].Key {
+				t.Fatalf("mutations out of order at %d: %q <= %q", i, mutation.Key, mutations[i-1].Key)
+			}
+			if bucket != prevBucket {
+				if seenBuckets[bucket] {
+					t.Fatalf("bucket %q split across non-contiguous runs", bucket)
+				}
+				seenBuckets[bucket] = true
+				prevBucket = bucket
+				prevKey = key
+				continue
+			}
+			if key <= prevKey {
+				t.Fatalf("bucket %q keys out of order: %q <= %q", bucket, key, prevKey)
+			}
+			prevKey = key
+		}
+		for i, tb := range tipBatches {
+			if i > 0 && tb.kind <= tipBatches[i-1].kind {
+				t.Fatalf("tip batches out of order: %q <= %q", tb.kind, tipBatches[i-1].kind)
+			}
+			for j, change := range tb.changes {
+				if j > 0 && change.id <= tb.changes[j-1].id {
+					t.Fatalf("tip keys out of order for %s: %q <= %q", tb.kind, change.id, tb.changes[j-1].id)
+				}
+			}
+		}
+		return batch.flush(t.Context(), tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := labelMetadata(t, db, "binding", model.KindDoc, "doc-tag"); len(got) != 20 {
+		t.Fatalf("doc-tag rows = %d; want 20", len(got))
+	}
+	if got := labelMetadata(t, db, "binding", model.KindAnswer, "alpha"); len(got) != 22 {
+		t.Fatalf("answer alpha rows = %d; want 22", len(got))
+	}
+	if got := labelMetadata(t, db, "binding", model.KindTask, "beta"); len(got) != 21 {
+		t.Fatalf("task beta rows = %d; want 21", len(got))
+	}
+	if err := db.View(func(tx *bolt.Tx) error {
+		gen, err := readQueryGeneration(queryGenerationBinding(tx, "binding"), queryCurrentRoot)
+		if err != nil {
+			return err
+		}
+		if gen.Number != 1 || gen.Rows != 63 {
+			t.Fatalf("generation = %+v; want {Number:1 Rows:63}", gen)
+		}
+		if readQueryMetadata(tx, "binding", "id-002") != nil {
+			t.Fatal("deleted in-batch row survived flush")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

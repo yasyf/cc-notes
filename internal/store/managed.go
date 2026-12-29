@@ -8,24 +8,33 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/yasyf/cc-notes/internal/fold"
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
+	"github.com/yasyf/cc-notes/internal/sourceindex"
 	"github.com/yasyf/cc-notes/model"
 )
 
 var (
 	managedPendingKey          = []byte("pending")
 	managedAnswersStampOwedKey = []byte("answers-stamp-owed")
+	managedRebuildDeltaBucket  = []byte("rebuild-delta")
 )
 
 type answersStampHookKey struct{}
+
+const (
+	readChainsBatch      = 256
+	bulkRefTipsThreshold = 4
+)
 
 type managedIntent struct {
 	Updates  []gitcmd.RefUpdate `json:"updates"`
@@ -306,6 +315,20 @@ func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, sna
 		return rows, nil
 	}
 	cached := s.cache.entries(ctx, names)
+	var bulk, direct []int
+	for i, job := range jobs {
+		if job.snapshot == nil && job.parsed.Kind != model.KindLedger && job.update.Old == "" {
+			if _, ok := cached[string(job.update.New)]; !ok {
+				bulk = append(bulk, i)
+				continue
+			}
+		}
+		direct = append(direct, i)
+	}
+	if len(bulk) == 1 {
+		direct = append(direct, bulk[0])
+		bulk = nil
+	}
 	readers := make([]*Store, min(listConcurrency, len(jobs)))
 	for i := range readers {
 		repo, err := s.openRecordsReader()
@@ -323,21 +346,79 @@ func (s *Store) managedRows(ctx context.Context, updates []gitcmd.RefUpdate, sna
 			_ = reader.Repo.ReleaseHeldPacks()
 		}
 	}()
-	var next atomic.Int64
+	var nextBulk, nextDirect atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	for _, reader := range readers {
 		g.Go(func() error {
-			for idx := next.Add(1) - 1; idx < int64(len(jobs)); idx = next.Add(1) - 1 {
-				if err := gctx.Err(); err != nil {
+			wctx, pool := gitobj.WithReaders(gctx)
+			defer func() { _ = pool.Close() }()
+			for {
+				if err := wctx.Err(); err != nil {
 					return err
 				}
-				row, err := s.projectManagedRow(gctx, reader, jobs[idx], cached, publications)
+				start := int(nextBulk.Add(readChainsBatch) - readChainsBatch)
+				if start >= len(bulk) {
+					break
+				}
+				end := min(start+readChainsBatch, len(bulk))
+				chunk := bulk[start:end]
+				if err := reader.CheckRecords(); err != nil {
+					return err
+				}
+				tips := make([]model.SHA, len(chunk))
+				for i, idx := range chunk {
+					tips[i] = jobs[idx].update.New
+				}
+				chains, err := reader.Repo.ReadChains(wctx, tips)
+				if err != nil {
+					if wctx.Err() != nil {
+						return wctx.Err()
+					}
+					if checkErr := reader.CheckRecords(); checkErr != nil {
+						return checkErr
+					}
+					for _, idx := range chunk {
+						row, rowErr := s.projectManagedRow(wctx, reader, jobs[idx], cached, publications)
+						if rowErr != nil {
+							return rowErr
+						}
+						rows[idx] = row
+					}
+					continue
+				}
+				for i, idx := range chunk {
+					job := jobs[idx]
+					snapshot, err := fold.Fold(chains[i])
+					if err != nil {
+						return fmt.Errorf("load at %s: %w", job.update.New, err)
+					}
+					if snapshot.EntityID() != job.parsed.ID || snapshot.Meta().Kind != job.parsed.Kind {
+						return fmt.Errorf("managed projection differs from %s", job.update.Ref)
+					}
+					if work, ok := wctx.Value(answerCorpusMetadataWorkKey{}).(*atomic.Int64); ok {
+						work.Add(1)
+					}
+					if publications != nil {
+						publications.add(foldChainPublication(job.update.New, snapshot, chains[i]))
+					}
+					rows[idx] = projectQueryMetadata(job.binding, job.update.New, snapshot)
+				}
+			}
+			for {
+				if err := wctx.Err(); err != nil {
+					return err
+				}
+				pos := int(nextDirect.Add(1) - 1)
+				if pos >= len(direct) {
+					return nil
+				}
+				idx := direct[pos]
+				row, err := s.projectManagedRow(wctx, reader, jobs[idx], cached, publications)
 				if err != nil {
 					return err
 				}
 				rows[idx] = row
 			}
-			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
@@ -379,7 +460,7 @@ func (s *Store) projectManagedRow(ctx context.Context, reader *Store, job manage
 }
 
 // ImportFetchedRef adopts the supplied canonical entity tip into managed authority
-// without moving it, publishing its query metadata and retained source projection.
+// without moving it, publishing its query metadata.
 func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip model.SHA) error {
 	if _, err := refs.Parse(ref); err != nil {
 		return err
@@ -388,12 +469,14 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 		return errors.New("import fetched ref: empty expected tip")
 	}
 	updates := []gitcmd.RefUpdate{{Ref: ref, Old: expectedTip, New: expectedTip}}
-	preparation, err := s.prepareManaged(ctx, updates, nil)
+	publications := newFoldPublicationBatch(ctx, s.cache)
+	defer publications.discard()
+	rows, err := s.managedRows(ctx, updates, nil, publications)
 	if err != nil {
 		return err
 	}
 	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) {
-		intent, err := s.buildManagedIntent(ctx, db, updates, preparation)
+		intent, err := s.buildDeferredManagedIntent(ctx, db, updates, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -401,7 +484,7 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 		return intent, nil
 	})
 	if err == nil || Published(err) {
-		s.cacheFolds(ctx, preparation.Folds)
+		publications.flush()
 	}
 	return err
 }
@@ -410,34 +493,72 @@ func (s *Store) ImportFetchedRef(ctx context.Context, ref string, expectedTip mo
 // once the transaction stands caches every snapshot its preparation folded, so
 // the next fetch of those refs extends them instead of refolding their history.
 func (s *Store) PublishFetchedRefs(ctx context.Context, updates []gitcmd.RefUpdate) error {
-	preparation, err := s.prepareManaged(ctx, updates, nil)
+	publications := newFoldPublicationBatch(ctx, s.cache)
+	defer publications.discard()
+	rows, err := s.managedRows(ctx, updates, nil, publications)
 	if err != nil {
 		return err
 	}
-	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildManagedIntent(ctx, db, updates, preparation) })
+	err = s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(ctx, db, updates, rows) })
 	if err == nil || Published(err) {
-		s.cacheFolds(ctx, preparation.Folds)
+		publications.flush()
 	}
 	return err
-}
-
-func (s *Store) cacheFolds(ctx context.Context, folds []*cachePublication) {
-	batch := newFoldPublicationBatch(ctx, s.cache)
-	for _, publication := range folds {
-		batch.add(publication)
-	}
-	batch.flush()
 }
 
 func (s *Store) publishManaged(ctx context.Context, updates []gitcmd.RefUpdate, snapshots map[model.SHA]model.Snapshot) error {
 	if len(updates) == 0 {
 		return errors.New("update refs: no updates")
 	}
-	preparation, err := s.prepareManaged(ctx, updates, snapshots)
+	rows, err := s.managedRows(ctx, updates, snapshots, nil)
 	if err != nil {
 		return err
 	}
-	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildManagedIntent(ctx, db, updates, preparation) })
+	return s.managedWrite(ctx, func(db *bolt.DB) (*managedIntent, error) { return s.buildDeferredManagedIntent(ctx, db, updates, rows) })
+}
+
+func (s *Store) buildDeferredManagedIntent(ctx context.Context, db *bolt.DB, updates []gitcmd.RefUpdate, rows []queryMetadata) (*managedIntent, error) {
+	var needHead bool
+	if err := db.View(func(tx *bolt.Tx) error {
+		if err := s.validateManagedQueryGenerations(tx, updates); err != nil {
+			return err
+		}
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		if len(root.Get(sourceHeadKey)) == 0 {
+			needHead = true
+			return nil
+		}
+		if root.Get(sourceRebuildKey) == nil {
+			_, err = sourceRevision(tx, "")
+			return err
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if !needHead {
+		return &managedIntent{Updates: updates, Rows: rows}, nil
+	}
+	placeholder, err := s.writeDeferredSourceRevision(ctx, sourceindex.Revision{}, nil, false, true)
+	if err != nil {
+		return nil, err
+	}
+	actualHead, err := s.sourceRefTip(ctx, sourceindex.Ref)
+	if err != nil {
+		return nil, err
+	}
+	derived, err := s.reconcileLiveSourceUpdate(ctx, []gitcmd.RefUpdate{{Ref: sourceindex.Ref, Old: actualHead, New: placeholder.Token}}, "")
+	if err != nil {
+		return nil, err
+	}
+	return &managedIntent{
+		Updates: slices.Concat(updates, derived),
+		Rows:    rows,
+		Source:  &sourcePublication{Revision: &placeholder},
+	}, nil
 }
 
 func (s *Store) buildManagedIntent(ctx context.Context, db *bolt.DB, updates []gitcmd.RefUpdate, preparation *managedPreparation) (*managedIntent, error) {
@@ -550,12 +671,47 @@ func (s *Store) trailsAuthority(ctx context.Context, authoritative, tip model.SH
 	return s.Repo.IsAncestor(ctx, tip, authoritative)
 }
 
+func (s *Store) bulkRefTips(ctx context.Context, names []string) (map[string]model.SHA, error) {
+	if len(names) <= bulkRefTipsThreshold {
+		tips := make(map[string]model.SHA, len(names))
+		for _, name := range names {
+			tip, err := s.Repo.Tip(ctx, name)
+			if errors.Is(err, gitobj.ErrRefNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			tips[name] = tip
+		}
+		return tips, nil
+	}
+	prefixes := make([]string, 0, 4)
+	hasEntity := false
+	seen := make(map[string]struct{})
+	for _, name := range names {
+		if strings.HasPrefix(name, refs.Namespace) {
+			if !hasEntity {
+				hasEntity = true
+				prefixes = append(prefixes, refs.Namespace)
+			}
+			continue
+		}
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			prefixes = append(prefixes, name)
+		}
+	}
+	return s.Repo.ListPrefixes(ctx, prefixes...)
+}
+
 // restoreTrailing re-points each of names a git command deleted, or rewound to
 // an ancestor of its authority tip, back at that tip under lock, so the
 // records refs again hold every entry the authority published; it returns how
 // many it restored.
 func (s *Store) restoreTrailing(ctx context.Context, lock *os.File, db *bolt.DB, names []string) (int, error) {
 	authoritative := make(map[string]model.SHA, len(names))
+	var check []string
 	if err := db.View(func(tx *bolt.Tx) error {
 		root, err := managedRoot(tx)
 		if err != nil {
@@ -563,21 +719,31 @@ func (s *Store) restoreTrailing(ctx context.Context, lock *os.File, db *bolt.DB,
 		}
 		tips := root.Bucket([]byte("refs"))
 		for _, name := range names {
-			authoritative[name] = model.SHA(tips.Get([]byte(name)))
+			if _, dup := authoritative[name]; dup {
+				continue
+			}
+			if _, err := refs.Parse(name); err != nil {
+				continue
+			}
+			if auth := model.SHA(tips.Get([]byte(name))); auth != "" {
+				authoritative[name] = auth
+				check = append(check, name)
+			}
 		}
 		return nil
 	}); err != nil {
 		return 0, err
 	}
+	if len(check) == 0 {
+		return 0, nil
+	}
+	current, err := s.bulkRefTips(ctx, check)
+	if err != nil {
+		return 0, err
+	}
 	var restores []gitcmd.RefUpdate
-	for _, name := range names {
-		if _, err := refs.Parse(name); err != nil {
-			continue
-		}
-		tip, err := s.Repo.Tip(ctx, name)
-		if err != nil && !errors.Is(err, gitobj.ErrRefNotFound) {
-			return 0, err
-		}
+	for _, name := range check {
+		tip := current[name]
 		trailing, err := s.trailsAuthority(ctx, authoritative[name], tip)
 		if err != nil {
 			return 0, err
@@ -658,6 +824,26 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 		if _, err := s.restoreTrailing(ctx, lock, db, names); err != nil {
 			return err
 		}
+		authoritative := make(map[string]model.SHA, len(intent.Updates))
+		if err := db.View(func(tx *bolt.Tx) error {
+			root, err := managedRoot(tx)
+			if err != nil {
+				return err
+			}
+			tips := root.Bucket([]byte("refs"))
+			for _, update := range intent.Updates {
+				if _, parseErr := refs.Parse(update.Ref); parseErr == nil {
+					authoritative[update.Ref] = model.SHA(tips.Get([]byte(update.Ref)))
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		currentTips, err := s.bulkRefTips(ctx, names)
+		if err != nil {
+			return err
+		}
 		intent.Before = make([]model.SHA, len(intent.Updates))
 		seen := make(map[string]struct{}, len(intent.Updates))
 		for i, update := range intent.Updates {
@@ -665,36 +851,22 @@ func (s *Store) publishManagedIntent(ctx context.Context, build func(*bolt.DB) (
 				return fmt.Errorf("duplicate managed ref %s", update.Ref)
 			}
 			seen[update.Ref] = struct{}{}
-			tip, err := s.Repo.Tip(ctx, update.Ref)
-			if err != nil && !errors.Is(err, gitobj.ErrRefNotFound) {
-				return err
-			}
-			if _, parseErr := refs.Parse(update.Ref); parseErr == nil {
+			tip := currentTips[update.Ref]
+			if auth, ok := authoritative[update.Ref]; ok {
 				if intent.Imported == update.Ref {
 					if update.Old != update.New || update.New != tip {
 						return fmt.Errorf("import fetched ref %s: %w", update.Ref, gitcmd.ErrCASMismatch)
 					}
 				}
-				var authoritative model.SHA
-				if err := db.View(func(tx *bolt.Tx) error {
-					root, err := managedRoot(tx)
-					if err != nil {
-						return err
-					}
-					authoritative = model.SHA(root.Bucket([]byte("refs")).Get([]byte(update.Ref)))
-					return nil
-				}); err != nil {
-					return err
-				}
-				if authoritative != tip {
+				if auth != tip {
 					extended := false
 					if tip != "" {
-						if extended, err = s.extendsAuthority(ctx, authoritative, tip); err != nil {
+						if extended, err = s.extendsAuthority(ctx, auth, tip); err != nil {
 							return err
 						}
 					}
 					if !extended {
-						return fmt.Errorf("%s moved outside cc-notes to %s, off its managed tip %s; `git update-ref %s %s` restores cc-notes' copy, `cc-notes reindex` keeps git's: %w", update.Ref, tip, authoritative, update.Ref, authoritative, ErrDiverged)
+						return fmt.Errorf("%s moved outside cc-notes to %s, off its managed tip %s; `git update-ref %s %s` restores cc-notes' copy, `cc-notes reindex` keeps git's: %w", update.Ref, tip, auth, update.Ref, auth, ErrDiverged)
 					}
 					if intent.Imported != update.Ref {
 						return &managedDrift{ref: update.Ref, tip: tip}
@@ -756,15 +928,21 @@ func (s *Store) recoverPending(ctx context.Context, db *bolt.DB) (bool, error) {
 	if err := json.Unmarshal(data, &intent); err != nil {
 		return false, errors.Join(managed.ErrReindex, err)
 	}
+	data = nil
 	if len(intent.Updates) == 0 || len(intent.Before) != len(intent.Updates) {
 		return false, managed.ErrReindex
 	}
+	names := make([]string, len(intent.Updates))
+	for i, update := range intent.Updates {
+		names[i] = update.Ref
+	}
+	currentTips, err := s.bulkRefTips(ctx, names)
+	if err != nil {
+		return false, err
+	}
 	applied, unchanged := true, true
 	for i, update := range intent.Updates {
-		tip, err := s.Repo.Tip(ctx, update.Ref)
-		if err != nil && !errors.Is(err, gitobj.ErrRefNotFound) {
-			return false, err
-		}
+		tip := currentTips[update.Ref]
 		applied = applied && tip == update.New
 		unchanged = unchanged && tip == intent.Before[i]
 	}
@@ -835,14 +1013,22 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	}
 	tips := root.Bucket([]byte("refs"))
 	key := querySourceKey(s.queryMetadataBindingName(model.KindAnswer))
-	cursor := model.SHA(root.Get(key))
-	current := model.SHA(root.Get(sourceHeadKey))
+	cursor := bytes.Clone(root.Get(key))
+	beforeToken := bytes.Clone(root.Get(sourceHeadKey))
 	prefix := []byte(refs.Root(model.KindAnswer))
 	first, _ := tips.Cursor().Seek(prefix)
-	initialize := cursor == "" && !bytes.HasPrefix(first, prefix)
+	initialize := len(cursor) == 0 && !bytes.HasPrefix(first, prefix)
+	markDirty := (intent.Source == nil || intent.Source.Revision == nil) && len(root.Get(sourceHeadKey)) > 0 && root.Get(sourceRebuildKey) == nil
+	var dirty *bolt.Bucket
+	rebuildDelta := root.Bucket(managedRebuildDeltaBucket)
+	updates := intent.Updates
+	if len(updates) > 1 && !slices.IsSortedFunc(updates, func(a, b gitcmd.RefUpdate) int { return bytes.Compare([]byte(a.Ref), []byte(b.Ref)) }) {
+		updates = slices.Clone(updates)
+		slices.SortFunc(updates, func(a, b gitcmd.RefUpdate) int { return bytes.Compare([]byte(a.Ref), []byte(b.Ref)) })
+	}
 	writes, _ := ctx.Value(managedRowWriteWorkKey{}).(*atomic.Int64)
 	batch := make(queryGenerationBatch)
-	for _, update := range intent.Updates {
+	for _, update := range updates {
 		parsed, err := refs.Parse(update.Ref)
 		if errors.Is(err, refs.ErrNotCCNotes) {
 			continue
@@ -864,6 +1050,22 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 		} else if err := tips.Put([]byte(update.Ref), []byte(update.New)); err != nil {
 			return err
 		}
+		if markDirty {
+			if dirty == nil {
+				dirty, err = root.CreateBucketIfNotExists(sourceDirtyBucket)
+				if err != nil {
+					return err
+				}
+			}
+			if err := dirty.Put([]byte(update.Ref), nil); err != nil {
+				return err
+			}
+		}
+		if rebuildDelta != nil {
+			if err := rebuildDelta.Put([]byte(update.Ref), nil); err != nil {
+				return err
+			}
+		}
 	}
 	for _, row := range intent.Rows {
 		if err := ctx.Err(); err != nil {
@@ -882,8 +1084,8 @@ func (s *Store) applyManaged(ctx context.Context, tx *bolt.Tx, intent managedInt
 	if err := applySource(tx, intent.Source); err != nil {
 		return err
 	}
-	if initialize || cursor != "" && cursor == current {
-		if err := root.Put(key, root.Get(sourceHeadKey)); err != nil {
+	if initialize || len(cursor) > 0 && bytes.Equal(cursor, beforeToken) {
+		if err := root.Put(key, bytes.Clone(root.Get(sourceHeadKey))); err != nil {
 			return err
 		}
 	}

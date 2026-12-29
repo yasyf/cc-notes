@@ -16,6 +16,9 @@ import (
 func TestSourceBulkSnapshotMatchesIncrementalRoots(t *testing.T) {
 	s := initStore(t)
 	project := create(t, s, []model.Op{model.CreateProject{Nonce: model.NewNonce(), Title: "project"}})
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	sprint := create(t, s, []model.Op{model.CreateSprint{Nonce: model.NewNonce(), Title: "sprint", Project: project.EntityID()}})
 	create(t, s, []model.Op{model.CreateTask{Nonce: model.NewNonce(), Title: "task", Type: model.TypeTask}, model.SetSprint{Sprint: sprint.EntityID()}, model.SetProject{Project: project.EntityID()}})
 	note := create(t, s, noteOps("attachment"))
@@ -24,6 +27,9 @@ func TestSourceBulkSnapshotMatchesIncrementalRoots(t *testing.T) {
 	other := create(t, s, docOps("conflicting attachment size"))
 	attach(t, s, refs.For(model.KindDoc, other.EntityID()), "trace", oid, 2)
 	deleted := create(t, s, noteOps("deleted"))
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.Append(t.Context(), refs.For(model.KindNote, deleted.EntityID()), []model.Op{model.DeleteNote{}}); err != nil {
 		t.Fatal(err)
 	}

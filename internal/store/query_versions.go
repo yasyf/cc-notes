@@ -101,6 +101,11 @@ func (r *retainedQuery) scan(prefix []byte, visit func(key, value []byte) error)
 // then prunes the versions neither it nor the active generation can see. A
 // generation whose mutations change nothing keeps its number.
 func advanceQueryGeneration(ctx context.Context, binding *bolt.Bucket, mutations []sourcegraph.Mutation, added, removed uint64) error {
+	slices.SortFunc(mutations, func(a, b sourcegraph.Mutation) int { return cmp.Compare(a.Key, b.Key) })
+	return advanceSortedQueryGeneration(ctx, binding, mutations, added, removed)
+}
+
+func advanceSortedQueryGeneration(ctx context.Context, binding *bolt.Bucket, mutations []sourcegraph.Mutation, added, removed uint64) error {
 	versions, err := binding.CreateBucketIfNotExists(queryVersionsBucket)
 	if err != nil {
 		return err
@@ -114,12 +119,22 @@ func advanceQueryGeneration(ctx context.Context, binding *bolt.Bucket, mutations
 		return err
 	}
 	next, changed := current.Number+1, false
-	slices.SortFunc(mutations, func(a, b sourcegraph.Mutation) int { return cmp.Compare(a.Key, b.Key) })
-	for _, mutation := range mutations {
+	first, _ := versions.Cursor().First()
+	empty := first == nil
+	if empty {
+		versions.FillPercent = 0.9
+	}
+	for i, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		applied, err := applyQueryVersion(versions, deaths, next, mutation)
+		var applied bool
+		if empty && !mutation.Delete && (i == 0 || mutation.Key != mutations[i-1].Key) {
+			applied = true
+			err = versions.Put([]byte(mutation.Key), encodeSingleQueryVersion(next, mutation.Value))
+		} else {
+			applied, err = applyQueryVersion(versions, deaths, next, mutation)
+		}
 		if err != nil {
 			return err
 		}
@@ -141,6 +156,14 @@ func advanceQueryGeneration(ctx context.Context, binding *bolt.Bucket, mutations
 		floor = min(floor, active.Number)
 	}
 	return pruneQueryVersions(ctx, versions, deaths, floor)
+}
+
+func encodeSingleQueryVersion(born uint64, value []byte) []byte {
+	data := make([]byte, 0, 16+binary.MaxVarintLen64+len(value))
+	data = binary.BigEndian.AppendUint64(data, born)
+	data = binary.BigEndian.AppendUint64(data, 0)
+	data = binary.AppendUvarint(data, uint64(len(value)))
+	return append(data, value...)
 }
 
 func putQueryGeneration(binding *bolt.Bucket, key []byte, generation queryGeneration) error {

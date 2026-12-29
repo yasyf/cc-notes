@@ -93,7 +93,7 @@ func (c *Client) publishedRefs(ctx context.Context) (map[string]bool, error) {
 
 func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]WithheldEntity, error) {
 	secluded, err := c.s.Secluded()
-	if err != nil {
+	if err != nil || len(secluded) == 0 {
 		return nil, err
 	}
 	tips, err := c.s.ManagedTips(ctx, prefix)

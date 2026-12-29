@@ -332,6 +332,9 @@ func TestAnswerFeedStaleBindingCatchUpViaSynchronizeSource(t *testing.T) {
 	ctx := t.Context()
 	labels := []string{"scope:durable", "program:test"}
 	corpusAnswer(t, s, "before", "one", labels, nil)
+	if _, err := s.SourceHead(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	q, db := openAnswerMetadataDB(ctx, t, s, true)
 	var beforeToken []byte
@@ -354,6 +357,9 @@ func TestAnswerFeedStaleBindingCatchUpViaSynchronizeSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	caught := corpusAnswer(t, s, "caught up", "synced via source", labels, nil)
+	if _, err := s.SourceHead(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	_, db = openAnswerMetadataDB(ctx, t, s, false)
 	if err := db.Update(func(tx *bolt.Tx) error {

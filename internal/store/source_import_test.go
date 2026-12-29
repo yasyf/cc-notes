@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/gittest"
+	"github.com/yasyf/cc-notes/internal/managed"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/sourcegraph"
 	"github.com/yasyf/cc-notes/internal/sourceindex"
@@ -142,5 +144,47 @@ func TestHistoricalAppliedImportPinsAggregateAcrossGCAndRepeatImport(t *testing.
 	}
 	if err := s.Reindex(t.Context()); err != nil {
 		t.Fatalf("acknowledged metadata import=%v", err)
+	}
+}
+
+func TestReindexAllowsLiveSourceRefWithoutV2Head(t *testing.T) {
+	s := initStore(t)
+	snapshot := create(t, s, noteOps("live ref note"))
+	tip := snapshot.Meta().Head
+	var updates []gitcmd.RefUpdate
+	if oldHead, err := s.sourceRefTip(t.Context(), sourceindex.Ref); err != nil {
+		t.Fatal(err)
+	} else if oldHead != "" {
+		updates = append(updates, gitcmd.RefUpdate{Ref: sourceindex.Ref, Old: oldHead})
+	}
+	oldLive, err := s.sourceRefTip(t.Context(), sourceindex.LiveRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates = append(updates, gitcmd.RefUpdate{Ref: sourceindex.LiveRef, Old: oldLive, New: tip})
+	if err := s.RecordsGit.UpdateRefs(t.Context(), updates); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(managed.Path(s.recordsCommonDir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err := s.Reindex(t.Context()); err != nil {
+		t.Fatalf("Reindex with live source ref and no v2 head: %v", err)
+	}
+	ref := refs.For(model.KindNote, snapshot.EntityID())
+	tips, err := s.ManagedTips(t.Context(), refs.Root(model.KindNote))
+	if err != nil {
+		t.Fatalf("ManagedTips: %v", err)
+	}
+	if tips[ref] != tip {
+		t.Fatalf("ManagedTips[%s] = %s; want %s", ref, tips[ref], tip)
+	}
+	head, err := s.SourceHead(t.Context())
+	if err != nil {
+		t.Fatalf("SourceHead: %v", err)
+	}
+	gotLive, err := s.Repo.Tip(t.Context(), sourceindex.LiveRef)
+	if err != nil || gotLive != head.RetentionRoot {
+		t.Fatalf("LiveRef = %s err=%v; want %s", gotLive, err, head.RetentionRoot)
 	}
 }

@@ -141,12 +141,18 @@ func TestWatchEntityAppend(t *testing.T) {
 		t.Fatalf("baseline scan: %v", err)
 	}
 
+	if _, err := s.SourceHead(ctx); err != nil {
+		t.Fatal(err)
+	}
 	before, err := s.Repo.Tip(ctx, sourceindex.LiveRef)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Append(ctx, refs.For(model.KindTask, task.ID), []model.Op{model.SetStatus{Status: model.StatusDone}}); err != nil {
 		t.Fatalf("append: %v", err)
+	}
+	if _, err := s.SourceHead(ctx); err != nil {
+		t.Fatal(err)
 	}
 	after, err := s.Repo.Tip(ctx, sourceindex.LiveRef)
 	if err != nil || after == before {

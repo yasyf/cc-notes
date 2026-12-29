@@ -3,6 +3,7 @@ package gitobj
 import (
 	"bufio"
 	"bytes"
+	"compress/zlib"
 	"crypto/sha1" //nolint:gosec // G505: git's pack and index trailers are SHA-1.
 	"encoding/binary"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-git/go-git/v5/plumbing"
@@ -54,8 +56,17 @@ const (
 )
 
 var (
-	packMagic  = []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2}
-	indexMagic = []byte{0xff, 't', 'O', 'c', 0, 0, 0, 2}
+	packMagic    = []byte{'P', 'A', 'C', 'K', 0, 0, 0, 2}
+	indexMagic   = []byte{0xff, 't', 'O', 'c', 0, 0, 0, 2}
+	packZlibPool = sync.Pool{
+		New: func() any {
+			writer, err := zlib.NewWriterLevel(io.Discard, zlib.BestSpeed)
+			if err != nil {
+				panic(err)
+			}
+			return writer
+		},
+	}
 )
 
 // objectBuffer holds the objects one source scope wrote until the scope succeeds.
@@ -207,8 +218,13 @@ func encodePack(objects []plumbing.EncodedObject) ([]byte, []packEntry, error) {
 	if err := binary.Write(&pack, binary.BigEndian, uint32(len(objects))); err != nil { //nolint:gosec // G115: a scope holds far fewer than 2^32 objects.
 		return nil, nil, err
 	}
-	compressor := gitsync.GetZlibWriter(&pack)
-	defer gitsync.PutZlibWriter(compressor)
+	compressor := packZlibPool.Get().(*zlib.Writer)
+	defer func() {
+		compressor.Reset(io.Discard)
+		packZlibPool.Put(compressor)
+	}()
+	copyBuf := gitsync.GetByteSlice()
+	defer gitsync.PutByteSlice(copyBuf)
 	entries := make([]packEntry, 0, len(objects))
 	for _, value := range objects {
 		offset := pack.Len()
@@ -221,7 +237,7 @@ func encodePack(objects []plumbing.EncodedObject) ([]byte, []packEntry, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		_, copyErr := io.Copy(compressor, reader)
+		_, copyErr := io.CopyBuffer(compressor, reader, *copyBuf)
 		if err := errors.Join(copyErr, reader.Close(), compressor.Close()); err != nil {
 			return nil, nil, err
 		}

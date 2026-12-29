@@ -15,6 +15,9 @@ import (
 func TestPublicationAdoptsSourceHeadAnotherAuthorityAdvanced(t *testing.T) {
 	s := initStore(t)
 	note := create(t, s, noteOps("adopted source head"))
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	ref := refs.For(model.KindNote, note.EntityID())
 	path := managed.Path(s.recordsCommonDir)
 	behind, err := os.ReadFile(path)
@@ -23,6 +26,9 @@ func TestPublicationAdoptsSourceHeadAnotherAuthorityAdvanced(t *testing.T) {
 	}
 	foreign, err := s.Append(t.Context(), ref, []model.Op{model.SetBody{Body: "written through another authority"}})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SourceHead(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, behind, 0o600); err != nil {
@@ -48,11 +54,17 @@ func TestPublicationAdoptsSourceHeadAnotherAuthorityAdvanced(t *testing.T) {
 func TestPublicationRefusesSourceHeadThatDoesNotDescend(t *testing.T) {
 	s := initStore(t)
 	create(t, s, noteOps("first"))
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	earlier, err := s.Repo.Tip(t.Context(), sourceindex.Ref)
 	if err != nil {
 		t.Fatal(err)
 	}
 	create(t, s, noteOps("second"))
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	later, err := s.Repo.Tip(t.Context(), sourceindex.Ref)
 	if err != nil {
 		t.Fatal(err)

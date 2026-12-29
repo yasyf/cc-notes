@@ -44,6 +44,9 @@ var (
 	// ErrRemoteRejected reports a push the remote refused for a reason other
 	// than a non-fast-forward, such as a failed server-side ref update.
 	ErrRemoteRejected = errors.New("remote rejected")
+	// ErrRemoteRefNotFound reports a fetch of a named ref the remote no longer
+	// advertises.
+	ErrRemoteRefNotFound = errors.New("remote ref not found")
 	// ErrDetachedHead reports that HEAD is not a symbolic ref.
 	ErrDetachedHead = errors.New("detached HEAD")
 	// ErrRevNotFound reports a rev that names no commit.
@@ -71,6 +74,8 @@ var nonFFPatterns = []string{"non-fast-forward", "fetch first", "[rejected]"}
 // is at <x> but expected <y>)": another push moved the ref after the remote
 // advertised it, a non-fast-forward the remote caught late.
 var remoteMovedPatterns = append(slices.Clone(nonFFPatterns), "but expected")
+
+var remoteRefNotFoundPatterns = []string{"couldn't find remote ref"}
 
 // Git runs the system git binary against one repository. A checkout handle
 // (the zero value plus Dir) runs with -C Dir under the inherited environment,
@@ -209,7 +214,7 @@ func (g Git) environ(env []string) []string {
 		routes = append(routes, "GIT_OBJECT_DIRECTORY="+filepath.Join(g.scratch, "objects"), "GIT_SHALLOW_FILE="+filepath.Join(g.scratch, "shallow"), noLazyFetchEnv)
 	}
 	if g.refStore != "" {
-		routes = append(routes, "GIT_REFERENCE_BACKEND=files://"+g.refStore)
+		routes = append(routes, "GIT_REFERENCE_BACKEND="+g.refStore)
 	}
 	if len(routes) == 0 {
 		return env
@@ -746,6 +751,9 @@ func (g Git) Fetch(ctx context.Context, remote string, refspecs ...string) error
 	if err = classify(err, ErrNonFastForward, nonFFPatterns); err != nil && !errors.Is(err, ErrNonFastForward) {
 		err = classify(err, ErrCASMismatch, casPatterns)
 	}
+	if err != nil && !errors.Is(err, ErrNonFastForward) && !errors.Is(err, ErrCASMismatch) {
+		err = classify(err, ErrRemoteRefNotFound, remoteRefNotFoundPatterns)
+	}
 	if err != nil {
 		return fmt.Errorf("fetch %s: %w", remote, err)
 	}
@@ -765,6 +773,9 @@ func (g Git) FetchTracked(ctx context.Context, remote string, tracked map[string
 		return fmt.Errorf("fetch %s: %w", remote, err)
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	if len(tracked) == 0 {
+		return g.fetchTrackedEmpty(ctx, dir, remote, refspecs...)
+	}
 	var packed strings.Builder
 	for _, ref := range slices.Sorted(maps.Keys(tracked)) {
 		fmt.Fprintf(&packed, "%s %s\n", tracked[ref], ref)
@@ -773,7 +784,7 @@ func (g Git) FetchTracked(ctx context.Context, remote string, tracked map[string
 		return fmt.Errorf("fetch %s: %w", remote, err)
 	}
 	scoped := g
-	scoped.refStore = dir
+	scoped.refStore = "files://" + dir
 	if err := scoped.Fetch(ctx, remote, refspecs...); err != nil {
 		return err
 	}
@@ -794,6 +805,45 @@ func (g Git) FetchTracked(ctx context.Context, remote string, tracked map[string
 	}
 	if len(updates) == 0 {
 		return nil
+	}
+	return g.UpdateRefs(ctx, updates)
+}
+
+func (g Git) fetchTrackedEmpty(ctx context.Context, dir, remote string, refspecs ...string) error {
+	tablesPath := filepath.Join(dir, "reftable", "tables.list")
+	if err := os.MkdirAll(filepath.Dir(tablesPath), 0o700); err != nil {
+		return fmt.Errorf("fetch %s: %w", remote, err)
+	}
+	if err := os.WriteFile(tablesPath, nil, 0o600); err != nil {
+		return fmt.Errorf("fetch %s: %w", remote, err)
+	}
+	scoped := g
+	scoped.refStore = "reftable://" + dir
+	if err := scoped.Fetch(ctx, remote, refspecs...); err != nil {
+		return err
+	}
+	tables, err := os.ReadFile(tablesPath) //nolint:gosec // G304: tablesPath is a fixed child of this fetch's scratch directory.
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", remote, err)
+	}
+	if len(bytes.TrimSpace(tables)) == 0 {
+		return nil
+	}
+	out, err := scoped.probe(ctx, "", "for-each-ref", "--format=%(objectname) %(refname)")
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", remote, err)
+	}
+	lines := nonEmptyLines(out)
+	if len(lines) == 0 {
+		return nil
+	}
+	updates := make([]RefUpdate, 0, len(lines))
+	for _, line := range lines {
+		tip, ref, ok := strings.Cut(line, " ")
+		if !ok {
+			return fmt.Errorf("fetch %s: malformed ref %q", remote, line)
+		}
+		updates = append(updates, RefUpdate{Ref: ref, New: model.SHA(tip)})
 	}
 	return g.UpdateRefs(ctx, updates)
 }

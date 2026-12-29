@@ -51,9 +51,9 @@ const (
 	// concurrent local writers.
 	maxRefAttempts = 16
 	// refConcurrency bounds the per-ref fan-out of reconcile.
-	refConcurrency = 8
-	// createBatch bounds the refs one managed transaction creates.
-	createBatch = 512
+	refConcurrency  = 8
+	createBatch     = 4096
+	smallFetchLimit = 64
 	// contendedBackoffBase scales the jitter before a round that follows a
 	// push another writer beat.
 	contendedBackoffBase = 250 * time.Millisecond
@@ -263,21 +263,14 @@ func converge(ctx context.Context, s *store.Store, remote string, full bool, pre
 	trackingScope := trackingPrefix + strings.TrimPrefix(prefix, namespace)
 	fetchSpec := "+" + prefix + "*:" + trackingScope + "*"
 	for round := 1; round <= maxRounds; round++ {
-		before, err := trackingView(ctx, s, trackingScope)
-		if err != nil {
-			return e.report(round, 0), fmt.Errorf("sync %s: %w", remote, err)
-		}
-		checkpoints, err := refreshTracking(ctx, s, remote, prefix, trackingPrefix, trackingScope, fetchSpec)
+		refreshed, err := refreshTracking(ctx, s, remote, prefix, trackingPrefix, trackingScope, fetchSpec)
 		switch {
 		case errors.Is(err, gitcmd.ErrCASMismatch):
 			continue
 		case err != nil:
 			return e.report(round, 0), fmt.Errorf("sync %s: %w", remote, err)
 		}
-		after, err := trackingView(ctx, s, trackingScope)
-		if err != nil {
-			return e.report(round, 0), fmt.Errorf("sync %s: %w", remote, err)
-		}
+		before, after := refreshed.before, refreshed.after
 		scope := after
 		if !full {
 			scope, err = e.changed(ctx, before, after)
@@ -303,7 +296,7 @@ func converge(ctx context.Context, s *store.Store, remote string, full bool, pre
 		pending = unblocked
 		switch pushed, err := e.push(ctx, pending); {
 		case err == nil:
-			if err := e.pushCheckpoints(ctx, checkpoints, secluded); err != nil {
+			if err := e.pushCheckpoints(ctx, refreshed.checkpoints, secluded); err != nil {
 				return e.report(round, pushed), fmt.Errorf("sync %s: %w", remote, err)
 			}
 			return e.finish(round, pushed)
@@ -362,18 +355,18 @@ func (e *engine) report(rounds, pushed int) Report {
 	}
 }
 
-// refreshTracking fetches the remote's entity refs under prefix into their
-// tracking refs, and its checkpoints of them into theirs, skipping either fetch
-// the remote's listing shows would change nothing, then adopts each fetched
-// checkpoint that covers at least as much as the local one. It returns the
-// checkpoint refs the remote listed, the leases a push of local checkpoints
-// holds.
-func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, trackingPrefix, trackingScope, fetchSpec string) (_ map[string]model.SHA, err error) {
+type trackingRefresh struct {
+	before      map[string]model.SHA
+	after       map[string]model.SHA
+	checkpoints map[string]model.SHA
+}
+
+func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, trackingPrefix, trackingScope, fetchSpec string) (_ trackingRefresh, err error) {
 	defer Phase(ctx, "fetching "+prefix+" from "+remote)()
 	checkpointScope := refs.CheckpointOf(prefix)
 	listed, err := s.RecordsGit.LsRemote(ctx, remote, prefix, checkpointScope)
 	if err != nil {
-		return nil, err
+		return trackingRefresh{}, err
 	}
 	checkpoints := make(map[string]model.SHA)
 	for ref, tip := range listed {
@@ -384,48 +377,135 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 	}
 	lock, err := s.TrackingLock(ctx, trackingLockKey(remote, prefix))
 	if err != nil {
-		return nil, err
+		return trackingRefresh{}, err
 	}
 	defer func() { err = errors.Join(err, lock.Close()) }()
-	tracking, err := recordRefs(ctx, s, trackingScope)
-	if err != nil {
-		return nil, err
-	}
 	checkpointTracking := refs.CheckpointTracking(remote, checkpointScope)
-	local, err := s.Repo.ListPrefixes(ctx, checkpointScope, checkpointTracking)
-	if err != nil {
-		return nil, err
+	if err := s.CheckRecords(); err != nil {
+		return trackingRefresh{}, err
 	}
-	fetched := make(map[string]string)
-	for ref, tip := range checkpoints {
-		if local[ref] != tip {
-			fetched[ref] = refs.CheckpointTracking(remote, ref)
+	allLocal, err := s.Repo.ListPrefixes(ctx, trackingScope, checkpointScope, checkpointTracking)
+	if err != nil {
+		return trackingRefresh{}, err
+	}
+	if err := s.CheckRecords(); err != nil {
+		return trackingRefresh{}, err
+	}
+	tracking := make(map[string]model.SHA)
+	localCheckpointTracking := make(map[string]model.SHA)
+	for ref, tip := range allLocal {
+		switch {
+		case strings.HasPrefix(ref, trackingScope):
+			tracking[ref] = tip
+		case strings.HasPrefix(ref, checkpointTracking):
+			localCheckpointTracking[ref] = tip
 		}
 	}
-	var specs []string
-	if !mirrors(listed, tracking, trackingPrefix) {
-		specs = append(specs, fetchSpec)
+	before, err := parseTrackingMap(tracking)
+	if err != nil {
+		return trackingRefresh{}, err
 	}
-	if len(fetched) > 0 {
+	fetchedCheckpoints := make(map[string]string)
+	for ref, tip := range checkpoints {
+		if allLocal[ref] != tip {
+			fetchedCheckpoints[ref] = refs.CheckpointTracking(remote, ref)
+		}
+	}
+	var changed []string
+	matched := 0
+	for ref, tip := range listed {
+		got, ok := tracking[trackingPrefix+strings.TrimPrefix(ref, namespace)]
+		if ok {
+			matched++
+		}
+		if !ok || got != tip {
+			changed = append(changed, ref)
+		}
+	}
+	hasDeleted := matched < len(tracking)
+	smallFetch := !hasDeleted && len(changed) > 0 && len(changed) <= smallFetchLimit
+	fullEntityFetch := hasDeleted || len(changed) > smallFetchLimit
+	var specs []string
+	var fetchTracked map[string]model.SHA
+	switch {
+	case smallFetch:
+		slices.Sort(changed)
+		specs = make([]string, 0, len(changed)+1)
+		fetchTracked = make(map[string]model.SHA, len(changed)+len(localCheckpointTracking))
+		for _, ref := range changed {
+			tref := trackingPrefix + strings.TrimPrefix(ref, namespace)
+			specs = append(specs, "+"+ref+":"+tref)
+			if old, ok := tracking[tref]; ok {
+				fetchTracked[tref] = old
+			}
+		}
+	case fullEntityFetch:
+		specs = append(specs, fetchSpec)
+		fetchTracked = tracking
+	}
+	if len(fetchedCheckpoints) > 0 {
 		specs = append(specs, "+"+checkpointScope+"*:"+checkpointTracking+"*")
+		if fetchTracked == nil {
+			fetchTracked = localCheckpointTracking
+		} else {
+			for ref, tip := range localCheckpointTracking {
+				fetchTracked[ref] = tip
+			}
+		}
 	}
 	if len(specs) == 0 {
-		return checkpoints, nil
+		return trackingRefresh{
+			before:      before,
+			after:       before,
+			checkpoints: checkpoints,
+		}, nil
 	}
-	for ref, tip := range local {
-		if strings.HasPrefix(ref, checkpointTracking) {
-			tracking[ref] = tip
+	if err := s.RecordsGit.Holding(lock).FetchTracked(ctx, remote, fetchTracked, specs...); err != nil {
+		if smallFetch && errors.Is(err, gitcmd.ErrRemoteRefNotFound) {
+			return trackingRefresh{}, fmt.Errorf("%w: %w", gitcmd.ErrCASMismatch, err)
 		}
+		return trackingRefresh{}, err
 	}
-	if err := s.RecordsGit.Holding(lock).FetchTracked(ctx, remote, tracking, specs...); err != nil {
-		return nil, err
+	if err := s.AdoptCheckpoints(ctx, fetchedCheckpoints); err != nil {
+		return trackingRefresh{}, err
 	}
-	return checkpoints, s.AdoptCheckpoints(ctx, fetched)
+	var after map[string]model.SHA
+	switch {
+	case fullEntityFetch:
+		after, err = trackingView(ctx, s, trackingScope)
+		if err != nil {
+			return trackingRefresh{}, err
+		}
+	case smallFetch:
+		after = maps.Clone(before)
+		for _, ref := range changed {
+			if _, err := refs.Parse(ref); err != nil {
+				return trackingRefresh{}, fmt.Errorf("remote ref: %w", err)
+			}
+			tref := trackingPrefix + strings.TrimPrefix(ref, namespace)
+			tip, err := s.Repo.Tip(ctx, tref)
+			if errors.Is(err, gitobj.ErrRefNotFound) {
+				delete(after, ref)
+				continue
+			}
+			if err != nil {
+				return trackingRefresh{}, err
+			}
+			after[ref] = tip
+		}
+		if err := s.CheckRecords(); err != nil {
+			return trackingRefresh{}, err
+		}
+	default:
+		after = before
+	}
+	return trackingRefresh{
+		before:      before,
+		after:       after,
+		checkpoints: checkpoints,
+	}, nil
 }
 
-// pushCheckpoints pushes every local checkpoint ref in scope that differs from
-// the remote's listed one, leased on the listed value, so a checkpoint another
-// clone pushed first stands.
 func (e *engine) pushCheckpoints(ctx context.Context, listed map[string]model.SHA, secluded map[string]bool) error {
 	local, err := e.store.Repo.ListPrefix(ctx, refs.CheckpointOf(e.prefix))
 	if err != nil {
@@ -459,18 +539,6 @@ func trackingLockKey(remote, prefix string) string {
 	return remote + " " + prefix
 }
 
-func mirrors(listed, tracking map[string]model.SHA, trackingPrefix string) bool {
-	if len(listed) != len(tracking) {
-		return false
-	}
-	for ref, tip := range listed {
-		if got, ok := tracking[trackingPrefix+strings.TrimPrefix(ref, namespace)]; !ok || got != tip {
-			return false
-		}
-	}
-	return true
-}
-
 func recordRefs(ctx context.Context, s *store.Store, prefix string) (map[string]model.SHA, error) {
 	if err := s.CheckRecords(); err != nil {
 		return nil, err
@@ -485,16 +553,7 @@ func recordRefs(ctx context.Context, s *store.Store, prefix string) (map[string]
 	return tips, nil
 }
 
-// trackingView maps the tracking refs under trackingPrefix back to their
-// canonical refs/cc-notes/ names. A tracking ref that does not parse as a
-// cc-notes ref is an error: it was not written by cc-notes. Sync reads the
-// per-remote view a round fetched; foldTracking reads a remote's whole view to
-// fold a plain fetch's tracking refs locally.
-func trackingView(ctx context.Context, s *store.Store, trackingPrefix string) (map[string]model.SHA, error) {
-	tracking, err := recordRefs(ctx, s, trackingPrefix)
-	if err != nil {
-		return nil, err
-	}
+func parseTrackingMap(tracking map[string]model.SHA) (map[string]model.SHA, error) {
 	view := make(map[string]model.SHA, len(tracking))
 	for name, tip := range tracking {
 		_, canonical, err := refs.ParseTracking(name)
@@ -509,13 +568,20 @@ func trackingView(ctx context.Context, s *store.Store, trackingPrefix string) (m
 	return view, nil
 }
 
-// hydrate fetches the objects the chains in scope lack. When the remote
-// refuses a fetch, it bisects the refs and records each single ref whose fetch
-// still fails in e.deferred, which reconcile and pending skip for the round,
-// so one unavailable object holds back only the ref whose chain needs it.
+func trackingView(ctx context.Context, s *store.Store, trackingPrefix string) (map[string]model.SHA, error) {
+	tracking, err := recordRefs(ctx, s, trackingPrefix)
+	if err != nil {
+		return nil, err
+	}
+	return parseTrackingMap(tracking)
+}
+
 func (e *engine) hydrate(ctx context.Context, scope map[string]model.SHA) error {
-	defer Phase(ctx, "fetching the objects the remote's refs need")()
 	e.deferred = make(map[string]error)
+	if len(scope) == 0 {
+		return nil
+	}
+	defer Phase(ctx, "fetching the objects the remote's refs need")()
 	return e.hydrateRefs(ctx, scope, slices.Sorted(maps.Keys(scope)))
 }
 
@@ -544,14 +610,10 @@ func (e *engine) hydrateRefs(ctx context.Context, scope map[string]model.SHA, na
 	return e.hydrateRefs(ctx, scope, names[half:])
 }
 
-// reconcile converges every ref in scope but the deferred ones. Local-only
-// refs need no work here: the push publishes them. Refs this clone lacks are
-// created in batches first; the rest, and any ref a failed batch leaves, go
-// through ensure. Each ref is tallied so the report surfaces exactly what this
-// run folded. Every ref runs to its own verdict and the error joins each
-// failure, so a binding moved mid-run names every ref it hid rather than the
-// first.
 func (e *engine) reconcile(ctx context.Context, scope map[string]model.SHA) error {
+	if len(scope) == 0 {
+		return nil
+	}
 	defer Phase(ctx, fmt.Sprintf("folding %d refs", len(scope)))()
 	local, err := e.store.Repo.ListPrefix(ctx, e.prefix)
 	if err != nil {
@@ -592,11 +654,6 @@ func (e *engine) reconcile(ctx context.Context, scope map[string]model.SHA) erro
 	return errors.Join(failed...)
 }
 
-// create publishes refs this clone lacks at their remote tips in one managed
-// transaction, halving a batch that fails before its refs move, and returns
-// the refs left for ensure: a lone ref whose batch failed, or every ref once
-// ctx is done. A batch that failed after its refs moved stands, and its error
-// returns with it.
 func (e *engine) create(ctx context.Context, scope map[string]model.SHA, names []string) ([]string, error) {
 	if len(names) == 1 || ctx.Err() != nil {
 		return names, nil
@@ -612,23 +669,15 @@ func (e *engine) create(ctx context.Context, scope map[string]model.SHA, names [
 		e.created.Add(int64(len(names)))
 		return nil, err
 	}
-	half := len(names) / 2
-	low, lowErr := e.create(ctx, scope, names[:half])
-	high, highErr := e.create(ctx, scope, names[half:])
-	return append(low, high...), errors.Join(lowErr, highErr)
+	if errors.Is(err, gitcmd.ErrCASMismatch) {
+		half := len(names) / 2
+		low, lowErr := e.create(ctx, scope, names[:half])
+		high, highErr := e.create(ctx, scope, names[half:])
+		return append(low, high...), errors.Join(lowErr, highErr)
+	}
+	return names, nil
 }
 
-// changed returns the subset of after whose tip differs from before, plus any
-// after-ref the local namespace does not already contain. On round one before
-// is empty, so every remote ref reconciles. The tracking==before==after case is
-// not proof the local ref already folded that tip: a prior sync interrupted
-// mid-reconcile (ctx cancel, ErrSyncContended under concurrent writers, any fold
-// error) advances tracking for every ref via the fetch but folds none, leaving
-// tracking ahead of a behind-or-diverged local ref. Scoping on the tracking
-// delta alone would skip such a ref forever — no fold, a stale non-fast-forward
-// push, and ErrSyncContended every round with no self-heal. So a ref whose
-// remote tip the local chain does not contain is always in scope, however
-// quiet the tracking delta: correctness over speed.
 func (e *engine) changed(ctx context.Context, before, after map[string]model.SHA) (map[string]model.SHA, error) {
 	local, err := e.store.ManagedTips(ctx, e.prefix)
 	if err != nil {
@@ -663,11 +712,6 @@ func (e *engine) changed(ctx context.Context, before, after map[string]model.SHA
 	return scope, nil
 }
 
-// pending returns the local refs the upcoming push would create or update,
-// sorted and leaving out every local entity and deferred ref, and the full
-// secluded set the push excludes. A pending ref the local policy keeps on this
-// clone joins the set before anything is pushed, and a previously secluded ref
-// whose remote is now confirmed private is released.
 func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) ([]string, map[string]bool, error) {
 	local, err := recordRefs(ctx, e.store, e.prefix)
 	if err != nil {
