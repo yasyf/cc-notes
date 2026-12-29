@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -199,13 +198,5 @@ func TestEnsureAuthorityWaitsOnRebuildLockWithoutTruncatingLog(t *testing.T) {
 	}
 	if string(data) != wantLog {
 		t.Fatalf("import log truncated while rebuild lock held: %q; want %q", data, wantLog)
-	}
-}
-
-func TestWithoutEnvStripsOnlyTargetKey(t *testing.T) {
-	got := withoutEnv([]string{"A=1", managed.LockWaitEnv + "=2s", managed.LockWaitEnv + "_EXTRA=3", "B=2"}, managed.LockWaitEnv)
-	want := []string{"A=1", managed.LockWaitEnv + "_EXTRA=3", "B=2"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("withoutEnv = %v; want %v", got, want)
 	}
 }

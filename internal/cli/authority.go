@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -149,7 +150,9 @@ func startAuthorityImporter(ctx context.Context, s *store.Store, log *os.File, l
 	// session would never finish in a repository large enough to outlast it.
 	//nolint:gosec,noctx // G204: re-executes this binary; the import outlives ctx by design.
 	importer := exec.Command(exe, "reindex", "--if-missing", "--repo="+s.Git.Dir)
-	importer.Env = withoutEnv(os.Environ(), managed.LockWaitEnv)
+	importer.Env = slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		return strings.HasPrefix(entry, managed.LockWaitEnv+"=")
+	})
 	importer.Stdout, importer.Stderr = log, log
 	importer.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := importer.Start(); err != nil {
@@ -187,15 +190,4 @@ func readImportLogError(logPath string, cause error) error {
 func writeImportProgress(progress io.Writer, started time.Time) error {
 	_, err := fmt.Fprintf(progress, "importing this clone's existing records into the managed authority, a one-time step: %s so far; the command runs when it finishes\n", time.Since(started).Round(time.Second))
 	return err
-}
-
-func withoutEnv(env []string, key string) []string {
-	prefix := key + "="
-	filtered := make([]string, 0, len(env))
-	for _, entry := range env {
-		if !strings.HasPrefix(entry, prefix) {
-			filtered = append(filtered, entry)
-		}
-	}
-	return filtered
 }
