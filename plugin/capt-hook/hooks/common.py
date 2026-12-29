@@ -682,7 +682,7 @@ def owner_prompt_for_event(
     else:
         is_first = bool(first)
     classify = owner_prompt_origin if capture else prompt_origin
-    if not (origin := classify(source, first=is_first, has_root=has_root, harness=evt.harness_origin)) or origin not in OWNER_PROMPT_ORIGINS:
+    if (origin := classify(source, first=is_first, has_root=has_root, harness=evt.harness_origin)) not in OWNER_PROMPT_ORIGINS:
         return None
     if origin == "slack_dm":
         return OwnerPrompt(origin, text, text) if (text := _slack_dm_text(raw)) else None
