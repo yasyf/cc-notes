@@ -214,11 +214,10 @@ func verifyObjectHash(h hash.Hash, typ plumbing.ObjectType, size int64, data []b
 
 // ReadBatch pipelines contents requests for hashes and invokes visit for each
 // response in order; data is reused across calls to visit.
-func (b *ObjectBatch) ReadBatch(hashes []plumbing.Hash, visit func(index int, info ObjectInfo, data []byte, err error) error) (resultErr error) {
+func (b *ObjectBatch) ReadBatch(ctx context.Context, hashes []plumbing.Hash, visit func(index int, info ObjectInfo, data []byte, err error) error) (resultErr error) {
 	if len(hashes) == 0 {
 		return nil
 	}
-	ctx := b.callContext()
 	b.mu.Lock()
 	if b.closed || b.released || b.body != nil || b.streaming {
 		b.mu.Unlock()
@@ -230,17 +229,19 @@ func (b *ObjectBatch) ReadBatch(hashes []plumbing.Hash, visit func(index int, in
 	}
 	b.streaming = true
 	b.mu.Unlock()
-	writeErrCh := make(chan error, 1)
+	var writeErr error
+	writeDone := make(chan struct{})
 	defer func() {
 		if resultErr != nil {
 			resultErr = errors.Join(resultErr, ctx.Err(), b.abort())
-			<-writeErrCh
+			<-writeDone
 			b.mu.Lock()
 			b.streaming = false
 			b.mu.Unlock()
 			return
 		}
-		if writeErr := <-writeErrCh; writeErr != nil {
+		<-writeDone
+		if writeErr != nil {
 			resultErr = errors.Join(writeErr, ctx.Err(), b.abort())
 			b.mu.Lock()
 			b.streaming = false
@@ -256,24 +257,21 @@ func (b *ObjectBatch) ReadBatch(hashes []plumbing.Hash, visit func(index int, in
 		}
 	}()
 	go func() {
+		defer close(writeDone)
 		writer := bufio.NewWriterSize(b.input, 64<<10)
 		var line [50]byte
 		copy(line[:9], "contents ")
 		line[49] = '\n'
-		var err error
 		for _, h := range hashes {
 			hex.Encode(line[9:49], h[:])
-			if _, err = writer.Write(line[:]); err != nil {
-				break
+			if _, writeErr = writer.Write(line[:]); writeErr != nil {
+				return
 			}
 		}
-		if err == nil {
-			_, err = writer.WriteString("flush\n")
+		if _, writeErr = writer.WriteString("flush\n"); writeErr != nil {
+			return
 		}
-		if err == nil {
-			err = writer.Flush()
-		}
-		writeErrCh <- err
+		writeErr = writer.Flush()
 	}()
 	hasher := sha1.New() //nolint:gosec // G401: git object content verification uses SHA-1.
 	var dataBuf []byte

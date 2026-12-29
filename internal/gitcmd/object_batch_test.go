@@ -370,7 +370,7 @@ func TestObjectBatchReadBatch(t *testing.T) {
 	hashes := []plumbing.Hash{smallHash, plumbing.ZeroHash, hash, smallHash}
 	got := make([][]byte, len(hashes))
 	gotErr := make([]error, len(hashes))
-	if err := batch.ReadBatch(hashes, func(index int, info ObjectInfo, data []byte, err error) error {
+	if err := batch.ReadBatch(t.Context(), hashes, func(index int, info ObjectInfo, data []byte, err error) error {
 		gotErr[index] = err
 		if err == nil {
 			if info.Hash != hashes[index] || info.Type != plumbing.BlobObject {

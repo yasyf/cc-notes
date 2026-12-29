@@ -296,7 +296,7 @@ func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [
 		}
 		r.storage.scope.refresh = false
 	}
-	batch, err := r.storage.scope.batch(r.storage.backend)
+	batch, err := r.storage.scope.batch(ctx, r.storage.backend)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -326,7 +326,7 @@ func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [
 		var nextFrontier []plumbing.Hash
 		treeBatch := make([]plumbing.Hash, 0, len(frontier))
 		treeQueued := make(map[plumbing.Hash]bool, len(frontier))
-		err := batch.ReadBatch(frontier, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+		err := batch.ReadBatch(ctx, frontier, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
 			h := frontier[i]
 			if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.CommitObject) {
 				missingCommits[h] = true
@@ -359,7 +359,7 @@ func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [
 		if len(treeBatch) > 0 {
 			blobBatch := make([]plumbing.Hash, 0, len(treeBatch))
 			blobQueued := make(map[plumbing.Hash]bool, len(treeBatch))
-			err := batch.ReadBatch(treeBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+			err := batch.ReadBatch(ctx, treeBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
 				th := treeBatch[i]
 				if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.TreeObject) {
 					missingTrees[th] = true
@@ -387,7 +387,7 @@ func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [
 				return nil, nil, false, err
 			}
 			if len(blobBatch) > 0 {
-				err := batch.ReadBatch(blobBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+				err := batch.ReadBatch(ctx, blobBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
 					bh := blobBatch[i]
 					if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.BlobObject) {
 						missingBlobs[bh] = true
