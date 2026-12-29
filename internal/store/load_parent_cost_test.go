@@ -232,6 +232,7 @@ func loadParentNativeRequests(t *testing.T, raw []byte) map[string]int {
 		if err != nil || requested != len(value) || written != requested {
 			t.Fatalf("partial native request: %s", line)
 		}
+		value = strings.TrimSuffix(value, "flush\n")
 		fields := strings.Fields(value)
 		if len(fields) != 2 || len(fields[1]) != 40 || value != fields[0]+" "+fields[1]+"\n" || (fields[0] != "info" && fields[0] != "contents") {
 			t.Fatalf("invalid native request: %q", value)
@@ -251,4 +252,25 @@ func loadParentNativeRequests(t *testing.T, raw []byte) map[string]int {
 		t.Fatal("no native request evidence")
 	}
 	return requests
+}
+
+func TestLoadParentNativeRequests(t *testing.T) {
+	commitHash := "0123456789abcdef0123456789abcdef01234567"
+	treeHash := "fedcba9876543210fedcba9876543210fedcba98"
+	raw := strings.Join([]string{
+		`write(1, "{\"status\":\"PASS_FULL_SNAPSHOT\"}\n", 32) = 32`,
+		fmt.Sprintf(`write(5, "info %s\nflush\n", 52) = 52`, commitHash),
+		fmt.Sprintf(`write(5, "contents %s\nflush\n", 56) = 56`, commitHash),
+		fmt.Sprintf(`12345 write(5, "info %s\nflush\n", 52) = 52`, treeHash),
+		fmt.Sprintf(`12345 write(5, "contents %s\n", 50) = 50`, treeHash),
+	}, "\n")
+	requests := loadParentNativeRequests(t, []byte(raw))
+	if len(requests) != 4 {
+		t.Fatalf("requests = %v; want 4 entries", requests)
+	}
+	for _, key := range []string{"info " + commitHash, "contents " + commitHash, "info " + treeHash, "contents " + treeHash} {
+		if requests[key] != 1 {
+			t.Fatalf("requests[%q] = %d; want 1", key, requests[key])
+		}
+	}
 }
