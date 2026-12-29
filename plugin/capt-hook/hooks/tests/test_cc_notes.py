@@ -12142,6 +12142,254 @@ def test_pi_rpc_prompt_records_no_owner_answer_or_correction(monkeypatch, tmp_pa
             )
 
 
+def _seed_scale_repo(repo: Path, ccn_home: Path, *, answers: int, tasks: int, branch: str = "feat/scale") -> str:
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", branch], check=True)
+
+    stream = bytearray()
+    kinds: list[tuple[int, str]] = []
+    mark = 0
+    base_ts = 1700000000
+
+    def emit(kind: str, payload: dict[str, object], ts: int) -> int:
+        nonlocal mark
+        mark += 1
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        stream.extend(
+            (
+                f"reset refs/seed/tmp\n\n"
+                f"commit refs/seed/tmp\n"
+                f"mark :{mark}\n"
+                f"author Fixture <fixture@example.com> {ts} +0000\n"
+                f"committer Fixture <fixture@example.com> {ts} +0000\n"
+                f"data 4\nseed\n"
+                f"deleteall\n"
+                f"M 100644 inline ops.json\n"
+                f"data {len(body)}\n"
+            ).encode("utf-8")
+        )
+        stream.extend(body)
+        stream.extend(b"\n\n")
+        kinds.append((mark, kind))
+        return mark
+
+    target_mark = emit(
+        "answers",
+        {
+            "v": 1,
+            "lamport": 1,
+            "ops": [
+                {
+                    "kind": "create_answer",
+                    "nonce": f"{0:032x}",
+                    "title": "Which cache backend should the purple-otter release runner use?",
+                    "body": "Use Redis with a 300 second TTL.",
+                    "tags": ["from:owner", "scope:durable"],
+                    "anchors": [{"kind": "branch", "value": branch}],
+                }
+            ],
+        },
+        base_ts + 10000,
+    )
+    for i in range(1, answers):
+        emit(
+            "answers",
+            {
+                "v": 1,
+                "lamport": 1,
+                "ops": [
+                    {
+                        "kind": "create_answer",
+                        "nonce": f"{i:032x}",
+                        "title": f"Which cache backend rule {i} applies to the release runner?",
+                        "body": f"Runner cache answer {i}: keep pool {i} bounded.",
+                        "tags": ["from:owner", "scope:durable"],
+                        "anchors": [{"kind": "branch", "value": branch}],
+                    }
+                ],
+            },
+            base_ts + i,
+        )
+    for j in range(tasks):
+        emit(
+            "tasks",
+            {
+                "v": 1,
+                "lamport": 1,
+                "ops": [
+                    {
+                        "kind": "create_task",
+                        "nonce": f"{answers + j:032x}",
+                        "title": f"Scale benchmark task {j}",
+                        "description": f"Background task {j} for flat-at-N proof.",
+                        "type": "task",
+                        "priority": 2,
+                        "branch": branch,
+                        "parent": "",
+                        "labels": ["scale"],
+                        "anchors": [],
+                    }
+                ],
+            },
+            base_ts + answers + j,
+        )
+
+    marks_file = repo / ".git" / "seed-marks"
+    subprocess.run(
+        ["git", "-C", str(repo), "fast-import", "--quiet", f"--export-marks={marks_file}"],
+        input=bytes(stream),
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "update-ref", "-d", "refs/seed/tmp"], check=True)
+
+    mark_to_sha: dict[int, str] = {}
+    for line in marks_file.read_text(encoding="utf-8").splitlines():
+        key, sha = line.split(" ", 1)
+        mark_to_sha[int(key.lstrip(":"))] = sha.strip()
+    marks_file.unlink()
+
+    packed = sorted(
+        (f"refs/cc-notes/{kind}/{mark_to_sha[m]}", mark_to_sha[m])
+        for m, kind in kinds
+    )
+    (repo / ".git" / "packed-refs").write_text(
+        "# pack-refs with: peeled fully-peeled sorted \n" + "\n".join(f"{sha} {ref}" for ref, sha in packed) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        ["cc-notes", "--repo", str(repo), "reindex"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        env=os.environ | {"PATH": common.cc_notes_search_path(), "CC_NOTES_HOME": str(ccn_home)},
+    )
+    return mark_to_sha[target_mark]
+
+
+def test_answer_float_stays_flat_at_scale(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(common, "ccx_match_answers", lambda *_a, **_kw: [])
+    ccn_home = tmp_path / "cc-notes-home"
+    ccn_home.mkdir()
+    monkeypatch.setenv("CC_NOTES_HOME", str(ccn_home))
+    monkeypatch.delenv("CCN_REPO", raising=False)
+    prompt = "Which cache backend should the purple-otter release runner use?"
+
+    repos = {
+        1: (tmp_path / "repo-1", _seed_scale_repo(tmp_path / "repo-1", ccn_home, answers=1, tasks=0)),
+        1000: (tmp_path / "repo-1000", _seed_scale_repo(tmp_path / "repo-1000", ccn_home, answers=1000, tasks=1000)),
+    }
+
+    def run_turn(harness: str, size: int) -> tuple[int, list[list[str]], list[list[str]], list[tuple[object, dict]]]:
+        repo, target_id = repos[size]
+        sdir = tmp_path / f"session-{harness}-{size}"
+        state_dir = tmp_path / f"state-{harness}-{size}"
+        monkeypatch.setattr(common, "state_root", lambda _d=state_dir: _d)
+        monkeypatch.setattr(common, "ANSWER_READS", common.OrderedDict())
+        if harness == "pi_rpc":
+            env = {
+                "CAPT_HOOK_PROVIDER": "pi",
+                "PI_PROJECT_DIR": str(repo),
+                "PI_SESSION_ID": f"pi-scale-{size}",
+                "CC_NOTES_HOME": str(ccn_home),
+            }
+            overrides = reqenv.RequestOverrides(env=env, cwd=str(repo), client_ppid=0, session_id="")
+        else:
+            env = {
+                "CAPT_HOOK_PROVIDER": "claude",
+                "CLAUDE_PROJECT_DIR": str(repo),
+                "CC_NOTES_HOME": str(ccn_home),
+            }
+            overrides = reqenv.RequestOverrides(env=env, cwd=str(repo), client_ppid=0, session_id=f"claude-scale-{size}")
+
+        stage_calls: list[list[str]] = []
+        float_calls: list[list[str]] = []
+        asked: list[tuple[object, dict]] = []
+
+        def wrap_cli(evt, log: list[list[str]]) -> None:
+            real_call_cli = evt.ctx.call_cli
+
+            def counting_call_cli(args, *a, **kw):
+                if args and Path(args[0]).name in CC_NOTES_EXECUTABLES:
+                    log.append(list(args))
+                return real_call_cli(args, *a, **kw)
+
+            monkeypatch.setattr(evt.ctx, "call_cli", counting_call_cli)
+
+        with reqenv.use_request(overrides):
+            if harness == "pi_rpc":
+                stage_evt = _pi_event("input", {"text": prompt, "source": "rpc"}, session_dir=sdir, cwd=repo)
+                next_evt = _pi_event("input", {"text": "proceed with the runner change", "source": "rpc"}, session_dir=sdir, cwd=repo)
+            else:
+                stage_evt = mock_event("UserPromptSubmit", prompt=prompt, session_dir=sdir)
+                stage_evt._raw["session_id"] = f"claude-scale-{size}"
+                next_evt = mock_event("UserPromptSubmit", prompt="proceed with the runner change", session_dir=sdir)
+                next_evt._raw["session_id"] = f"claude-scale-{size}"
+
+            wrap_cli(stage_evt, stage_calls)
+            monkeypatch.setattr(stage_evt.ctx, "decide", stub_decide({"answer": label(target_id)}, asked))
+            stage_prompt_answers(stage_evt)
+
+            wrap_cli(next_evt, float_calls)
+            monkeypatch.setattr(next_evt.ctx, "decide", _llm_boom)
+            floated = float_prompt_answers(next_evt)
+
+        msg = floated.message or "" if floated else ""
+        check(
+            f"flat at {size} ({harness}): floats target durable answer",
+            floated is not None and floated.action is Action.warn and target_id[:7] in msg and "Use Redis with a 300 second TTL." in msg,
+            repr((floated, stage_calls)),
+        )
+        floated_bytes = len(msg.encode("utf-8"))
+        check(
+            f"flat at {size} ({harness}): floated bytes within PROMPT_ANSWER_BUDGET",
+            0 < floated_bytes <= PROMPT_ANSWER_BUDGET,
+            f"bytes={floated_bytes} budget={PROMPT_ANSWER_BUDGET}",
+        )
+        check(
+            f"flat at {size} ({harness}): float_prompt_answers spawns no cc-notes subprocess",
+            float_calls == [],
+            repr(float_calls),
+        )
+        return floated_bytes, stage_calls, float_calls, asked
+
+    for harness in ("claude", "pi_rpc"):
+        bytes_1, calls_1, _, asked_1 = run_turn(harness, 1)
+        bytes_1000, calls_1000, _, asked_1000 = run_turn(harness, 1000)
+        check(
+            f"flat at scale ({harness}): cc-notes subprocess calls stay identical at 1 and 1000",
+            len(calls_1) > 0 and len(calls_1) == len(calls_1000) and [c[1:3] for c in calls_1] == [c[1:3] for c in calls_1000],
+            f"1={len(calls_1)} ({calls_1}), 1000={len(calls_1000)} ({calls_1000})",
+        )
+        check(
+            f"flat at scale ({harness}): floated bytes stay equal at 1 and 1000",
+            bytes_1 == bytes_1000,
+            f"1={bytes_1}B, 1000={bytes_1000}B",
+        )
+        check(
+            f"flat at scale ({harness}): 1000-answer repo actually populates bounded candidate pool",
+            bool(asked_1)
+            and bool(asked_1000)
+            and 10 <= len(asked_1000[0][1]["answer"].options) <= common.ANSWER_CANDIDATE_LIMIT + common.ANSWER_MATCH_LIMIT,
+            repr((len(asked_1), len(asked_1000), len(asked_1000[0][1]["answer"].options) if asked_1000 else 0)),
+        )
+
+
 def main() -> int:
     import inspect
     import tempfile
