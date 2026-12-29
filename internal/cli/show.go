@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -46,7 +47,7 @@ func newShowCmd() *cobra.Command {
 			case model.KindLog:
 				return showLog(cmd, s, c, id, "", jsonOut)
 			case model.KindTask:
-				return showTask(cmd, s, c, id, jsonOut)
+				return showTasks(cmd, s, c, []string{id}, jsonOut)
 			case model.KindSprint:
 				return showSprint(cmd, s, c, id, jsonOut)
 			case model.KindProject:
@@ -209,29 +210,45 @@ func showInvestigation(cmd *cobra.Command, s *store.Store, c *notes.Client, pref
 	return err
 }
 
-func showTask(cmd *cobra.Command, s *store.Store, c *notes.Client, prefix string, jsonOut bool) error {
+func showTasks(cmd *cobra.Command, s *store.Store, c *notes.Client, prefixes []string, jsonOut bool) error {
 	ctx := cmd.Context()
-	_, task, err := taskSpec.load(ctx, s, prefix)
+	tasks := make([]model.Task, len(prefixes))
+	for i, prefix := range prefixes {
+		_, task, err := taskSpec.load(ctx, s, prefix)
+		if err != nil {
+			return err
+		}
+		tasks[i] = task
+	}
+	blocks, err := c.TasksBlockingFor(ctx, taskIDs(tasks))
 	if err != nil {
 		return err
 	}
-	blocks, err := c.TasksBlocking(ctx, task.ID)
-	if err != nil {
+	out := cmd.OutOrStdout()
+	if !jsonOut {
+		parts := make([]string, len(tasks))
+		for i, task := range tasks {
+			parts[i] = renderTaskShow(task, blocks[task.ID])
+		}
+		_, err = fmt.Fprint(out, strings.Join(parts, "\n"))
 		return err
 	}
-	children, err := c.TaskChildren(ctx, task.ID)
-	if err != nil {
-		return err
+	dtos := make([]taskShowDTO, len(tasks))
+	for i, task := range tasks {
+		children, err := c.TaskChildren(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		runs, err := c.TaskRuns(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		dtos[i] = newTaskShowDTO(task, blocks[task.ID], children, runs)
 	}
-	runs, err := c.TaskRuns(ctx, task.ID)
-	if err != nil {
-		return err
+	if len(dtos) == 1 {
+		return printJSON(out, dtos[0])
 	}
-	if jsonOut {
-		return printJSON(cmd.OutOrStdout(), newTaskShowDTO(task, blocks, children, runs))
-	}
-	_, err = fmt.Fprint(cmd.OutOrStdout(), renderTaskShow(task, blocks))
-	return err
+	return printJSON(out, dtos)
 }
 
 func showSprint(cmd *cobra.Command, s *store.Store, c *notes.Client, prefix string, jsonOut bool) error {

@@ -2787,9 +2787,9 @@ command: cc-notes task renew
     --repo shorthand=-R type=string default="" usage="operate on the repository at this path (any path inside it) instead of the working directory (default $CCN_REPO)"
 
 command: cc-notes task show
-  use: show ID
+  use: show ID...
   aliases: -
-  short: Show one task
+  short: Show one or more tasks
   hidden: false
   flags:
     --json shorthand=none type=bool default="false" usage="emit JSON"
