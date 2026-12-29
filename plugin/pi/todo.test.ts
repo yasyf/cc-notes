@@ -82,7 +82,7 @@ test("branch, fork, getBranch reconstruct, and {} error details", async () => {
   const s1 = (await apply(EMPTY, { action: "add", text: "a" }, unusedRun)).state;
   const s2 = (await apply(s1, { action: "add", text: "b" }, unusedRun)).state;
   const branch: BranchEntry[] = [
-    { type: "branch_summary", summary: "prior" },
+    { type: "branch_summary" },
     { type: "message", message: { role: "user", content: "track todos" } },
     toolResult(s1),
     toolResult({ items: [], nextId: 99 }, "bash"),
