@@ -1,62 +1,151 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { apply, EMPTY, restore, type Run, type State } from "./todo-core.ts";
+import { execFile, execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { devNull, tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { apply, EMPTY, restore, type BranchEntry, type Run, type State } from "./todo-core.ts";
 
-const fakeCcn = () => {
-  const tasks = new Map<string, { id: string; title: string; status: string }>();
-  const calls: string[][] = [];
-  const run: Run = async (a) => {
-    calls.push(a);
-    if (a[1] === "add") {
-      const id = `task${tasks.size}`.padEnd(40, "0");
-      tasks.set(id, { id, title: a[2], status: "open" });
-      return JSON.stringify({ id });
-    }
-    if (a[1] === "list") return JSON.stringify([...tasks.values()]);
-    tasks.get(a[2])!.status = a[1] === "done" ? "done" : "open";
-    return "{}";
+const execFileAsync = promisify(execFile);
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const scrubbedKeys = new Set([
+  "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+  "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+  "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+  "GIT_EDITOR", "EMAIL", "GIT_ASKPASS", "SSH_ASKPASS", "CC_NOTES_ACTOR",
+  "CC_NOTES_SESSION_ID", "GROK_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID",
+  "CURSOR_AGENT_SOCKET", "CCN_REPO", "CC_NOTES_PROJECT_DIR",
+  "CURSOR_PROJECT_DIR", "CLAUDE_PROJECT_DIR", "PI_PROJECT_DIR",
+]);
+
+let tmpRoot = "";
+let ccnBin = "";
+
+before(() => {
+  tmpRoot = mkdtempSync(path.join(tmpdir(), "pi-todo-"));
+  ccnBin = path.join(tmpRoot, "ccn");
+  execFileSync("go", ["build", "-o", ccnBin, "./cmd/cc-notes"], { cwd: repoRoot });
+});
+
+after(() => {
+  if (tmpRoot) rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+const testEnv = (homeDir: string): Record<string, string | undefined> => {
+  const env: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!scrubbedKeys.has(k)) env[k] = v;
+  }
+  return {
+    ...env,
+    CURSOR_AGENT_SOCKET: "",
+    GIT_CONFIG_GLOBAL: devNull,
+    GIT_CONFIG_SYSTEM: devNull,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "maintenance.auto",
+    GIT_CONFIG_VALUE_0: "false",
+    CC_NOTES_HOME: homeDir,
+    CC_NOTES_ACTOR: "Test User <test@example.com>",
   };
-  return { run, tasks, calls };
 };
 
-test("branch and fork: state restores to the last todo result on the branch", async () => {
-  const { run } = fakeCcn();
-  const s1 = (await apply(EMPTY, { action: "add", text: "a" }, run)).state;
-  const s2 = (await apply(s1, { action: "add", text: "b" }, run)).state;
-  const fork = restore([undefined, s1]);
+const initRepo = () => {
+  const dir = mkdtempSync(path.join(tmpRoot, "repo-"));
+  const env = testEnv(path.resolve(tmpRoot, "home"));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, env, encoding: "utf8" });
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test User");
+  git("config", "user.email", "test@example.com");
+  git("commit", "--allow-empty", "-q", "-m", "init");
+  const calls: string[][] = [];
+  const run: Run = async (args) => {
+    calls.push(args);
+    return (await execFileAsync(ccnBin, args, { cwd: dir, env })).stdout;
+  };
+  return { dir, git, run, calls };
+};
+
+const toolResult = (details: unknown, toolName = "todo"): BranchEntry => ({
+  type: "message",
+  message: { role: "toolResult", toolName, details },
+});
+
+const unusedRun: Run = async () => {
+  assert.fail("unexpected ccn call");
+};
+
+test("branch, fork, getBranch reconstruct, and {} error details", async () => {
+  const s1 = (await apply(EMPTY, { action: "add", text: "a" }, unusedRun)).state;
+  const s2 = (await apply(s1, { action: "add", text: "b" }, unusedRun)).state;
+  const branch: BranchEntry[] = [
+    { type: "branch_summary", summary: "prior" },
+    { type: "message", message: { role: "user", content: "track todos" } },
+    toolResult(s1),
+    toolResult({ items: [], nextId: 99 }, "bash"),
+    toolResult({}),
+    toolResult(undefined),
+  ];
+  const fork = restore(branch);
   assert.equal(fork.items.length, 1);
-  const s3 = (await apply(fork, { action: "add", text: "c" }, run)).state;
+  const s3 = (await apply(fork, { action: "add", text: "c" }, unusedRun)).state;
   assert.deepEqual(s3.items.map((i) => [i.id, i.text]), [[1, "a"], [2, "c"]]);
   assert.equal(s2.items.length, 2);
-  assert.equal(restore([]).nextId, 1);
+  assert.deepEqual(restore([toolResult({})]), EMPTY);
+  assert.deepEqual(restore([]), EMPTY);
 });
 
 test("short-lived todos never call ccn", async () => {
-  const { run, calls } = fakeCcn();
   let s: State = EMPTY;
-  s = (await apply(s, { action: "add", text: "a" }, run)).state;
-  s = (await apply(s, { action: "toggle", id: 1 }, run)).state;
-  s = (await apply(s, { action: "list" }, run)).state;
-  assert.equal(calls.length, 0);
+  s = (await apply(s, { action: "add", text: "a" }, unusedRun)).state;
+  s = (await apply(s, { action: "toggle", id: 1 }, unusedRun)).state;
+  s = (await apply(s, { action: "list" }, unusedRun)).state;
   assert.equal(s.items[0].done, true);
 });
 
-test("durable write-through and read-back", async () => {
-  const { run, tasks, calls } = fakeCcn();
-  const added = await apply(EMPTY, { action: "add", text: "ship", durable: true }, run, ["--backlog"]);
-  assert.deepEqual(calls[0], ["task", "add", "ship", "--json", "--backlog"]);
+test("durable write-through, toggle, and read-back against real ccn", async () => {
+  const { run, calls } = initRepo();
+  const added = await apply(EMPTY, { action: "add", text: "- ship", durable: true }, run);
+  assert.deepEqual(calls[0], ["task", "add", "--json", "--no-validation-criteria", "--", "- ship"]);
   const task = added.state.items[0].task!;
-  tasks.get(task)!.status = "done";
-  const listed = await apply(added.state, { action: "list" }, run);
-  assert.equal(listed.state.items[0].done, true);
-  const reopened = await apply(listed.state, { action: "toggle", id: 1 }, run);
-  assert.equal(tasks.get(task)!.status, "open");
+  const shown = JSON.parse(await run(["task", "show", task, "--json"]));
+  assert.equal(shown.title, "- ship");
+  assert.equal(shown.status, "open");
+  const done = await apply(added.state, { action: "toggle", id: 1 }, run);
+  assert.equal(done.state.items[0].done, true);
+  assert.equal(JSON.parse(await run(["task", "show", task, "--json"])).status, "done");
+  const reopened = await apply(done.state, { action: "toggle", id: 1 }, run);
   assert.equal(reopened.state.items[0].done, false);
+  assert.equal(JSON.parse(await run(["task", "show", task, "--json"])).status, "open");
+  await run(["task", "edit", task, "--title", "shipped", "--json"]);
+  await run(["task", "done", task, "--no-commit", "--json"]);
+  const listed = await apply(reopened.state, { action: "list" }, run);
+  assert.equal(listed.state.items[0].text, "shipped");
+  assert.equal(listed.state.items[0].done, true);
+});
+
+test("durable read-back across backlog and branch checkout", async () => {
+  const { git, run, calls } = initRepo();
+  const s1 = (await apply(EMPTY, { action: "add", text: "backlog item", durable: true }, run, ["--backlog"])).state;
+  const s2 = (await apply(s1, { action: "add", text: "main item", durable: true }, run)).state;
+  const backlogId = s2.items[0].task!;
+  const mainId = s2.items[1].task!;
+  git("checkout", "-q", "-b", "other");
+  await run(["task", "done", backlogId, "--no-commit", "--json"]);
+  await run(["task", "done", mainId, "--no-commit", "--json"]);
+  const listed = await apply(s2, { action: "list" }, run);
+  assert.equal(listed.state.items[0].done, true);
+  assert.equal(listed.state.items[1].done, true);
+  assert.ok(calls.some((c) => c[0] === "task" && c[1] === "list" && c.includes("--all-branches") && c.includes("--include-archived")));
+  const reopened = await apply(listed.state, { action: "toggle", id: 1 }, run);
+  assert.equal(reopened.state.items[0].done, false);
+  assert.equal(JSON.parse(await run(["task", "show", backlogId, "--json"])).status, "open");
 });
 
 test("missing ccn refuses", async () => {
-  const run: Run = async () => {
-    throw new Error("ccn not found");
-  };
-  await assert.rejects(apply(EMPTY, { action: "add", text: "x", durable: true }, run), /ccn not found/);
+  const run: Run = async (args) => (await execFileAsync(path.join(tmpRoot, "no-such-ccn"), args)).stdout;
+  await assert.rejects(apply(EMPTY, { action: "add", text: "x", durable: true }, run), { code: "ENOENT" });
 });
