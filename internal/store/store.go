@@ -355,29 +355,23 @@ func (s *Store) Actor(ctx context.Context) (model.Actor, error) {
 }
 
 func (s *Store) actor(ctx context.Context) (name, email string, err error) {
-	if value, ok := LookupEnv(ctx, actorEnv); ok {
+	if value, ok := os.LookupEnv(actorEnv); ok {
 		return parseActor(value)
 	}
 	return s.Git.AuthorIdent(ctx)
 }
 
-// Session resolves the active session identifier from per-call overrides, environment variables, or the Cursor agent socket.
+// Session resolves the active session identifier from environment variables or the Cursor agent socket.
 func Session(ctx context.Context) string {
-	if value, ok := LookupCallEnv(ctx, sessionEnv); ok {
-		return value
-	}
-	if value, ok := sessionOverride(ctx); ok {
-		return value
-	}
 	if value, ok := os.LookupEnv(sessionEnv); ok {
 		return value
 	}
 	for _, key := range runtimeSessionEnvs {
-		if value, ok := LookupEnv(ctx, key); ok && value != "" {
+		if value := os.Getenv(key); value != "" {
 			return value
 		}
 	}
-	if sock, ok := LookupEnv(ctx, cursorAgentSocketEnv); ok {
+	if sock, ok := os.LookupEnv(cursorAgentSocketEnv); ok {
 		if sock == "" {
 			return ""
 		}

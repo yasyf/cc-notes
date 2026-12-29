@@ -58,7 +58,7 @@ func flagText(cmd *cobra.Command, name, value string) (string, error) {
 	if path == "-" {
 		return bodyArg(cmd, path)
 	}
-	data, err := os.ReadFile(resolveWorkdirPath(cmd.Context(), path)) //nolint:gosec
+	data, err := os.ReadFile(path) //nolint:gosec
 	if err != nil {
 		return "", fmt.Errorf("read --%s-file %s: %w", name, path, err)
 	}
