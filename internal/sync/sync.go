@@ -171,7 +171,8 @@ type engine struct {
 	outgoing map[string]gitcmd.RefUpdate
 	// wanted reports whether another sync of this turn's key was requested
 	// since the turn began, so the push yields after its current batch.
-	wanted func() (bool, error)
+	wanted  func() (bool, error)
+	checker *store.LocalChecker
 }
 
 // Sync converges the local refs/cc-notes/ namespace with remote and pushes
@@ -253,7 +254,11 @@ func (r Report) plus(o Report) Report {
 }
 
 func converge(ctx context.Context, s *store.Store, remote string, full bool, prefix string, wanted func() (bool, error)) (Report, error) {
-	e := &engine{store: s, remote: remote, full: full, prefix: prefix, wanted: wanted}
+	checker, err := s.NewLocalChecker(ctx, true)
+	if err != nil {
+		return Report{}, fmt.Errorf("sync %s: %w", remote, err)
+	}
+	e := &engine{store: s, remote: remote, full: full, prefix: prefix, wanted: wanted, checker: checker}
 	trackingPrefix := syncNamespace + remote + "/"
 	trackingScope := trackingPrefix + strings.TrimPrefix(prefix, namespace)
 	fetchSpec := "+" + prefix + "*:" + trackingScope + "*"
@@ -298,7 +303,7 @@ func converge(ctx context.Context, s *store.Store, remote string, full bool, pre
 		pending = unblocked
 		switch pushed, err := e.push(ctx, pending); {
 		case err == nil:
-			if err := e.pushCheckpoints(ctx, checkpoints); err != nil {
+			if err := e.pushCheckpoints(ctx, checkpoints, secluded); err != nil {
 				return e.report(round, pushed), fmt.Errorf("sync %s: %w", remote, err)
 			}
 			return e.finish(round, pushed)
@@ -421,13 +426,16 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 // pushCheckpoints pushes every local checkpoint ref in scope that differs from
 // the remote's listed one, leased on the listed value, so a checkpoint another
 // clone pushed first stands.
-func (e *engine) pushCheckpoints(ctx context.Context, listed map[string]model.SHA) error {
+func (e *engine) pushCheckpoints(ctx context.Context, listed map[string]model.SHA, secluded map[string]bool) error {
 	local, err := e.store.Repo.ListPrefix(ctx, refs.CheckpointOf(e.prefix))
 	if err != nil {
 		return err
 	}
 	var updates []gitcmd.RefUpdate
 	for _, ref := range slices.Sorted(maps.Keys(local)) {
+		if secluded[namespace+strings.TrimPrefix(ref, refs.CheckpointNamespace)] {
+			continue
+		}
 		if local[ref] != listed[ref] {
 			updates = append(updates, gitcmd.RefUpdate{Ref: ref, New: local[ref], Old: listed[ref]})
 		}
@@ -658,8 +666,8 @@ func (e *engine) changed(ctx context.Context, before, after map[string]model.SHA
 // pending returns the local refs the upcoming push would create or update,
 // sorted and leaving out every local entity and deferred ref, and the full
 // secluded set the push excludes. A pending ref the local policy keeps on this
-// clone joins the set before anything is pushed, so an entity written by a
-// cc-notes predating the policy never leaves on its first sync.
+// clone joins the set before anything is pushed, and a previously secluded ref
+// whose remote is now confirmed private is released.
 func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) ([]string, map[string]bool, error) {
 	local, err := recordRefs(ctx, e.store, e.prefix)
 	if err != nil {
@@ -669,38 +677,68 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 	if err != nil {
 		return nil, nil, err
 	}
-	var add, pending []string
+	answerRoot := refs.Root(model.KindAnswer)
+	effective := maps.Clone(secluded)
+	var add, release, pending []string
 	e.outgoing = make(map[string]gitcmd.RefUpdate)
 	for ref, tip := range local {
-		if remoteView[ref] == tip || secluded[ref] {
+		if secluded[ref] && !strings.HasPrefix(ref, answerRoot) {
+			continue
+		}
+		if remoteView[ref] == tip && !secluded[ref] {
 			continue
 		}
 		if _, deferred := e.deferred[ref]; deferred {
 			continue
 		}
-		reason, err := e.store.LocalReason(ctx, ref)
+		snap, err := e.store.Load(ctx, ref)
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, published := remoteView[ref]; published && store.Defaulted(reason) {
-			reason = ""
+		meta := snap.Meta()
+		_, publishedHere := remoteView[ref]
+		targetReason, err := e.checker.RemoteReason(ctx, meta, e.remote, publishedHere)
+		if err != nil {
+			return nil, nil, err
 		}
-		if reason != "" {
+		publishedAny := publishedHere
+		if !publishedAny && store.Defaulted(e.checker.Policy().Reason(meta)) {
+			publishedAny, err = e.store.Published(ctx, ref)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		repoReason, err := e.checker.RepoReason(ctx, meta, publishedAny)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch {
+		case repoReason != "" && !secluded[ref]:
 			add = append(add, ref)
 			secluded[ref] = true
+		case repoReason == "" && secluded[ref]:
+			release = append(release, ref)
+			delete(secluded, ref)
+		}
+		if targetReason != "" {
+			effective[ref] = true
+			continue
+		}
+		delete(effective, ref)
+		if remoteView[ref] == tip {
 			continue
 		}
 		pending = append(pending, ref)
 		e.outgoing[ref] = gitcmd.RefUpdate{Ref: ref, New: tip, Old: remoteView[ref]}
 	}
-	if len(add) > 0 {
-		if err := e.store.Seclude(ctx, add, nil); err != nil {
+	if len(add) > 0 || len(release) > 0 {
+		if err := e.store.Seclude(ctx, add, release); err != nil {
 			return nil, nil, err
 		}
 	}
 	e.withheld = 0
 	for ref := range local {
-		if secluded[ref] {
+		if effective[ref] {
 			e.withheld++
 		}
 	}
@@ -713,7 +751,7 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 		}
 		return strings.Compare(a, b)
 	})
-	return pending, secluded, nil
+	return pending, effective, nil
 }
 
 // contendedBackoff waits a jittered span that doubles per round before the

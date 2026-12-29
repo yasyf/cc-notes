@@ -22,8 +22,9 @@ type LocalEntity struct {
 }
 
 // LocalEntities lists every entity the local policy keeps on this clone,
-// sorted by kind then id. A default never covers an entity a remote already
-// tracks.
+// sorted by kind then id. Label and attachment defaults never cover an entity
+// a remote already tracks, while remote-visibility defaults for answers still
+// do.
 func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err := c.s.CheckRecords(); err != nil {
 		return nil, err
@@ -32,7 +33,7 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err != nil {
 		return nil, err
 	}
-	policy, err := c.s.LocalPolicy(ctx)
+	checker, err := c.s.NewLocalChecker(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -55,9 +56,9 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 			return nil, err
 		}
 		meta := snap.Meta()
-		reason := policy.Reason(meta)
-		if published[ref] && store.Defaulted(reason) {
-			continue
+		reason, err := checker.RepoReason(ctx, meta, published[ref])
+		if err != nil {
+			return nil, err
 		}
 		if reason != "" {
 			out = append(out, LocalEntity{Kind: parsed.Kind, ID: parsed.ID, Title: meta.Title, Reason: reason, Secluded: secluded[ref]})
@@ -99,6 +100,10 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 	if err != nil {
 		return nil, err
 	}
+	checker, err := c.s.NewLocalChecker(ctx, false)
+	if err != nil {
+		return nil, err
+	}
 	published, err := c.publishedRefs(ctx)
 	if err != nil {
 		return nil, err
@@ -108,11 +113,15 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 		if !secluded[ref] || published[ref] {
 			continue
 		}
-		reason, err := c.s.LocalReason(ctx, ref)
+		snap, err := c.s.Load(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
-		if !store.Defaulted(reason) {
+		reason, err := checker.RepoReason(ctx, snap.Meta(), false)
+		if err != nil {
+			return nil, err
+		}
+		if !store.NoticeableDefault(reason) {
 			continue
 		}
 		parsed, err := refs.Parse(ref)
