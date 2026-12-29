@@ -389,18 +389,28 @@ func (s *Store) describeManifest(ctx context.Context, imported *importedSource, 
 	for i := range readers {
 		repo, err := s.openRecordsReader()
 		if err != nil {
+			for _, open := range readers[:i] {
+				_ = open.Repo.ReleaseHeldPacks()
+			}
 			return nil, err
 		}
 		readers[i] = s.Pinned(s.pins)
 		readers[i].Repo = repo
 	}
+	defer func() {
+		for _, reader := range readers {
+			_ = reader.Repo.ReleaseHeldPacks()
+		}
+	}()
 	described := make([]describedEntry, len(manifest))
 	var next atomic.Int64
 	var g errgroup.Group
 	for _, reader := range readers {
 		g.Go(func() error {
+			wctx, pool := gitobj.WithReaders(ctx)
+			defer func() { _ = pool.Close() }()
 			for i := next.Add(1) - 1; i < int64(len(manifest)); i = next.Add(1) - 1 {
-				described[i] = s.describeEntry(ctx, reader, imported, manifest[i])
+				described[i] = s.describeEntry(wctx, reader, imported, manifest[i])
 			}
 			return nil
 		})

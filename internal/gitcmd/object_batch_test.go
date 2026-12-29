@@ -353,3 +353,55 @@ func TestObjectBatchPromisorMissRemainsLocalAndReusable(t *testing.T) {
 		t.Fatalf("native reader attempted promisor fetch: %s", data)
 	}
 }
+
+func TestObjectBatchReadBatch(t *testing.T) {
+	git, hash, want := objectBatchFixture(t)
+	smallPath := filepath.Join(git.workDir, "small")
+	smallBody := []byte("small payload")
+	if err := os.WriteFile(smallPath, smallBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	smallHash := plumbing.NewHash(gittest.Git(t, git.workDir, "hash-object", "-w", smallPath))
+	batch, err := git.ObjectBatch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := batch.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	hashes := []plumbing.Hash{smallHash, plumbing.ZeroHash, hash, smallHash}
+	got := make([][]byte, len(hashes))
+	gotErr := make([]error, len(hashes))
+	if err := batch.ReadBatch(hashes, func(index int, info ObjectInfo, data []byte, err error) error {
+		gotErr[index] = err
+		if err == nil {
+			if info.Hash != hashes[index] || info.Type != plumbing.BlobObject {
+				t.Errorf("index %d info = %+v", index, info)
+			}
+			got[index] = bytes.Clone(data)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ReadBatch: %v", err)
+	}
+	if !batch.Idle() {
+		t.Fatal("batch not idle after ReadBatch")
+	}
+	if gotErr[0] != nil || !bytes.Equal(got[0], smallBody) {
+		t.Fatalf("index 0 = %q, %v", got[0], gotErr[0])
+	}
+	if !errors.Is(gotErr[1], plumbing.ErrObjectNotFound) {
+		t.Fatalf("index 1 err = %v; want ErrObjectNotFound", gotErr[1])
+	}
+	if gotErr[2] != nil || !bytes.Equal(got[2], want) {
+		t.Fatalf("index 2 len=%d err=%v; want %d", len(got[2]), gotErr[2], len(want))
+	}
+	if gotErr[3] != nil || !bytes.Equal(got[3], smallBody) {
+		t.Fatalf("index 3 = %q, %v", got[3], gotErr[3])
+	}
+	if info, err := batch.Info(smallHash); err != nil || info.Size != int64(len(smallBody)) {
+		t.Fatalf("Info after ReadBatch = %+v, %v", info, err)
+	}
+}

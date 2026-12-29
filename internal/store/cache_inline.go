@@ -115,8 +115,10 @@ func (w *cachePayloadWriter) publish(previous cacheHintSlot, name string, token,
 		if err := writeInlineCachePayload(w.file, previous, name, token, data); err != nil {
 			return false
 		}
-		if err := os.Remove(w.cache.slotPath(previous.slot)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false
+		if !previous.empty {
+			if err := os.Remove(w.cache.slotPath(previous.slot)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
 		}
 		return true
 	}

@@ -56,10 +56,10 @@ func (q queryMetadataSource) answerSourceState(tx *bolt.Tx) (answerSourceState, 
 		}
 		return answerSourceMissingBinding, nil
 	}
-	if len(root.Get(sourceHeadKey)) == 0 || root.Get(sourceRebuildKey) != nil {
+	if len(root.Get(sourceHeadKey)) == 0 {
 		return answerSourceSynced, nil
 	}
-	after, err := sourceRevision(tx, "")
+	after, err := sourceRevisionRaw(tx, "")
 	if err != nil {
 		return answerSourceSynced, err
 	}

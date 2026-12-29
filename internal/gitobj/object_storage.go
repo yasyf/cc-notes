@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/storage/filesystem"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
+	gitsync "github.com/go-git/go-git/v5/utils/sync"
 
 	"github.com/yasyf/cc-notes/internal/gitcmd"
 )
@@ -82,7 +83,9 @@ func writeLooseObject(tmp *os.File, o plumbing.EncodedObject) (resultErr error) 
 	if err := writer.WriteHeader(o.Type(), o.Size()); err != nil {
 		return errors.Join(err, reader.Close(), writer.Close())
 	}
-	_, copyErr := io.Copy(writer, reader)
+	buf := gitsync.GetByteSlice()
+	defer gitsync.PutByteSlice(buf)
+	_, copyErr := io.CopyBuffer(writer, reader, *buf)
 	return errors.Join(copyErr, reader.Close(), writer.Close())
 }
 
@@ -149,7 +152,9 @@ func (s *objectStorage) looseObject(hash plumbing.Hash) (obj plumbing.EncodedObj
 	if err != nil {
 		return nil, err
 	}
-	_, copyErr := io.Copy(writer, reader)
+	buf := gitsync.GetByteSlice()
+	defer gitsync.PutByteSlice(buf)
+	_, copyErr := io.CopyBuffer(writer, reader, *buf)
 	if err := errors.Join(copyErr, writer.Close()); err != nil {
 		return nil, err
 	}
@@ -208,7 +213,9 @@ func (s *objectStorage) packedObject(hash plumbing.Hash) (plumbing.EncodedObject
 	if err != nil {
 		return nil, err
 	}
-	_, readErr := io.Copy(writer, reader)
+	buf := gitsync.GetByteSlice()
+	defer gitsync.PutByteSlice(buf)
+	_, readErr := io.CopyBuffer(writer, reader, *buf)
 	if err := errors.Join(readErr, writer.Close()); err != nil {
 		return nil, err
 	}

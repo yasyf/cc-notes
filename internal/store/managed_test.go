@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -497,5 +498,88 @@ func TestManagedAuthorityBatchCASAndAuxiliaryRef(t *testing.T) {
 	tips, err := s.ManagedTips(t.Context(), refs.Namespace)
 	if err != nil || len(tips) != 2 {
 		t.Fatalf("batch entity membership=%v, %v; want exactly two entities", tips, err)
+	}
+}
+
+func TestManagedLargeBatchPublishAndRowlessRecovery(t *testing.T) {
+	s := initStore(t)
+	sig, _, err := s.signature(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = managedPendingInlineRowLimit + 6
+	updates := make([]gitcmd.RefUpdate, 0, count)
+	for i := range count {
+		ops := []model.Op{model.CreateAnswer{Nonce: model.NewNonce(), Title: fmt.Sprintf("bulk %d", i), Body: "body"}}
+		sha, err := s.Repo.WriteOpsCommit(t.Context(), nil, sig, "bulk seed", model.Pack{Lamport: 1, Ops: ops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updates = append(updates, gitcmd.RefUpdate{Ref: refs.For(model.KindAnswer, model.EntityID(sha)), New: sha})
+	}
+	if err := s.PublishFetchedRefs(t.Context(), updates); err != nil {
+		t.Fatal(err)
+	}
+	status, hit, err := s.StatusMetadata(t.Context(), model.KindAnswer)
+	if err != nil || !hit || len(status.Records) != count {
+		t.Fatalf("after large batch publish: hit=%v records=%d err=%v, want %d", hit, len(status.Records), err, count)
+	}
+
+	crashUpdates := make([]gitcmd.RefUpdate, 0, 2)
+	for i := range 2 {
+		ops := []model.Op{model.CreateAnswer{Nonce: model.NewNonce(), Title: fmt.Sprintf("recovered %d", i), Body: "body"}}
+		sha, err := s.Repo.WriteOpsCommit(t.Context(), nil, sig, "crash seed", model.Pack{Lamport: 1, Ops: ops})
+		if err != nil {
+			t.Fatal(err)
+		}
+		crashUpdates = append(crashUpdates, gitcmd.RefUpdate{Ref: refs.For(model.KindAnswer, model.EntityID(sha)), New: sha})
+	}
+	if err := s.RecordsGit.UpdateRefs(t.Context(), crashUpdates); err != nil {
+		t.Fatal(err)
+	}
+	pendingData, err := json.Marshal(&managedIntent{
+		Updates: crashUpdates,
+		Before:  []model.SHA{"", ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := s.openManaged(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Update(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		return root.Put(managedPendingKey, pendingData)
+	}); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	status, hit, err = s.StatusMetadata(t.Context(), model.KindAnswer)
+	if err != nil || !hit || len(status.Records) != count+2 {
+		t.Fatalf("after rowless crash recovery: hit=%v records=%d err=%v, want %d", hit, len(status.Records), err, count+2)
+	}
+	db, err = s.openManaged(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if err := db.View(func(tx *bolt.Tx) error {
+		root, err := managedRoot(tx)
+		if err != nil {
+			return err
+		}
+		if root.Get(managedPendingKey) != nil {
+			t.Fatal("pending key remained after rowless recovery")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1781,3 +1781,47 @@ func TestSyncTouchesAnswersStampOnlyForAnswers(t *testing.T) {
 		t.Fatalf("merge sync stamp = %d, want > %d", got, t3)
 	}
 }
+
+func TestSyncSmallTopUpDeltaConvergesAndKeepsUnchangedRefs(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+
+	var movedRef string
+	for i := range 80 {
+		note := createNote(t, a, fmt.Sprintf("seed %d", i))
+		if i == 0 {
+			movedRef = refs.For(model.KindNote, note.ID)
+		}
+	}
+	sync(t, a)
+	first := sync(t, b)
+	if first.Created != 80 || first.Reconciled != 80 {
+		t.Fatalf("cold sync report = %+v, want 80 created/reconciled", first)
+	}
+	noop := sync(t, b)
+	if noop != (ccsync.Report{Rounds: 1}) {
+		t.Fatalf("no-op sync report = %+v, want 1 round and zero changes", noop)
+	}
+
+	appendOps(t, a, movedRef, model.SetTitle{Title: "updated seed 0"})
+	added := createNote(t, a, "fresh top-up note")
+	addedRef := refs.For(model.KindNote, added.ID)
+	sync(t, a)
+
+	topup := sync(t, b)
+	if topup.Created != 1 || topup.FastForwarded != 1 || topup.Reconciled != 2 || topup.Rounds != 1 {
+		t.Fatalf("top-up sync report = %+v, want created=1 fast_forwarded=1 reconciled=2 rounds=1", topup)
+	}
+	snap, err := b.Load(t.Context(), movedRef)
+	if err != nil || snap.(model.Note).Title != "updated seed 0" {
+		t.Fatalf("moved ref after top-up = %v, %v", snap, err)
+	}
+	if _, err := b.Load(t.Context(), addedRef); err != nil {
+		t.Fatalf("added ref after top-up: %v", err)
+	}
+	after := sync(t, b)
+	if after != (ccsync.Report{Rounds: 1}) {
+		t.Fatalf("post-top-up no-op sync = %+v, want 1 round and zero changes", after)
+	}
+}

@@ -1,15 +1,19 @@
 package gitobj
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 
+	"github.com/yasyf/cc-notes/internal/gitcmd"
 	"github.com/yasyf/cc-notes/model"
 )
 
@@ -218,25 +222,396 @@ func (r *Repo) ListPrefixes(ctx context.Context, prefixes ...string) (map[string
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	refs, err := retryEmptyRef(ctx, func() (map[string]*plumbing.Reference, error) {
-		return r.referencePrefixes(ctx, prefixes)
+	tips, err := retryEmptyRef(ctx, func() (map[string]model.SHA, error) {
+		return r.hashReferencePrefixes(ctx, prefixes)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list refs: %w", err)
 	}
-	tips := make(map[string]model.SHA)
-	for _, ref := range refs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if ref.Type() != plumbing.HashReference {
-			continue
-		}
-		name := string(ref.Name())
-		tips[name] = model.SHA(ref.Hash().String())
-	}
 	recordRefListing(ctx, len(tips))
 	return tips, nil
+}
+
+// ReadChains decodes every commit reachable from each tip using pipelined
+// object reads, preserving ReadChain's breadth-first order, backfill, and
+// error semantics.
+func (r *Repo) ReadChains(ctx context.Context, tips []model.SHA) ([][]model.PackCommit, error) {
+	if len(tips) == 0 {
+		return nil, nil
+	}
+	for _, tip := range tips {
+		if !plumbing.IsHash(string(tip)) {
+			return nil, fmt.Errorf("invalid tip sha %q", tip)
+		}
+	}
+	chains, incomplete, fallbackAll, err := r.readChainsLocked(ctx, tips)
+	if err != nil {
+		return nil, err
+	}
+	if fallbackAll {
+		chains = make([][]model.PackCommit, len(tips))
+		for i, tip := range tips {
+			chain, err := r.ReadChain(ctx, tip)
+			if err != nil {
+				return nil, err
+			}
+			chains[i] = chain
+		}
+		return chains, nil
+	}
+	for _, idx := range incomplete {
+		chain, err := r.ReadChain(ctx, tips[idx])
+		if err != nil {
+			return nil, err
+		}
+		chains[idx] = chain
+	}
+	return chains, nil
+}
+
+type parsedCommit struct {
+	hash       plumbing.Hash
+	tree       plumbing.Hash
+	parents    []plumbing.Hash
+	author     model.Actor
+	authorTime int64
+}
+
+func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [][]model.PackCommit, incomplete []int, fallbackAll bool, resultErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.beginRead(ctx)
+	defer r.endRead(&resultErr)
+	if err := r.refreshGraft(); err != nil {
+		return nil, nil, false, err
+	}
+	if len(r.shallow) > 0 || r.storage.buffer != nil {
+		return nil, nil, true, nil
+	}
+	if r.storage.scope.refresh {
+		if err := r.storage.scope.closeBatches(); err != nil {
+			return nil, nil, false, err
+		}
+		r.storage.scope.refresh = false
+	}
+	batch, err := r.storage.scope.batch(r.storage.backend)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	tipHashes := make([]plumbing.Hash, len(tips))
+	frontier := make([]plumbing.Hash, 0, len(tips))
+	seenCommits := make(map[plumbing.Hash]bool, len(tips))
+	for i, tip := range tips {
+		h := plumbing.NewHash(string(tip))
+		tipHashes[i] = h
+		if !seenCommits[h] {
+			seenCommits[h] = true
+			frontier = append(frontier, h)
+		}
+	}
+	commits := make(map[plumbing.Hash]parsedCommit, len(frontier))
+	missingCommits := make(map[plumbing.Hash]bool)
+	treeBlobs := make(map[plumbing.Hash]plumbing.Hash, len(frontier))
+	missingTrees := make(map[plumbing.Hash]bool)
+	corruptTrees := make(map[plumbing.Hash]bool)
+	blobPacks := make(map[plumbing.Hash]model.Pack, len(frontier))
+	blobErrs := make(map[plumbing.Hash]error)
+	missingBlobs := make(map[plumbing.Hash]bool)
+	for len(frontier) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, false, err
+		}
+		var nextFrontier []plumbing.Hash
+		treeBatch := make([]plumbing.Hash, 0, len(frontier))
+		treeQueued := make(map[plumbing.Hash]bool, len(frontier))
+		err := batch.ReadBatch(frontier, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+			h := frontier[i]
+			if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.CommitObject) {
+				missingCommits[h] = true
+				return nil
+			}
+			if readErr != nil {
+				return fmt.Errorf("read commit %s: %w", h, readErr)
+			}
+			parsed, ok := parseRawCommit(h, data)
+			if !ok {
+				var decErr error
+				parsed, decErr = decodeCommitFallback(h, data)
+				if decErr != nil {
+					return fmt.Errorf("read commit %s: %w", h, decErr)
+				}
+			}
+			commits[h] = parsed
+			if _, done := treeBlobs[parsed.tree]; !done && !missingTrees[parsed.tree] && !corruptTrees[parsed.tree] && !treeQueued[parsed.tree] {
+				treeQueued[parsed.tree] = true
+				treeBatch = append(treeBatch, parsed.tree)
+			}
+			for _, p := range parsed.parents {
+				if !seenCommits[p] {
+					seenCommits[p] = true
+					nextFrontier = append(nextFrontier, p)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if len(treeBatch) > 0 {
+			blobBatch := make([]plumbing.Hash, 0, len(treeBatch))
+			blobQueued := make(map[plumbing.Hash]bool, len(treeBatch))
+			err := batch.ReadBatch(treeBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+				th := treeBatch[i]
+				if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.TreeObject) {
+					missingTrees[th] = true
+					return nil
+				}
+				if readErr != nil {
+					return readErr
+				}
+				bh, found, parseErr := findTreeEntry(data, opsFile)
+				if parseErr != nil {
+					return parseErr
+				}
+				if !found {
+					corruptTrees[th] = true
+					return nil
+				}
+				treeBlobs[th] = bh
+				if _, done := blobPacks[bh]; !done && blobErrs[bh] == nil && !missingBlobs[bh] && !blobQueued[bh] {
+					blobQueued[bh] = true
+					blobBatch = append(blobBatch, bh)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if len(blobBatch) > 0 {
+				err := batch.ReadBatch(blobBatch, func(i int, info gitcmd.ObjectInfo, data []byte, readErr error) error {
+					bh := blobBatch[i]
+					if errors.Is(readErr, plumbing.ErrObjectNotFound) || (readErr == nil && info.Type != plumbing.BlobObject) {
+						missingBlobs[bh] = true
+						return nil
+					}
+					if readErr != nil {
+						return readErr
+					}
+					pack, decErr := model.DecodePack(data)
+					if decErr != nil {
+						blobErrs[bh] = decErr
+						return nil
+					}
+					blobPacks[bh] = pack
+					return nil
+				})
+				if err != nil {
+					return nil, nil, false, err
+				}
+			}
+		}
+		frontier = nextFrontier
+	}
+	chains = make([][]model.PackCommit, len(tips))
+	for i, start := range tipHashes {
+		queue := []plumbing.Hash{start}
+		seen := map[plumbing.Hash]bool{start: true}
+		chain := make([]model.PackCommit, 0, 1)
+		needFallback := false
+		for len(queue) > 0 {
+			h := queue[0]
+			queue = queue[1:]
+			if missingCommits[h] {
+				needFallback = true
+				break
+			}
+			parsed := commits[h]
+			if missingTrees[parsed.tree] {
+				needFallback = true
+				break
+			}
+			if corruptTrees[parsed.tree] {
+				return nil, nil, false, fmt.Errorf("%w: commit %s has no %s", ErrCorruptCommit, h, opsFile)
+			}
+			bh := treeBlobs[parsed.tree]
+			if missingBlobs[bh] {
+				needFallback = true
+				break
+			}
+			if decErr := blobErrs[bh]; decErr != nil {
+				return nil, nil, false, fmt.Errorf("commit %s: %w", h, decErr)
+			}
+			recordPackDecode(ctx)
+			var parents []model.SHA
+			if len(parsed.parents) > 0 {
+				parents = make([]model.SHA, len(parsed.parents))
+				for j, p := range parsed.parents {
+					parents[j] = model.SHA(p.String())
+					if !seen[p] {
+						seen[p] = true
+						queue = append(queue, p)
+					}
+				}
+			}
+			chain = append(chain, model.PackCommit{
+				SHA:        model.SHA(h.String()),
+				Parents:    parents,
+				Author:     parsed.author,
+				AuthorTime: parsed.authorTime,
+				Pack:       blobPacks[bh],
+			})
+		}
+		if needFallback {
+			incomplete = append(incomplete, i)
+			continue
+		}
+		chains[i] = chain
+	}
+	return chains, incomplete, false, nil
+}
+
+func parseRawCommit(hash plumbing.Hash, data []byte) (parsedCommit, bool) {
+	parsed := parsedCommit{hash: hash}
+	hasTree := false
+	hasAuthor := false
+	rest := data
+	for len(rest) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			line, rest = rest[:idx], rest[idx+1:]
+		} else {
+			line, rest = rest, nil
+		}
+		if len(line) == 0 {
+			break
+		}
+		switch {
+		case bytes.HasPrefix(line, []byte("tree ")):
+			h, ok := parsePlumbingHash(line[5:])
+			if !ok {
+				return parsedCommit{}, false
+			}
+			parsed.tree = h
+			hasTree = true
+		case bytes.HasPrefix(line, []byte("parent ")):
+			h, ok := parsePlumbingHash(line[7:])
+			if !ok {
+				return parsedCommit{}, false
+			}
+			parsed.parents = append(parsed.parents, h)
+		case bytes.HasPrefix(line, []byte("author ")):
+			actor, unix, ok := parseAuthorLine(line[7:])
+			if !ok {
+				return parsedCommit{}, false
+			}
+			parsed.author = actor
+			parsed.authorTime = unix
+			hasAuthor = true
+		}
+	}
+	if !hasTree || !hasAuthor {
+		return parsedCommit{}, false
+	}
+	return parsed, true
+}
+
+func parsePlumbingHash(b []byte) (plumbing.Hash, bool) {
+	if len(b) != 40 {
+		return plumbing.ZeroHash, false
+	}
+	var h plumbing.Hash
+	if _, err := hex.Decode(h[:], b); err != nil {
+		return plumbing.ZeroHash, false
+	}
+	return h, true
+}
+
+func parseAuthorLine(b []byte) (model.Actor, int64, bool) {
+	lt := bytes.IndexByte(b, '<')
+	gt := bytes.IndexByte(b, '>')
+	if lt < 0 || gt <= lt+1 || bytes.IndexByte(b[lt+1:], '<') >= 0 || bytes.IndexByte(b[gt+1:], '>') >= 0 {
+		return "", 0, false
+	}
+	when := bytes.TrimSpace(b[gt+1:])
+	sp := bytes.IndexByte(when, ' ')
+	if sp <= 0 {
+		return "", 0, false
+	}
+	tz := when[sp+1:]
+	if len(tz) != 5 || (tz[0] != '+' && tz[0] != '-') {
+		return "", 0, false
+	}
+	for _, d := range tz[1:] {
+		if d < '0' || d > '9' {
+			return "", 0, false
+		}
+	}
+	hours := (tz[1]-'0')*10 + (tz[2] - '0')
+	mins := (tz[3]-'0')*10 + (tz[4] - '0')
+	if hours > 23 || mins > 59 {
+		return "", 0, false
+	}
+	unix, err := strconv.ParseInt(string(when[:sp]), 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	name := bytes.TrimSpace(b[:lt])
+	email := b[lt+1 : gt]
+	if lt > 0 && b[lt-1] == ' ' && bytes.Equal(name, b[:lt-1]) {
+		return model.Actor(b[:gt+1]), unix, true
+	}
+	return model.Actor(string(name) + " <" + string(email) + ">"), unix, true
+}
+
+func decodeCommitFallback(hash plumbing.Hash, data []byte) (parsedCommit, error) {
+	mem := &plumbing.MemoryObject{}
+	mem.SetType(plumbing.CommitObject)
+	mem.SetSize(int64(len(data)))
+	w, err := mem.Writer()
+	if err != nil {
+		return parsedCommit{}, err
+	}
+	if _, err := w.Write(data); err != nil {
+		_ = w.Close()
+		return parsedCommit{}, err
+	}
+	if err := w.Close(); err != nil {
+		return parsedCommit{}, err
+	}
+	var c object.Commit
+	if err := c.Decode(mem); err != nil {
+		return parsedCommit{}, err
+	}
+	return parsedCommit{
+		hash:       hash,
+		tree:       c.TreeHash,
+		parents:    c.ParentHashes,
+		author:     model.Actor(fmt.Sprintf("%s <%s>", c.Author.Name, c.Author.Email)),
+		authorTime: c.Author.When.Unix(),
+	}, nil
+}
+
+func findTreeEntry(data []byte, target string) (plumbing.Hash, bool, error) {
+	rest := data
+	for len(rest) > 0 {
+		sp := bytes.IndexByte(rest, ' ')
+		if sp <= 0 {
+			return plumbing.ZeroHash, false, errors.New("malformed git tree entry")
+		}
+		rest = rest[sp+1:]
+		nul := bytes.IndexByte(rest, 0)
+		if nul <= 0 || len(rest) < nul+1+20 {
+			return plumbing.ZeroHash, false, errors.New("malformed git tree entry")
+		}
+		name := rest[:nul]
+		var entryHash plumbing.Hash
+		copy(entryHash[:], rest[nul+1:nul+1+20])
+		rest = rest[nul+1+20:]
+		if string(name) == target {
+			return entryHash, true, nil
+		}
+	}
+	return plumbing.ZeroHash, false, nil
 }
 
 func (r *Repo) lookupCommit(hash plumbing.Hash) (*object.Commit, error) {

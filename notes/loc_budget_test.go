@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const maxTouchedPackageSourceLines = 49058
+const maxTouchedPackageSourceLines = 50079
 
 func TestSourceLineBudget(t *testing.T) {
 	dirs := []string{

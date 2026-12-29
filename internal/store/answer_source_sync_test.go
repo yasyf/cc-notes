@@ -59,6 +59,9 @@ func TestIndexedAnswerMatchesPriorV8Writer(t *testing.T) {
 	if err := decoder.Decode(&ready); err != nil || !ready.Ready {
 		t.Fatalf("open protected v8 writer: %+v, %v", ready, err)
 	}
+	if _, err := s.SourceHead(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Reindex(t.Context()); err != nil {
 		t.Fatal(err)
 	}

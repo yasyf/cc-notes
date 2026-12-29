@@ -2,9 +2,13 @@ package gitcmd
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha1" //nolint:gosec // G505: git object content verification uses SHA-1.
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -24,26 +28,27 @@ type ObjectInfo struct {
 
 // ObjectBatch owns a local Git object reader and its streaming protocol.
 type ObjectBatch struct {
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	ctx      context.Context
-	cancel   context.CancelFunc
-	call     context.Context
-	input    io.WriteCloser
-	output   *bufio.Reader
-	stderr   *os.File
-	body     *objectBody
-	closed   bool
-	released bool
-	done     chan struct{}
-	waitErr  error
+	mu        sync.Mutex
+	cmd       *exec.Cmd
+	ctx       context.Context
+	cancel    context.CancelFunc
+	call      context.Context
+	input     io.WriteCloser
+	output    *bufio.Reader
+	stderr    *os.File
+	body      *objectBody
+	streaming bool
+	closed    bool
+	released  bool
+	done      chan struct{}
+	waitErr   error
 }
 
 // ObjectBatch opens a local-only reader under the backend's repository authority.
 func (g Git) ObjectBatch(ctx context.Context) (*ObjectBatch, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	batch := &ObjectBatch{ctx: ctx, cancel: cancel, call: ctx, done: make(chan struct{})}
-	args := append([]string{"--no-replace-objects", "--no-optional-locks", "--no-lazy-fetch"}, g.argv("cat-file", "--batch-command")...)
+	args := append([]string{"--no-replace-objects", "--no-optional-locks", "--no-lazy-fetch"}, g.argv("cat-file", "--batch-command", "--buffer")...)
 	//nolint:gosec // G204: git and cat-file mode are fixed; repository paths use the selected backend argv.
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = g.environ(append(os.Environ(), noLazyFetchEnv))
@@ -68,7 +73,7 @@ func (g Git) ObjectBatch(ctx context.Context) (*ObjectBatch, error) {
 		cancel()
 		return nil, errors.Join(err, input.Close(), output.Close(), stderr.Close())
 	}
-	batch.cmd, batch.input, batch.output = cmd, input, bufio.NewReader(output)
+	batch.cmd, batch.input, batch.output = cmd, input, bufio.NewReaderSize(output, 256<<10)
 	go func() {
 		batch.waitErr = cmd.Wait()
 		close(batch.done)
@@ -104,7 +109,7 @@ func (b *ObjectBatch) callContext() context.Context {
 func (b *ObjectBatch) Idle() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return !b.closed && !b.released && b.body == nil
+	return !b.closed && !b.released && b.body == nil && !b.streaming
 }
 
 func (b *ObjectBatch) request(command string, hash plumbing.Hash) (_ ObjectInfo, resultErr error) {
@@ -120,15 +125,21 @@ func (b *ObjectBatch) request(command string, hash plumbing.Hash) (_ ObjectInfo,
 	if err := ctx.Err(); err != nil {
 		return ObjectInfo{}, err
 	}
-	if _, err := io.WriteString(b.input, command+" "+hash.String()+"\n"); err != nil {
+	if _, err := io.WriteString(b.input, command+" "+hash.String()+"\nflush\n"); err != nil {
 		return ObjectInfo{}, err
 	}
+	return b.readHeader(hash)
+}
+
+func (b *ObjectBatch) readHeader(target plumbing.Hash) (ObjectInfo, error) {
 	line, err := b.output.ReadSlice('\n')
 	if err != nil {
 		return ObjectInfo{}, err
 	}
-	fields := strings.Fields(string(line))
-	if len(fields) == 2 && fields[0] == hash.String() && fields[1] == "missing" {
+	var hexHash [40]byte
+	hex.Encode(hexHash[:], target[:])
+	line = bytes.TrimRight(line, "\r\n")
+	if len(line) == 48 && bytes.Equal(line[:40], hexHash[:]) && bytes.Equal(line[40:], []byte(" missing")) {
 		diagnostic, err := b.diagnostic()
 		if err != nil {
 			return ObjectInfo{}, err
@@ -138,18 +149,174 @@ func (b *ObjectBatch) request(command string, hash plumbing.Hash) (_ ObjectInfo,
 		}
 		return ObjectInfo{}, plumbing.ErrObjectNotFound
 	}
-	if len(fields) != 3 || fields[0] != hash.String() {
+	if len(line) < 42 || !bytes.Equal(line[:40], hexHash[:]) || line[40] != ' ' {
 		return ObjectInfo{}, errors.New("invalid git object header")
 	}
-	typ, err := plumbing.ParseObjectType(fields[1])
-	if err != nil || typ < plumbing.CommitObject || typ > plumbing.TagObject {
+	rest := line[41:]
+	sp := bytes.IndexByte(rest, ' ')
+	if sp <= 0 || sp == len(rest)-1 || bytes.IndexByte(rest[sp+1:], ' ') >= 0 {
+		return ObjectInfo{}, errors.New("invalid git object header")
+	}
+	typ, ok := parseObjectTypeBytes(rest[:sp])
+	if !ok {
 		return ObjectInfo{}, errors.New("invalid git object type")
 	}
-	size, err := strconv.ParseInt(fields[2], 10, 64)
+	size, err := strconv.ParseInt(string(rest[sp+1:]), 10, 64)
 	if err != nil || size < 0 {
 		return ObjectInfo{}, errors.New("invalid git object size")
 	}
-	return ObjectInfo{Hash: hash, Type: typ, Size: size}, nil
+	return ObjectInfo{Hash: target, Type: typ, Size: size}, nil
+}
+
+func parseObjectTypeBytes(b []byte) (plumbing.ObjectType, bool) {
+	switch string(b) {
+	case "commit":
+		return plumbing.CommitObject, true
+	case "tree":
+		return plumbing.TreeObject, true
+	case "blob":
+		return plumbing.BlobObject, true
+	case "tag":
+		return plumbing.TagObject, true
+	default:
+		return plumbing.InvalidObject, false
+	}
+}
+
+func objectTypeName(typ plumbing.ObjectType) string {
+	switch typ {
+	case plumbing.CommitObject:
+		return "commit"
+	case plumbing.TreeObject:
+		return "tree"
+	case plumbing.BlobObject:
+		return "blob"
+	case plumbing.TagObject:
+		return "tag"
+	default:
+		return ""
+	}
+}
+
+func verifyObjectHash(h hash.Hash, typ plumbing.ObjectType, size int64, data []byte, expected plumbing.Hash) bool {
+	h.Reset()
+	var header [32]byte
+	buf := append(header[:0], objectTypeName(typ)...)
+	buf = append(buf, ' ')
+	buf = strconv.AppendInt(buf, size, 10)
+	buf = append(buf, 0)
+	_, _ = h.Write(buf)
+	_, _ = h.Write(data)
+	var sum [sha1.Size]byte
+	h.Sum(sum[:0])
+	return plumbing.Hash(sum) == expected
+}
+
+// ReadBatch pipelines contents requests for hashes and invokes visit for each
+// response in order; data is reused across calls to visit.
+func (b *ObjectBatch) ReadBatch(hashes []plumbing.Hash, visit func(index int, info ObjectInfo, data []byte, err error) error) (resultErr error) {
+	if len(hashes) == 0 {
+		return nil
+	}
+	ctx := b.callContext()
+	b.mu.Lock()
+	if b.closed || b.released || b.body != nil || b.streaming {
+		b.mu.Unlock()
+		return errors.New("object batch is not idle")
+	}
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return err
+	}
+	b.streaming = true
+	b.mu.Unlock()
+	writeErrCh := make(chan error, 1)
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, ctx.Err(), b.abort())
+			<-writeErrCh
+			b.mu.Lock()
+			b.streaming = false
+			b.mu.Unlock()
+			return
+		}
+		if writeErr := <-writeErrCh; writeErr != nil {
+			resultErr = errors.Join(writeErr, ctx.Err(), b.abort())
+			b.mu.Lock()
+			b.streaming = false
+			b.mu.Unlock()
+			return
+		}
+		b.mu.Lock()
+		b.streaming = false
+		released := b.released
+		b.mu.Unlock()
+		if released {
+			resultErr = b.Close()
+		}
+	}()
+	go func() {
+		writer := bufio.NewWriterSize(b.input, 64<<10)
+		var line [50]byte
+		copy(line[:9], "contents ")
+		line[49] = '\n'
+		var err error
+		for _, h := range hashes {
+			hex.Encode(line[9:49], h[:])
+			if _, err = writer.Write(line[:]); err != nil {
+				break
+			}
+		}
+		if err == nil {
+			_, err = writer.WriteString("flush\n")
+		}
+		if err == nil {
+			err = writer.Flush()
+		}
+		writeErrCh <- err
+	}()
+	hasher := sha1.New() //nolint:gosec // G401: git object content verification uses SHA-1.
+	var dataBuf []byte
+	for i, h := range hashes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := b.readHeader(h)
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			if visitErr := visit(i, ObjectInfo{Hash: h}, nil, plumbing.ErrObjectNotFound); visitErr != nil {
+				return visitErr
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if int64(cap(dataBuf)) < info.Size {
+			dataBuf = make([]byte, info.Size)
+		} else {
+			dataBuf = dataBuf[:info.Size]
+		}
+		if _, err := io.ReadFull(b.output, dataBuf); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		end, err := b.output.ReadByte()
+		if err != nil {
+			return err
+		}
+		if end != '\n' {
+			return errors.New("invalid git object terminator")
+		}
+		if !verifyObjectHash(hasher, info.Type, info.Size, dataBuf, h) {
+			return errors.New("git object content hash mismatch")
+		}
+		if visitErr := visit(i, info, dataBuf, nil); visitErr != nil {
+			return visitErr
+		}
+	}
+	return nil
 }
 
 // Info reads an object's identity and size without loading its body.
@@ -181,7 +348,7 @@ func (b *ObjectBatch) Release() error {
 		return nil
 	}
 	b.released = true
-	active := b.body != nil
+	active := b.body != nil || b.streaming
 	b.mu.Unlock()
 	if active {
 		return nil
@@ -196,7 +363,7 @@ func (b *ObjectBatch) Close() error {
 	if b.closed {
 		return nil
 	}
-	if b.body != nil {
+	if b.body != nil || b.streaming {
 		return b.abortLocked()
 	}
 	b.closed = true
