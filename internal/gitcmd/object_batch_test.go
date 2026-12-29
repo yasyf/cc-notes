@@ -366,11 +366,7 @@ func TestObjectBatchReadBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := batch.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	t.Cleanup(func() { _ = batch.Close() })
 	hashes := []plumbing.Hash{smallHash, plumbing.ZeroHash, hash, smallHash}
 	got := make([][]byte, len(hashes))
 	gotErr := make([]error, len(hashes))
@@ -403,5 +399,8 @@ func TestObjectBatchReadBatch(t *testing.T) {
 	}
 	if info, err := batch.Info(smallHash); err != nil || info.Size != int64(len(smallBody)) {
 		t.Fatalf("Info after ReadBatch = %+v, %v", info, err)
+	}
+	if err := batch.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
