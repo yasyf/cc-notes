@@ -704,7 +704,7 @@ func TestDeferredSourcePlaceholderPreservesEntityGenerationWhenUnchanged(t *test
 		t.Fatalf("changed placeholder = %+v err=%v; want predecessor=%s generation=%d", placeholder3, err, afterAppend.Token, afterAppend.EntityGeneration+1)
 	}
 	afterExternal, err := s.SourceHead(ctx)
-	if err != nil || !afterExternal.ProjectionAvailable || afterExternal.EntityGeneration <= afterAppend.EntityGeneration {
-		t.Fatalf("materialized external head = %+v err=%v; want generation > %d", afterExternal, err, afterAppend.EntityGeneration)
+	if err != nil || !afterExternal.ProjectionAvailable || afterExternal.EntityGeneration != afterAppend.EntityGeneration+1 {
+		t.Fatalf("materialized external head = %+v err=%v; want generation %d", afterExternal, err, afterAppend.EntityGeneration+1)
 	}
 }

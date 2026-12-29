@@ -320,7 +320,7 @@ func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, prev
 				if err != nil {
 					return err
 				}
-				if (pred.ProjectionAvailable || pred.EntityRoot != "") && pred.EntityGeneration == previous.EntityGeneration {
+				if pred.ProjectionAvailable || pred.EntityRoot != "" {
 					baseline = pred
 				}
 			}
@@ -339,7 +339,7 @@ func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, prev
 			return nil, err
 		}
 	}
-	if !same && (previous.Token != "" || len(tips) > 0) {
+	if !same && baseline.EntityGeneration == previous.EntityGeneration && (previous.Token != "" || len(tips) > 0) {
 		next.EntityGeneration++
 	}
 	entities := make(map[string]sourceview.Entity, len(tips))
