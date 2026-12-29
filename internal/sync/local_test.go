@@ -128,39 +128,14 @@ func TestPolicyReasons(t *testing.T) {
 		}
 	}
 
-	pubPolicy := store.DefaultLocalPolicy
-	pubPolicy.AnswerReason = store.PublicRemoteReason("origin")
-	answerCases := []struct {
-		name string
-		meta model.Meta
-		want string
-	}{
-		{"plain answer on public remote", model.Meta{Kind: model.KindAnswer}, "public remote origin"},
-		{"note unaffected by answer reason", model.Meta{Kind: model.KindNote}, ""},
-		{"synced answer overrides public remote", model.Meta{Kind: model.KindAnswer, Labels: []string{store.SyncedLabel}}, ""},
-		{"local answer beats public remote", model.Meta{Kind: model.KindAnswer, Labels: []string{store.LocalLabel}}, "label local"},
-		{"default label precedes answer reason", model.Meta{Kind: model.KindAnswer, Labels: []string{"lane-brief"}}, "label lane-brief"},
-	}
-	for _, c := range answerCases {
-		if got := pubPolicy.Reason(c.meta); got != c.want {
-			t.Errorf("%s: Reason = %q, want %q", c.name, got, c.want)
-		}
-	}
-
 	if store.NoticeableDefault(store.PublicRemoteReason("origin")) {
 		t.Error("NoticeableDefault(PublicRemoteReason) = true, want false")
 	}
-	if store.NoticeableDefault(store.UnknownRemoteReason("origin")) {
-		t.Error("NoticeableDefault(UnknownRemoteReason) = true, want false")
+	if !store.NoticeableDefault(store.UnknownRemoteReason("origin")) {
+		t.Error("NoticeableDefault(UnknownRemoteReason) = false, want true")
 	}
 	if !store.NoticeableDefault("label lane-brief") {
 		t.Error("NoticeableDefault(label lane-brief) = false, want true")
-	}
-	if remote, ok := store.RemoteAnswerName(store.PublicRemoteReason("origin")); !ok || remote != "origin" {
-		t.Errorf("RemoteAnswerName(public) = (%q, %v), want (origin, true)", remote, ok)
-	}
-	if remote, ok := store.RemoteAnswerName(store.UnknownRemoteReason("upstream")); !ok || remote != "upstream" {
-		t.Errorf("RemoteAnswerName(unknown) = (%q, %v), want (upstream, true)", remote, ok)
 	}
 }
 
@@ -267,10 +242,18 @@ func TestPublicRemoteKeepsAnswersLocal(t *testing.T) {
 		t.Fatalf("synced opt-in failed: report=%+v remoteHas=%v", report, remoteHas(t, bare, answerRef))
 	}
 
+	publishedTip := gittest.Git(t, bare, "rev-parse", answerRef)
 	appendOps(t, s, answerRef, model.RemoveTag{Tag: store.SyncedLabel}, model.SetBody{Body: "Updated already-published"})
 	report = sync(t, s)
-	if report.Withheld != 0 || report.Pushed != 1 {
-		t.Fatalf("already-published answer update: report=%+v, want Pushed=1 Withheld=0", report)
+	if report.Withheld != 1 || report.Pushed != 0 {
+		t.Fatalf("already-published answer update: report=%+v, want Pushed=0 Withheld=1", report)
+	}
+	if got := gittest.Git(t, bare, "rev-parse", answerRef); got != publishedTip {
+		t.Fatalf("sync pushed edit to already-published answer on public remote: remote=%s, want %s", got, publishedTip)
+	}
+	gittest.Git(t, s.Git.Dir, "push", "-q", "origin")
+	if got := gittest.Git(t, bare, "rev-parse", answerRef); got != publishedTip {
+		t.Fatalf("plain push pushed edit to already-published answer on public remote: remote=%s, want %s", got, publishedTip)
 	}
 }
 
@@ -423,5 +406,150 @@ func TestDualRemotePushesPrivateWithholdsPublic(t *testing.T) {
 	}
 	if pubReport.Pushed != 0 || pubReport.Withheld != 1 || remoteHas(t, pubBare, answerRef) {
 		t.Fatalf("Sync mirror = %+v remoteHas=%v, want Pushed=0 Withheld=1 remoteHas=false", pubReport, remoteHas(t, pubBare, answerRef))
+	}
+}
+
+func TestVisibilityFlipPrivateToPublicWithholdsNewAnswers(t *testing.T) {
+	var isPublic atomic.Bool
+	var probes atomic.Int32
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/org/flip-pub" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		probes.Add(1)
+		if isPublic.Load() {
+			_, _ = w.Write([]byte(`{"private":false,"visibility":"public"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"private":true,"visibility":"private"}`))
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/flip-pub.git")
+
+	firstRef := refs.For(model.KindAnswer, createAnswer(t, s, "While private?", "Yes").ID)
+	report := sync(t, s)
+	if report.Pushed != 1 || report.Withheld != 0 || !remoteHas(t, bare, firstRef) {
+		t.Fatalf("initial private sync = %+v remoteHas=%v, want Pushed=1 Withheld=0 remoteHas=true", report, remoteHas(t, bare, firstRef))
+	}
+	firstTip := gittest.Git(t, bare, "rev-parse", firstRef)
+
+	isPublic.Store(true)
+	probesBeforeWrite := probes.Load()
+	secondRef := refs.For(model.KindAnswer, createAnswer(t, s, "After public flip?", "No").ID)
+	if got := probes.Load(); got != probesBeforeWrite {
+		t.Fatalf("write path ignored cache: probes=%d, want %d", got, probesBeforeWrite)
+	}
+
+	report = sync(t, s)
+	if got := probes.Load(); got != probesBeforeWrite+1 {
+		t.Fatalf("sync did not refresh visibility: probes=%d, want %d", got, probesBeforeWrite+1)
+	}
+	if report.Pushed != 0 || report.Withheld != 1 || remoteHas(t, bare, secondRef) {
+		t.Fatalf("sync after private->public flip = %+v remoteHas=%v, want Pushed=0 Withheld=1 remoteHas=false", report, remoteHas(t, bare, secondRef))
+	}
+	secluded, err := s.Secluded()
+	if err != nil {
+		t.Fatalf("Secluded: %v", err)
+	}
+	if !secluded[secondRef] {
+		t.Fatalf("new answer %s not secluded after private->public sync", secondRef)
+	}
+	gittest.Git(t, s.Git.Dir, "push", "-q", "origin")
+	if remoteHas(t, bare, secondRef) {
+		t.Fatalf("plain push published %s after private->public sync", secondRef)
+	}
+
+	appendOps(t, s, firstRef, model.SetBody{Body: "Edit after public flip"})
+	report = sync(t, s)
+	if report.Pushed != 0 || report.Withheld != 2 {
+		t.Fatalf("sync after editing published answer on flipped-public remote = %+v, want Pushed=0 Withheld=2", report)
+	}
+	if got := gittest.Git(t, bare, "rev-parse", firstRef); got != firstTip {
+		t.Fatalf("edit to %s pushed after private->public flip: remote=%s, want %s", firstRef, got, firstTip)
+	}
+}
+
+func TestVisibilityFlipPublicToPrivateReleasesAnswers(t *testing.T) {
+	var isPrivate atomic.Bool
+	var probes atomic.Int32
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/org/flip-priv" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		probes.Add(1)
+		if isPrivate.Load() {
+			_, _ = w.Write([]byte(`{"private":true,"visibility":"private"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"private":false,"visibility":"public"}`))
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/flip-priv.git")
+
+	answerRef := refs.For(model.KindAnswer, createAnswer(t, s, "While public?", "Keep local").ID)
+	report := sync(t, s)
+	if report.Pushed != 0 || report.Withheld != 1 || remoteHas(t, bare, answerRef) {
+		t.Fatalf("initial public sync = %+v remoteHas=%v, want Pushed=0 Withheld=1 remoteHas=false", report, remoteHas(t, bare, answerRef))
+	}
+
+	isPrivate.Store(true)
+	probesBeforeSync := probes.Load()
+	report = sync(t, s)
+	if got := probes.Load(); got != probesBeforeSync+1 {
+		t.Fatalf("sync did not refresh visibility: probes=%d, want %d", got, probesBeforeSync+1)
+	}
+	if report.Pushed != 1 || report.Withheld != 0 || !remoteHas(t, bare, answerRef) {
+		t.Fatalf("sync after public->private flip = %+v remoteHas=%v, want Pushed=1 Withheld=0 remoteHas=true", report, remoteHas(t, bare, answerRef))
+	}
+	secluded, err := s.Secluded()
+	if err != nil {
+		t.Fatalf("Secluded: %v", err)
+	}
+	if secluded[answerRef] {
+		t.Fatalf("answer %s stayed secluded after public->private sync", answerRef)
+	}
+}
+
+func TestSyncSkipsSecludedCheckpoints(t *testing.T) {
+	withFakeVisibilityAPI(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/org/public-ckpt" {
+			_, _ = w.Write([]byte(`{"private":false,"visibility":"public"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	bare := gittest.InitBare(t)
+	s := cloneWithSSHRemote(t, bare, "git@github.com:org/public-ckpt.git")
+
+	publicNote := createNote(t, s, "public note")
+	publicRef := refs.For(model.KindNote, publicNote.ID)
+	publicCkpt := refs.CheckpointOf(publicRef)
+	gittest.Git(t, s.Git.Dir, "update-ref", publicCkpt, string(publicNote.Head))
+
+	localNote := createNote(t, s, "local note")
+	localNoteRef := refs.For(model.KindNote, localNote.ID)
+	localNoteSnap := appendOps(t, s, localNoteRef, model.AddTag{Tag: store.LocalLabel})
+	localNoteCkpt := refs.CheckpointOf(localNoteRef)
+	gittest.Git(t, s.Git.Dir, "update-ref", localNoteCkpt, string(localNoteSnap.Meta().Head))
+
+	localAnswer := createAnswer(t, s, "Public repo answer?", "Stay local")
+	localAnswerRef := refs.For(model.KindAnswer, localAnswer.ID)
+	localAnswerCkpt := refs.CheckpointOf(localAnswerRef)
+	gittest.Git(t, s.Git.Dir, "update-ref", localAnswerCkpt, string(localAnswer.Head))
+
+	report := sync(t, s)
+	if report.Pushed != 1 || report.Withheld != 2 {
+		t.Fatalf("sync report = %+v, want Pushed=1 Withheld=2", report)
+	}
+	if got := gittest.Git(t, bare, "rev-parse", publicCkpt); got != string(publicNote.Head) {
+		t.Fatalf("remote %s = %s, want %s", publicCkpt, got, publicNote.Head)
+	}
+	if remoteHas(t, bare, localNoteCkpt) {
+		t.Fatalf("sync pushed checkpoint %s for secluded note", localNoteCkpt)
+	}
+	if remoteHas(t, bare, localAnswerCkpt) {
+		t.Fatalf("sync pushed checkpoint %s for secluded answer", localAnswerCkpt)
 	}
 }

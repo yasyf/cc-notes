@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yasyf/cc-notes/internal/gitobj"
 	"github.com/yasyf/cc-notes/internal/refs"
 	"github.com/yasyf/cc-notes/internal/visibility"
 	"github.com/yasyf/cc-notes/model"
@@ -38,13 +36,12 @@ const (
 
 // LocalPolicy decides which entities stay on this clone. An entity is local
 // when it carries LocalLabel, or when it does not carry SyncedLabel and it
-// carries one of Labels, an attachment larger than MaxBytes or whose name
-// matches one of Globs, or is an answer under a non-empty AnswerReason.
+// carries one of Labels or an attachment larger than MaxBytes or whose name
+// matches one of Globs.
 type LocalPolicy struct {
-	Labels       []string
-	MaxBytes     int64
-	Globs        []string
-	AnswerReason string
+	Labels   []string
+	MaxBytes int64
+	Globs    []string
 }
 
 // DefaultLocalPolicy keeps lane briefs, raw captures, and bulky or raw-log
@@ -74,9 +71,6 @@ func (p LocalPolicy) Reason(meta model.Meta) string {
 		if reason := p.attachmentReason(att); reason != "" {
 			return reason
 		}
-	}
-	if meta.Kind == model.KindAnswer && p.AnswerReason != "" {
-		return p.AnswerReason
 	}
 	return ""
 }
@@ -166,11 +160,26 @@ func (s *Store) NewLocalChecker(ctx context.Context, refresh bool) (*LocalChecke
 	return &LocalChecker{s: s, policy: policy, refresh: refresh, remoteReasons: map[string]string{}}, nil
 }
 
+// Policy returns the store's resolved local policy.
+func (c *LocalChecker) Policy() LocalPolicy {
+	return c.policy
+}
+
+func (c *LocalChecker) policyReason(meta model.Meta, published bool) (string, bool) {
+	reason := c.policy.Reason(meta)
+	if published && Defaulted(reason) {
+		reason = ""
+	}
+	return reason, reason == "" && meta.Kind == model.KindAnswer && !slices.Contains(meta.Labels, SyncedLabel)
+}
+
 // RepoReason returns why meta's entity stays local under s's configured push
-// remotes, or "" when it syncs. When publishedOn is non-nil, remotes that
-// already track the entity are skipped for the remote-visibility answer rule.
-func (c *LocalChecker) RepoReason(ctx context.Context, meta model.Meta, publishedOn func(remote string) (bool, error)) (string, error) {
-	if reason := c.policy.Reason(meta); reason != "" || meta.Kind != model.KindAnswer || slices.Contains(meta.Labels, SyncedLabel) {
+// remotes, or "" when it syncs. Label and attachment defaults never withhold
+// a published entity, while answers on public or unknown-visibility remotes
+// stay local even when already published.
+func (c *LocalChecker) RepoReason(ctx context.Context, meta model.Meta, published bool) (string, error) {
+	reason, probe := c.policyReason(meta, published)
+	if !probe {
 		return reason, nil
 	}
 	if !c.remotesLoaded {
@@ -189,15 +198,6 @@ func (c *LocalChecker) RepoReason(ctx context.Context, meta model.Meta, publishe
 		if reason == "" {
 			continue
 		}
-		if publishedOn != nil {
-			published, err := publishedOn(remote)
-			if err != nil {
-				return "", err
-			}
-			if published {
-				continue
-			}
-		}
 		if strings.HasPrefix(reason, "public remote ") {
 			return reason, nil
 		}
@@ -210,8 +210,9 @@ func (c *LocalChecker) RepoReason(ctx context.Context, meta model.Meta, publishe
 
 // RemoteReason returns why meta's entity stays local when syncing with remote,
 // or "" when it syncs.
-func (c *LocalChecker) RemoteReason(ctx context.Context, meta model.Meta, remote string) (string, error) {
-	if reason := c.policy.Reason(meta); reason != "" || meta.Kind != model.KindAnswer || slices.Contains(meta.Labels, SyncedLabel) {
+func (c *LocalChecker) RemoteReason(ctx context.Context, meta model.Meta, remote string, published bool) (string, error) {
+	reason, probe := c.policyReason(meta, published)
+	if !probe {
 		return reason, nil
 	}
 	return c.probeRemote(ctx, remote)
@@ -262,19 +263,6 @@ func (s *Store) answerRemotes(ctx context.Context) ([]string, error) {
 		return []string{defaultRemote}, nil
 	}
 	return nil, nil
-}
-
-// LocalReason folds ref and returns why it stays local, or "" when it syncs.
-func (s *Store) LocalReason(ctx context.Context, ref string) (string, error) {
-	snap, err := s.Load(ctx, ref)
-	if err != nil {
-		return "", err
-	}
-	checker, err := s.NewLocalChecker(ctx, false)
-	if err != nil {
-		return "", err
-	}
-	return checker.RepoReason(ctx, snap.Meta(), nil)
 }
 
 // Secluded returns the refs the local push include currently excludes.
@@ -432,23 +420,9 @@ func UnknownRemoteReason(remote string) string {
 	return "remote " + remote + " visibility unknown"
 }
 
-// RemoteAnswerName extracts the remote name from a remote-visibility answer
-// reason.
-func RemoteAnswerName(reason string) (string, bool) {
-	if remote, ok := strings.CutPrefix(reason, "public remote "); ok && remote != "" {
-		return remote, true
-	}
-	if rest, ok := strings.CutPrefix(reason, "remote "); ok {
-		if remote, ok := strings.CutSuffix(rest, " visibility unknown"); ok && remote != "" {
-			return remote, true
-		}
-	}
-	return "", false
-}
-
 // Defaulted reports whether reason comes from a default rather than the
-// explicit LocalLabel. A default never withholds an entity a remote already
-// has: withholding it would freeze the remote copy at a stale tip.
+// explicit LocalLabel. Label and attachment defaults never withhold an entity a
+// remote already has; remote-visibility defaults for answers still do.
 func Defaulted(reason string) bool {
 	return reason != "" && reason != "label "+LocalLabel
 }
@@ -456,8 +430,7 @@ func Defaulted(reason string) bool {
 // NoticeableDefault reports whether reason is a local default worth announcing
 // to the writer on write and sync.
 func NoticeableDefault(reason string) bool {
-	_, remoteAnswer := RemoteAnswerName(reason)
-	return Defaulted(reason) && !remoteAnswer
+	return Defaulted(reason) && !strings.HasPrefix(reason, "public remote ")
 }
 
 // Published reports whether any remote's tracking namespace holds ref.
@@ -473,21 +446,8 @@ func (s *Store) Published(ctx context.Context, ref string) (bool, error) {
 	return len(tracked) > 0, nil
 }
 
-// PublishedOn reports whether remote's tracking namespace holds ref.
-func (s *Store) PublishedOn(ctx context.Context, ref, remote string) (bool, error) {
-	tracking, err := refs.Tracking(remote, ref)
-	if err != nil {
-		return false, err
-	}
-	_, err = s.Repo.Tip(ctx, tracking)
-	if errors.Is(err, gitobj.ErrRefNotFound) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 // ReconcileSeclusion refreshes the local push include for the currently wired
-// remotes and secludes any unpublished answers kept local by them.
+// remotes and secludes any answers kept local by them.
 func (s *Store) ReconcileSeclusion(ctx context.Context) error {
 	secluded, err := s.Secluded()
 	if err != nil {
@@ -511,23 +471,20 @@ func (s *Store) ReconcileSeclusion(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			reason, err := checker.RepoReason(ctx, snap.Meta(), func(remote string) (bool, error) {
-				return s.PublishedOn(ctx, ref, remote)
-			})
+			meta := snap.Meta()
+			published := false
+			if Defaulted(checker.policy.Reason(meta)) {
+				published, err = s.Published(ctx, ref)
+				if err != nil {
+					return err
+				}
+			}
+			reason, err := checker.RepoReason(ctx, meta, published)
 			if err != nil {
 				return err
 			}
 			if reason == "" {
 				continue
-			}
-			if _, remoteAnswer := RemoteAnswerName(reason); !remoteAnswer && Defaulted(reason) {
-				published, err := s.Published(ctx, ref)
-				if err != nil {
-					return err
-				}
-				if published {
-					continue
-				}
 			}
 			add = append(add, ref)
 		}
@@ -571,33 +528,30 @@ func (s *Store) track(ctx context.Context, ref string, snap model.Snapshot, adde
 	if err != nil {
 		return "", err
 	}
-	reason, err := checker.RepoReason(ctx, snap.Meta(), func(remote string) (bool, error) {
-		return s.PublishedOn(ctx, ref, remote)
-	})
+	meta := snap.Meta()
+	published := false
+	if Defaulted(checker.policy.Reason(meta)) {
+		published, err = s.Published(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		if published {
+			if err := checker.policy.refuse(ref, added); err != nil {
+				return "", err
+			}
+		}
+	}
+	reason, err := checker.RepoReason(ctx, meta, published)
 	if err != nil {
 		return "", err
 	}
-	if Defaulted(reason) {
-		if _, remoteAnswer := RemoteAnswerName(reason); !remoteAnswer {
-			published, err := s.Published(ctx, ref)
-			if err != nil {
-				return "", err
-			}
-			if published {
-				if err := checker.policy.refuse(ref, added); err != nil {
-					return "", err
-				}
-				reason = ""
-			}
+	if NoticeableDefault(reason) {
+		parsed, err := refs.Parse(ref)
+		if err != nil {
+			return "", err
 		}
-		if NoticeableDefault(reason) {
-			parsed, err := refs.Parse(ref)
-			if err != nil {
-				return "", err
-			}
-			id := parsed.ID.Short()
-			notice = fmt.Sprintf("cc-notes: kept local by default: %s %s, %s; no other clone can read it until you publish it with `ccn local unmark %s`\n", parsed.Kind, id, reason, id)
-		}
+		id := parsed.ID.Short()
+		notice = fmt.Sprintf("cc-notes: kept local by default: %s %s, %s; no other clone can read it until you publish it with `ccn local unmark %s`\n", parsed.Kind, id, reason, id)
 	}
 	local := reason != ""
 	secluded, err := s.Secluded()

@@ -254,7 +254,7 @@ func (r Report) plus(o Report) Report {
 }
 
 func converge(ctx context.Context, s *store.Store, remote string, full bool, prefix string, wanted func() (bool, error)) (Report, error) {
-	checker, err := s.NewLocalChecker(ctx, full)
+	checker, err := s.NewLocalChecker(ctx, true)
 	if err != nil {
 		return Report{}, fmt.Errorf("sync %s: %w", remote, err)
 	}
@@ -677,15 +677,18 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 	if err != nil {
 		return nil, nil, err
 	}
+	answerRoot := refs.Root(model.KindAnswer)
 	effective := maps.Clone(secluded)
-	withheld := make(map[string]bool, len(secluded))
 	var add, release, pending []string
 	e.outgoing = make(map[string]gitcmd.RefUpdate)
 	for ref, tip := range local {
-		if _, deferred := e.deferred[ref]; deferred {
+		if secluded[ref] && !strings.HasPrefix(ref, answerRoot) {
 			continue
 		}
 		if remoteView[ref] == tip && !secluded[ref] {
+			continue
+		}
+		if _, deferred := e.deferred[ref]; deferred {
 			continue
 		}
 		snap, err := e.store.Load(ctx, ref)
@@ -694,33 +697,20 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 		}
 		meta := snap.Meta()
 		_, publishedHere := remoteView[ref]
-		repoReason, err := e.checker.RepoReason(ctx, meta, func(remote string) (bool, error) {
-			if remote == e.remote {
-				return publishedHere, nil
-			}
-			return e.store.PublishedOn(ctx, ref, remote)
-		})
+		targetReason, err := e.checker.RemoteReason(ctx, meta, e.remote, publishedHere)
 		if err != nil {
 			return nil, nil, err
 		}
-		targetReason, err := e.checker.RemoteReason(ctx, meta, e.remote)
+		publishedAny := publishedHere
+		if !publishedAny && store.Defaulted(e.checker.Policy().Reason(meta)) {
+			publishedAny, err = e.store.Published(ctx, ref)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		repoReason, err := e.checker.RepoReason(ctx, meta, publishedAny)
 		if err != nil {
 			return nil, nil, err
-		}
-		if publishedHere && store.Defaulted(targetReason) {
-			targetReason = ""
-		}
-		if _, remoteAnswer := store.RemoteAnswerName(repoReason); !remoteAnswer && store.Defaulted(repoReason) {
-			published := publishedHere
-			if !published {
-				published, err = e.store.Published(ctx, ref)
-				if err != nil {
-					return nil, nil, err
-				}
-			}
-			if published {
-				repoReason = ""
-			}
 		}
 		switch {
 		case repoReason != "" && !secluded[ref]:
@@ -731,7 +721,6 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 			delete(secluded, ref)
 		}
 		if targetReason != "" {
-			withheld[ref] = true
 			effective[ref] = true
 			continue
 		}
@@ -747,7 +736,12 @@ func (e *engine) pending(ctx context.Context, remoteView map[string]model.SHA) (
 			return nil, nil, err
 		}
 	}
-	e.withheld = len(withheld)
+	e.withheld = 0
+	for ref := range local {
+		if effective[ref] {
+			e.withheld++
+		}
+	}
 	slices.SortFunc(pending, func(a, b string) int {
 		if created := e.outgoing[a].Old == ""; created != (e.outgoing[b].Old == "") {
 			if created {

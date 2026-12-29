@@ -22,8 +22,9 @@ type LocalEntity struct {
 }
 
 // LocalEntities lists every entity the local policy keeps on this clone,
-// sorted by kind then id. A default never covers an entity a remote already
-// tracks.
+// sorted by kind then id. Label and attachment defaults never cover an entity
+// a remote already tracks, while remote-visibility defaults for answers still
+// do.
 func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err := c.s.CheckRecords(); err != nil {
 		return nil, err
@@ -40,7 +41,7 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 	if err != nil {
 		return nil, err
 	}
-	published, publishedByRemote, err := c.publishedRefs(ctx)
+	published, err := c.publishedRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -55,14 +56,9 @@ func (c *Client) LocalEntities(ctx context.Context) ([]LocalEntity, error) {
 			return nil, err
 		}
 		meta := snap.Meta()
-		reason, err := checker.RepoReason(ctx, meta, func(remote string) (bool, error) {
-			return publishedByRemote[remote][ref], nil
-		})
+		reason, err := checker.RepoReason(ctx, meta, published[ref])
 		if err != nil {
 			return nil, err
-		}
-		if _, remoteAnswer := store.RemoteAnswerName(reason); !remoteAnswer && store.Defaulted(reason) && published[ref] {
-			continue
 		}
 		if reason != "" {
 			out = append(out, LocalEntity{Kind: parsed.Kind, ID: parsed.ID, Title: meta.Title, Reason: reason, Secluded: secluded[ref]})
@@ -81,23 +77,18 @@ type WithheldEntity struct {
 	Reason string
 }
 
-func (c *Client) publishedRefs(ctx context.Context) (anyPublished map[string]bool, byRemote map[string]map[string]bool, err error) {
+func (c *Client) publishedRefs(ctx context.Context) (map[string]bool, error) {
 	tracked, err := c.s.RecordsGit.Refs(ctx, "refs/cc-notes-sync/")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	anyPublished = map[string]bool{}
-	byRemote = map[string]map[string]bool{}
+	published := map[string]bool{}
 	for name := range tracked {
-		if remote, canonical, err := refs.ParseTracking(name); err == nil {
-			anyPublished[canonical] = true
-			if byRemote[remote] == nil {
-				byRemote[remote] = map[string]bool{}
-			}
-			byRemote[remote][canonical] = true
+		if _, canonical, err := refs.ParseTracking(name); err == nil {
+			published[canonical] = true
 		}
 	}
-	return anyPublished, byRemote, nil
+	return published, nil
 }
 
 func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]WithheldEntity, error) {
@@ -109,11 +100,11 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 	if err != nil {
 		return nil, err
 	}
-	policy, err := c.s.LocalPolicy(ctx)
+	checker, err := c.s.NewLocalChecker(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	published, _, err := c.publishedRefs(ctx)
+	published, err := c.publishedRefs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +117,10 @@ func (c *Client) defaultedEntities(ctx context.Context, prefix string) ([]Withhe
 		if err != nil {
 			return nil, err
 		}
-		reason := policy.Reason(snap.Meta())
+		reason, err := checker.RepoReason(ctx, snap.Meta(), false)
+		if err != nil {
+			return nil, err
+		}
 		if !store.NoticeableDefault(reason) {
 			continue
 		}

@@ -206,3 +206,45 @@ func TestInitReconcilesPreExistingAnswersOnPublicRemote(t *testing.T) {
 		t.Fatalf("plain git push after init published pre-existing answer %s to public remote", ansRef)
 	}
 }
+
+func TestUnknownVisibilityAnswerCLIAnnouncesNotice(t *testing.T) {
+	bare := gittest.InitBare(t)
+	dir := initRepo(t)
+	commitFile(t, dir, "seed.go", "package main\n")
+	gittest.Git(t, dir, "remote", "add", "origin", "git@github-work:org/private-repo.git")
+	wireSSHRedirect(t, dir, bare)
+	mustRun(t, dir, "init", "--no-ci")
+
+	ansOut, ansErr, err := runCLI(t, dir, "answer", "add", "Use Redis?", "--body", "Yes", "--json")
+	if err != nil {
+		t.Fatalf("answer add: %v (stderr %q)", err, ansErr)
+	}
+	ans := mustJSON[answerSummaryJSON](t, ansOut)
+	wantStderr := fmt.Sprintf("cc-notes: kept local by default: answer %s, remote origin visibility unknown; no other clone can read it until you publish it with `ccn local unmark %s`\n", ans.ID[:7], ans.ID[:7])
+	if ansErr != wantStderr {
+		t.Fatalf("answer add stderr = %q, want %q", ansErr, wantStderr)
+	}
+
+	type syncOut struct {
+		Pushed    int `json:"pushed"`
+		Withheld  int `json:"withheld"`
+		Defaulted []struct {
+			Kind   model.Kind `json:"kind"`
+			ID     string     `json:"id"`
+			Reason string     `json:"reason"`
+		} `json:"defaulted"`
+	}
+	rep := mustJSON[syncOut](t, mustRun(t, dir, "sync", "--json"))
+	if rep.Withheld != 1 || rep.Pushed != 0 {
+		t.Fatalf("sync report = %+v, want Pushed=0 Withheld=1", rep)
+	}
+	if len(rep.Defaulted) != 1 || rep.Defaulted[0].ID != ans.ID || rep.Defaulted[0].Kind != model.KindAnswer || rep.Defaulted[0].Reason != "remote origin visibility unknown" {
+		t.Fatalf("sync defaulted = %+v, want answer %s with remote origin visibility unknown", rep.Defaulted, ans.ID)
+	}
+
+	plainSync := mustRun(t, dir, "sync")
+	wantSyncLine := fmt.Sprintf("kept local by default: answer %s, remote origin visibility unknown; publish it with `ccn local unmark %s`\n", ans.ID[:7], ans.ID[:7])
+	if !strings.Contains(plainSync, wantSyncLine) {
+		t.Fatalf("plain sync output missing unknown-visibility notice %q:\n%s", wantSyncLine, plainSync)
+	}
+}
