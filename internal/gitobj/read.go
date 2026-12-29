@@ -192,17 +192,15 @@ func (r *Repo) ListSymbolic(ctx context.Context, prefix string) (map[string]stri
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	refs, err := retryEmptyRef(ctx, func() (map[string]*plumbing.Reference, error) {
-		return r.referencePrefix(ctx, prefix)
+	targets, err := retryEmptyRef(ctx, func() (map[string]string, error) {
+		out := make(map[string]string)
+		if err := r.walkReferencePrefixes(ctx, []string{prefix}, refSink{symbolic: out}); err != nil {
+			return nil, err
+		}
+		return out, nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list refs: %w", err)
-	}
-	targets := make(map[string]string)
-	for _, ref := range refs {
-		if ref.Type() == plumbing.SymbolicReference {
-			targets[string(ref.Name())] = string(ref.Target())
-		}
 	}
 	return targets, nil
 }
@@ -223,7 +221,11 @@ func (r *Repo) ListPrefixes(ctx context.Context, prefixes ...string) (map[string
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	tips, err := retryEmptyRef(ctx, func() (map[string]model.SHA, error) {
-		return r.hashReferencePrefixes(ctx, prefixes)
+		out := make(map[string]model.SHA)
+		if err := r.walkReferencePrefixes(ctx, prefixes, refSink{hashes: out}); err != nil {
+			return nil, err
+		}
+		return out, nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list refs: %w", err)

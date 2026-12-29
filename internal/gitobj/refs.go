@@ -26,7 +26,7 @@ import (
 
 const (
 	refReadBuffer    = 512
-	packedScanBuffer = 64 << 10
+	packedScanBuffer = 16 << 10
 	looseRefWorkers  = 8
 	looseRefChunk    = 64
 )
@@ -215,33 +215,34 @@ func parsePackedReference(line string) (packedReference, error) {
 	return packedReference{name: name, hash: plumbing.NewHash(hash)}, nil
 }
 
-func (p *packedReferences) scan(ctx context.Context, start int64, visit func(packedReference) bool) error {
-	reader := bufio.NewReader(io.NewSectionReader(p.reader, start, p.size-start))
+func (p *packedReferences) scan(ctx context.Context, start int64, visit func([]byte, model.SHA) bool) error {
+	reader := bufio.NewReaderSize(io.NewSectionReader(p.reader, start, p.size-start), packedScanBuffer)
+	var scratch []byte
 	previousRef := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line, err := reader.ReadString('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
+		line, eof, err := readPackedLine(reader, &scratch)
+		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(line, "^") {
+		if len(line) > 0 && line[0] == '^' {
 			if !previousRef {
 				return fmt.Errorf("peeled packed ref without a preceding reference")
 			}
 			previousRef = false
 		} else if len(line) > 0 {
-			entry, parseErr := parsePackedReference(strings.TrimSuffix(line, "\n"))
+			name, sha, parseErr := parsePackedHashLine(line)
 			if parseErr != nil {
 				return parseErr
 			}
-			if !visit(entry) {
+			if !visit(name, sha) {
 				return nil
 			}
 			previousRef = true
 		}
-		if errors.Is(err, io.EOF) {
+		if eof {
 			return nil
 		}
 	}
@@ -317,11 +318,12 @@ func (p *packedReferences) prefix(ctx context.Context, prefix string) (map[strin
 			return nil, err
 		}
 	}
-	err := p.scan(ctx, start, func(entry packedReference) bool {
-		if !strings.HasPrefix(entry.name, prefix) {
+	err := p.scan(ctx, start, func(name []byte, sha model.SHA) bool {
+		if !hasBytesPrefix(name, prefix) {
 			return !p.sorted
 		}
-		out[entry.name] = plumbing.NewHashReference(plumbing.ReferenceName(entry.name), entry.hash)
+		refName := string(name)
+		out[refName] = plumbing.NewHashReference(plumbing.ReferenceName(refName), plumbing.NewHash(string(sha)))
 		return true
 	})
 	return out, err
@@ -330,11 +332,11 @@ func (p *packedReferences) prefix(ctx context.Context, prefix string) (map[strin
 func (p *packedReferences) find(ctx context.Context, name string) (*plumbing.Reference, error) {
 	if !p.sorted {
 		var found *plumbing.Reference
-		err := p.scan(ctx, p.start, func(entry packedReference) bool {
-			if entry.name != name {
+		err := p.scan(ctx, p.start, func(raw []byte, sha model.SHA) bool {
+			if string(raw) != name {
 				return true
 			}
-			found = plumbing.NewHashReference(plumbing.ReferenceName(name), entry.hash)
+			found = plumbing.NewHashReference(plumbing.ReferenceName(name), plumbing.NewHash(string(sha)))
 			return false
 		})
 		if err != nil {
@@ -413,121 +415,51 @@ func (r *Repo) openPackedRefs() (*packedReferences, io.Closer, error) {
 	return p, f, nil
 }
 
-func (r *Repo) referencePrefix(ctx context.Context, prefix string) (map[string]*plumbing.Reference, error) {
-	return r.referencePrefixes(ctx, []string{prefix})
+type refSink struct {
+	hashes   map[string]model.SHA
+	symbolic map[string]string
 }
 
-func (r *Repo) referencePrefixes(ctx context.Context, prefixes []string) (map[string]*plumbing.Reference, error) {
-	prefixes = slices.Sorted(slices.Values(prefixes))
-	if len(prefixes) == 0 {
-		prefixes = []string{"refs/"}
+func (s refSink) putHash(name string, sha model.SHA) {
+	if s.hashes != nil {
+		s.hashes[name] = sha
 	}
-	selected := prefixes[:0]
-	for _, prefix := range prefixes {
-		if len(selected) == 0 || !strings.HasPrefix(prefix, selected[len(selected)-1]) {
-			selected = append(selected, prefix)
-		}
+	if s.symbolic != nil {
+		delete(s.symbolic, name)
 	}
-	packed, file, err := r.openPackedRefs()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	if file != nil {
-		defer func() { _ = file.Close() }()
-	}
-	out := make(map[string]*plumbing.Reference)
-	if packed != nil && !packed.sorted {
-		if err := packed.scan(ctx, packed.start, func(entry packedReference) bool {
-			for _, prefix := range selected {
-				if strings.HasPrefix(entry.name, prefix) {
-					out[entry.name] = plumbing.NewHashReference(plumbing.ReferenceName(entry.name), entry.hash)
-					break
-				}
-			}
-			return true
-		}); err != nil {
-			return nil, err
-		}
-	}
-	for _, prefix := range selected {
-		if packed != nil && packed.sorted {
-			refs, err := packed.prefix(ctx, prefix)
-			if err != nil {
-				return nil, err
-			}
-			for name, ref := range refs {
-				out[name] = ref
-			}
-		}
-		if err := r.loosePrefix(ctx, prefix, out); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
 }
 
-func (r *Repo) loosePrefix(ctx context.Context, prefix string, out map[string]*plumbing.Reference) error {
-	if strings.HasPrefix("HEAD", prefix) {
-		head, err := r.reference(ctx, plumbing.HEAD)
-		if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
-			return err
-		}
-		if head != nil {
-			out["HEAD"] = head
-		}
+func (s refSink) putSymbolic(name, target string) {
+	if s.hashes != nil {
+		delete(s.hashes, name)
 	}
-	if prefix != "" && !strings.HasPrefix(prefix, "refs/") && !strings.HasPrefix("refs/", prefix) {
-		return nil
+	if s.symbolic != nil {
+		s.symbolic[name] = target
 	}
-	dir := path.Dir(prefix)
-	if strings.HasSuffix(prefix, "/") {
-		dir = strings.TrimSuffix(prefix, "/")
-	}
-	if dir == "." || !strings.HasPrefix(dir, "refs") {
-		dir = "refs"
-	}
-	var walk func(string) error
-	walk = func(dir string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		entries, err := r.fs.ReadDir(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			name := path.Join(dir, entry.Name())
-			if !strings.HasPrefix(name, prefix) && !strings.HasPrefix(prefix, name+"/") {
-				continue
-			}
-			if entry.IsDir() {
-				if err := walk(name); err != nil {
-					return err
-				}
-				continue
-			}
-			ref, err := r.reference(ctx, plumbing.ReferenceName(name))
-			if errors.Is(err, plumbing.ErrReferenceNotFound) {
-				delete(out, name)
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			out[name] = ref
-		}
-		return nil
-	}
-	if err := walk(dir); err != nil {
-		return err
-	}
-	return nil
 }
 
-func (r *Repo) hashReferencePrefixes(ctx context.Context, prefixes []string) (map[string]model.SHA, error) {
+func (s refSink) delete(name string) {
+	if s.hashes != nil {
+		delete(s.hashes, name)
+	}
+	if s.symbolic != nil {
+		delete(s.symbolic, name)
+	}
+}
+
+func (s refSink) putReference(ref *plumbing.Reference) {
+	name := string(ref.Name())
+	switch ref.Type() {
+	case plumbing.HashReference:
+		s.putHash(name, model.SHA(ref.Hash().String()))
+	case plumbing.SymbolicReference:
+		s.putSymbolic(name, string(ref.Target()))
+	default:
+		s.delete(name)
+	}
+}
+
+func (r *Repo) walkReferencePrefixes(ctx context.Context, prefixes []string, sink refSink) error {
 	sorted := slices.Sorted(slices.Values(prefixes))
 	if len(sorted) == 0 {
 		sorted = []string{"refs/"}
@@ -538,81 +470,52 @@ func (r *Repo) hashReferencePrefixes(ctx context.Context, prefixes []string) (ma
 			selected = append(selected, prefix)
 		}
 	}
-	packed, file, err := r.openPackedRefs()
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	var packed *packedReferences
+	if sink.hashes != nil {
+		var file io.Closer
+		var err error
+		packed, file, err = r.openPackedRefs()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if file != nil {
+			defer func() { _ = file.Close() }()
+		}
 	}
-	if file != nil {
-		defer func() { _ = file.Close() }()
-	}
-	out := make(map[string]model.SHA)
 	if packed != nil && !packed.sorted {
-		if err := packed.scanHashes(ctx, packed.start, func(name []byte, sha model.SHA) bool {
+		if err := packed.scan(ctx, packed.start, func(name []byte, sha model.SHA) bool {
 			for _, prefix := range selected {
 				if hasBytesPrefix(name, prefix) {
-					out[string(name)] = sha
+					sink.putHash(string(name), sha)
 					break
 				}
 			}
 			return true
 		}); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	for _, prefix := range selected {
 		if packed != nil && packed.sorted {
 			start, err := packed.lowerBound(ctx, prefix)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if err := packed.scanHashes(ctx, start, func(name []byte, sha model.SHA) bool {
+			if err := packed.scan(ctx, start, func(name []byte, sha model.SHA) bool {
 				if !hasBytesPrefix(name, prefix) {
 					return false
 				}
-				out[string(name)] = sha
+				sink.putHash(string(name), sha)
 				return true
 			}); err != nil {
-				return nil, err
+				return err
 			}
 		}
-		if err := r.looseHashPrefix(ctx, prefix, out); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-func (p *packedReferences) scanHashes(ctx context.Context, start int64, visit func([]byte, model.SHA) bool) error {
-	reader := bufio.NewReaderSize(io.NewSectionReader(p.reader, start, p.size-start), packedScanBuffer)
-	var scratch []byte
-	previousRef := false
-	for {
-		if err := ctx.Err(); err != nil {
+		if err := r.loosePrefix(ctx, prefix, sink); err != nil {
 			return err
 		}
-		line, eof, err := readPackedLine(reader, &scratch)
-		if err != nil {
-			return err
-		}
-		if len(line) > 0 && line[0] == '^' {
-			if !previousRef {
-				return fmt.Errorf("peeled packed ref without a preceding reference")
-			}
-			previousRef = false
-		} else if len(line) > 0 {
-			name, sha, parseErr := parsePackedHashLine(line)
-			if parseErr != nil {
-				return parseErr
-			}
-			if !visit(name, sha) {
-				return nil
-			}
-			previousRef = true
-		}
-		if eof {
-			return nil
-		}
 	}
+	return nil
 }
 
 func readPackedLine(reader *bufio.Reader, scratch *[]byte) ([]byte, bool, error) {
@@ -718,12 +621,12 @@ type looseRefFile struct {
 
 type looseRefResult struct {
 	sha      model.SHA
-	present  bool
+	target   string
 	fallback bool
 	err      error
 }
 
-func readLooseHashRef(item looseRefFile) looseRefResult {
+func readLooseRef(item looseRefFile) looseRefResult {
 	if !item.regular {
 		return looseRefResult{fallback: true}
 	}
@@ -757,22 +660,25 @@ func readLooseHashRef(item looseRefFile) looseRefResult {
 	}
 	trimmed := bytes.TrimSpace(buf[:n])
 	if sha, ok := parseHashBytes(trimmed); ok {
-		return looseRefResult{sha: sha, present: true}
+		return looseRefResult{sha: sha}
 	}
-	if bytes.HasPrefix(trimmed, []byte("ref: ")) {
-		return looseRefResult{}
+	if target, ok := bytes.CutPrefix(trimmed, []byte("ref: ")); ok {
+		target = bytes.TrimSpace(target)
+		if len(target) > 0 {
+			return looseRefResult{target: string(target)}
+		}
 	}
 	return looseRefResult{fallback: true}
 }
 
-func (r *Repo) looseHashPrefix(ctx context.Context, prefix string, out map[string]model.SHA) error {
+func (r *Repo) loosePrefix(ctx context.Context, prefix string, sink refSink) error {
 	if strings.HasPrefix("HEAD", prefix) {
 		head, err := r.reference(ctx, plumbing.HEAD)
 		if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
 			return err
 		}
-		if head != nil && head.Type() == plumbing.HashReference {
-			out["HEAD"] = model.SHA(head.Hash().String())
+		if head != nil {
+			sink.putReference(head)
 		}
 	}
 	if prefix != "" && !strings.HasPrefix(prefix, "refs/") && !strings.HasPrefix("refs/", prefix) {
@@ -877,7 +783,7 @@ func (r *Repo) looseHashPrefix(ctx context.Context, prefix string, out map[strin
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			results[i] = readLooseHashRef(item)
+			results[i] = readLooseRef(item)
 		}
 	} else {
 		var next atomic.Int64
@@ -895,7 +801,7 @@ func (r *Repo) looseHashPrefix(ctx context.Context, prefix string, out map[strin
 					}
 					end := min(start+looseRefChunk, len(files))
 					for i := start; i < end; i++ {
-						results[i] = readLooseHashRef(files[i])
+						results[i] = readLooseRef(files[i])
 					}
 				}
 			})
@@ -912,23 +818,22 @@ func (r *Repo) looseHashPrefix(ctx context.Context, prefix string, out map[strin
 		if res.fallback {
 			ref, err := r.reference(ctx, plumbing.ReferenceName(item.name))
 			if errors.Is(err, plumbing.ErrReferenceNotFound) {
-				delete(out, item.name)
+				sink.delete(item.name)
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			if ref.Type() == plumbing.HashReference {
-				out[item.name] = model.SHA(ref.Hash().String())
-			} else {
-				delete(out, item.name)
-			}
+			sink.putReference(ref)
 			continue
 		}
-		if res.present {
-			out[item.name] = res.sha
-		} else {
-			delete(out, item.name)
+		switch {
+		case res.sha != "":
+			sink.putHash(item.name, res.sha)
+		case res.target != "":
+			sink.putSymbolic(item.name, res.target)
+		default:
+			sink.delete(item.name)
 		}
 	}
 	return nil
