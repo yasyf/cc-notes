@@ -1368,6 +1368,43 @@ func TestRemotes(t *testing.T) {
 	}
 }
 
+func TestRemotePushURLs(t *testing.T) {
+	g := initRepo(t)
+	ctx := t.Context()
+
+	if _, err := g.RemotePushURLs(ctx, "origin"); err == nil {
+		t.Fatal("missing remote: err = nil, want error")
+	}
+
+	gittest.Git(t, g.Dir, "remote", "add", "origin", "https://github.com/org/fetch.git")
+	got, err := g.RemotePushURLs(ctx, "origin")
+	if err != nil {
+		t.Fatalf("fetch fallback: %v", err)
+	}
+	if want := []string{"https://github.com/org/fetch.git"}; !slices.Equal(got, want) {
+		t.Fatalf("fetch fallback = %q, want %q", got, want)
+	}
+
+	gittest.Git(t, g.Dir, "config", "url.git@github.com:.pushInsteadOf", "https://github.com/")
+	got, err = g.RemotePushURLs(ctx, "origin")
+	if err != nil {
+		t.Fatalf("pushInsteadOf: %v", err)
+	}
+	if want := []string{"git@github.com:org/fetch.git"}; !slices.Equal(got, want) {
+		t.Fatalf("pushInsteadOf = %q, want %q", got, want)
+	}
+
+	gittest.Git(t, g.Dir, "remote", "set-url", "--push", "origin", "git@github.com:org/push-a.git")
+	gittest.Git(t, g.Dir, "remote", "set-url", "--add", "--push", "origin", "git@github.com:org/push-b.git")
+	got, err = g.RemotePushURLs(ctx, "origin")
+	if err != nil {
+		t.Fatalf("multiple pushurls: %v", err)
+	}
+	if want := []string{"git@github.com:org/push-a.git", "git@github.com:org/push-b.git"}; !slices.Equal(got, want) {
+		t.Fatalf("multiple pushurls = %q, want %q", got, want)
+	}
+}
+
 func TestCommonDir(t *testing.T) {
 	g := initRepo(t)
 	ctx := t.Context()

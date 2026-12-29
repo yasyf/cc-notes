@@ -1308,6 +1308,16 @@ func (g Git) RemoteURL(ctx context.Context, remote string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// RemotePushURLs returns remote's push URLs (git remote get-url --push --all),
+// with any url.<base>.pushInsteadOf and url.<base>.insteadOf rewrites applied.
+func (g Git) RemotePushURLs(ctx context.Context, remote string) ([]string, error) {
+	out, err := g.run(ctx, "", "remote", "get-url", "--push", "--all", remote)
+	if err != nil {
+		return nil, fmt.Errorf("remote push urls %s: %w", remote, err)
+	}
+	return nonEmptyLines(out), nil
+}
+
 // VarList returns `git var -l`: git's logical variables (the author and
 // committer identities, the resolved config and attribute file locations)
 // followed by the effective configuration from every scope, includes resolved.
