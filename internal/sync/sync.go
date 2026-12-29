@@ -52,6 +52,7 @@ const (
 	maxRefAttempts = 16
 	// refConcurrency bounds the per-ref fan-out of reconcile.
 	refConcurrency  = 8
+	createBatch     = 4096
 	smallFetchLimit = 64
 	// contendedBackoffBase scales the jitter before a round that follows a
 	// push another writer beat.
@@ -435,9 +436,28 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 			changed = append(changed, ref)
 		}
 	}
-	hasDeleted := matched < len(tracking)
-	smallFetch := !hasDeleted && len(changed) > 0 && len(changed) <= smallFetchLimit
-	fullEntityFetch := hasDeleted || len(changed) > smallFetchLimit
+	baseAfter := before
+	if matched < len(tracking) {
+		var deletes []gitcmd.RefUpdate
+		for tref, tip := range tracking {
+			canonical := namespace + strings.TrimPrefix(tref, trackingPrefix)
+			if _, ok := listed[canonical]; !ok {
+				deletes = append(deletes, gitcmd.RefUpdate{Ref: tref, Old: tip})
+			}
+		}
+		if len(deletes) > 0 {
+			if err := s.RecordsGit.Holding(lock).UpdateRefs(ctx, deletes); err != nil {
+				return trackingRefresh{}, err
+			}
+			baseAfter = maps.Clone(before)
+			for _, d := range deletes {
+				delete(tracking, d.Ref)
+				delete(baseAfter, namespace+strings.TrimPrefix(d.Ref, trackingPrefix))
+			}
+		}
+	}
+	smallFetch := len(changed) > 0 && len(changed) <= smallFetchLimit
+	fullEntityFetch := len(changed) > smallFetchLimit
 	var specs []string
 	var fetchTracked map[string]model.SHA
 	switch {
@@ -469,12 +489,15 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 	if len(specs) == 0 {
 		return trackingRefresh{
 			before:           before,
-			after:            before,
+			after:            baseAfter,
 			checkpoints:      checkpoints,
 			localCheckpoints: localCheckpoints,
 		}, nil
 	}
 	if err := s.RecordsGit.Holding(lock).FetchTracked(ctx, remote, fetchTracked, specs...); err != nil {
+		if smallFetch && errors.Is(err, gitcmd.ErrRemoteRefNotFound) {
+			return trackingRefresh{}, fmt.Errorf("%w: %w", gitcmd.ErrCASMismatch, err)
+		}
 		return trackingRefresh{}, err
 	}
 	if err := s.AdoptCheckpoints(ctx, fetchedCheckpoints); err != nil {
@@ -488,7 +511,7 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 			return trackingRefresh{}, err
 		}
 	case smallFetch:
-		after = maps.Clone(before)
+		after = maps.Clone(baseAfter)
 		for _, ref := range changed {
 			if _, err := refs.Parse(ref); err != nil {
 				return trackingRefresh{}, fmt.Errorf("remote ref: %w", err)
@@ -508,7 +531,7 @@ func refreshTracking(ctx context.Context, s *store.Store, remote, prefix, tracki
 			return trackingRefresh{}, err
 		}
 	default:
-		after = before
+		after = baseAfter
 	}
 	return trackingRefresh{
 		before:           before,
@@ -674,27 +697,66 @@ func (e *engine) reconcile(ctx context.Context, scope, local map[string]model.SH
 }
 
 func (e *engine) create(ctx context.Context, scope map[string]model.SHA, names []string) ([]string, error) {
-	if len(names) == 0 {
-		return nil, nil
+	var left []string
+	var errs []error
+	for start := 0; start < len(names); start += createBatch {
+		if err := ctx.Err(); err != nil {
+			return left, errors.Join(append(errs, err)...)
+		}
+		end := min(start+createBatch, len(names))
+		batchLeft, err := e.createBatch(ctx, scope, names[start:end])
+		left = append(left, batchLeft...)
+		if err != nil {
+			if errors.Is(err, store.ErrBindingChanged) {
+				for _, ref := range names[start:] {
+					errs = append(errs, fmt.Errorf("reconcile %s: %w", ref, err))
+				}
+				return left, errors.Join(errs...)
+			}
+			return left, errors.Join(append(errs, err)...)
+		}
 	}
-	if len(names) == 1 || ctx.Err() != nil {
-		return names, nil
+	return left, errors.Join(errs...)
+}
+
+func (e *engine) createBatch(ctx context.Context, scope map[string]model.SHA, names []string) ([]string, error) {
+	var left []string
+	remaining := names
+	for len(remaining) > 0 {
+		if err := ctx.Err(); err != nil {
+			return left, err
+		}
+		if len(remaining) == 1 {
+			return append(left, remaining...), nil
+		}
+		updates := make([]gitcmd.RefUpdate, len(remaining))
+		for i, ref := range remaining {
+			updates[i] = gitcmd.RefUpdate{Ref: ref, New: scope[ref]}
+		}
+		e.authority.Lock()
+		err := e.store.PublishFetchedRefs(ctx, updates)
+		e.authority.Unlock()
+		if err == nil || store.Published(err) {
+			e.created.Add(int64(len(remaining)))
+			return left, err
+		}
+		var foldErr *store.RefFoldError
+		if errors.As(err, &foldErr) {
+			if idx := slices.Index(remaining, foldErr.Ref); idx >= 0 {
+				left = append(left, foldErr.Ref)
+				remaining = slices.Delete(slices.Clone(remaining), idx, idx+1)
+				continue
+			}
+		}
+		if errors.Is(err, gitcmd.ErrCASMismatch) {
+			half := len(remaining) / 2
+			low, lowErr := e.createBatch(ctx, scope, remaining[:half])
+			high, highErr := e.createBatch(ctx, scope, remaining[half:])
+			return append(append(left, low...), high...), errors.Join(lowErr, highErr)
+		}
+		return left, err
 	}
-	updates := make([]gitcmd.RefUpdate, len(names))
-	for i, ref := range names {
-		updates[i] = gitcmd.RefUpdate{Ref: ref, New: scope[ref]}
-	}
-	e.authority.Lock()
-	err := e.store.PublishFetchedRefs(ctx, updates)
-	e.authority.Unlock()
-	if err == nil || store.Published(err) {
-		e.created.Add(int64(len(names)))
-		return nil, err
-	}
-	half := len(names) / 2
-	low, lowErr := e.create(ctx, scope, names[:half])
-	high, highErr := e.create(ctx, scope, names[half:])
-	return append(low, high...), errors.Join(lowErr, highErr)
+	return left, nil
 }
 
 func (e *engine) changed(ctx context.Context, before, after map[string]model.SHA) (map[string]model.SHA, map[string]model.SHA, error) {

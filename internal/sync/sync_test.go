@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 	"golang.org/x/sync/errgroup"
@@ -1541,26 +1542,136 @@ func TestSyncReconcileWorkersNeverWaitOutTheirOwnProcess(t *testing.T) {
 	}
 }
 
+func TestSyncPruneClearsDeletedTrackingSoNoOpSkipsFetch(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+	note := createNote(t, a, "kept note")
+	task := createTask(t, a, "deleted task", "main")
+	sync(t, a)
+	sync(t, b)
+	gittest.Git(t, b.RecordsGit.Dir, "config", "fetch.prune", "false")
+	taskRef := refs.For(model.KindTask, task.ID)
+	taskTracking := "refs/cc-notes-sync/origin/" + strings.TrimPrefix(taskRef, "refs/cc-notes/")
+	noteTracking := "refs/cc-notes-sync/origin/" + strings.TrimPrefix(refs.For(model.KindNote, note.ID), "refs/cc-notes/")
+	gittest.Git(t, bare, "update-ref", "-d", taskRef)
+	if err := b.PublishRefs(t.Context(), []gitcmd.RefUpdate{{Ref: taskRef, Old: task.Head, New: ""}}); err != nil {
+		t.Fatalf("delete local task ref: %v", err)
+	}
+
+	sync(t, b)
+
+	tracking := gittest.Git(t, b.RecordsGit.Dir, "for-each-ref", "--format=%(refname)", "refs/cc-notes-sync/origin/")
+	if got, want := tracking, noteTracking; got != want {
+		t.Fatalf("tracking refs after remote deletion = %q, want only %q (pruned %s)", got, want, taskTracking)
+	}
+	if err := os.Remove(fetchHead(t, b)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remove FETCH_HEAD: %v", err)
+	}
+
+	if got := sync(t, b); got != (ccsync.Report{Rounds: 1}) {
+		t.Fatalf("post-prune no-op sync report = %+v, want {Rounds:1}", got)
+	}
+	if _, err := os.Stat(fetchHead(t, b)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("post-prune no-op sync fetched: stat FETCH_HEAD = %v, want ErrNotExist", err)
+	}
+}
+
+func TestSyncSmallFetchDeletedRemoteRefRetriesAsCAS(t *testing.T) {
+	bare := gittest.InitBare(t)
+	a := clone(t, bare, "Alice", "alice@example.com")
+	b := clone(t, bare, "Bob", "bob@example.com")
+	createNote(t, a, "initial note")
+	sync(t, a)
+	sync(t, b)
+
+	kept := createNote(t, a, "kept delta")
+	vanished := createNote(t, a, "vanished delta")
+	sync(t, a)
+
+	vanishedRef := refs.For(model.KindNote, vanished.ID)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "deleted")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ ! -e %q ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      *"%s"*)
+        : > %q
+        env -u GIT_OBJECT_DIRECTORY -u GIT_SHALLOW_FILE -u GIT_REFERENCE_BACKEND %q -C %q update-ref -d %q
+        break
+        ;;
+    esac
+  done
+fi
+exec %q "$@"
+`, marker, vanishedRef, marker, realGit, bare, vanishedRef, realGit)
+	//nolint:gosec // G306: executable git stub for PATH override in test.
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write git stub: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	report := sync(t, b)
+	if report.Rounds < 2 {
+		t.Fatalf("sync rounds = %d; want CAS retry (>= 2)", report.Rounds)
+	}
+	if report.Created != 1 {
+		t.Fatalf("sync created = %d; want 1", report.Created)
+	}
+	local := ccRefs(t, b.Git.Dir)
+	if _, ok := local[refs.For(model.KindNote, kept.ID)]; !ok {
+		t.Fatalf("kept delta note missing after CAS retry")
+	}
+	if _, ok := local[vanishedRef]; ok {
+		t.Fatalf("deleted remote ref %s appeared locally", vanishedRef)
+	}
+}
+
 func TestSyncCreatesAFreshCloneInOneManagedTransaction(t *testing.T) {
 	sequences := make(map[int]uint64)
 	revisions := make(map[int]string)
-	for _, notes := range []int{1, 40} {
+	sig := gitobj.Signature{Name: "Alice", Email: "alice@example.com", When: time.Unix(1700000000, 0).UTC()}
+	for _, notes := range []int{1, 520} {
 		bare := gittest.InitBare(t)
-		a := clone(t, bare, "Alice", "alice@example.com")
-		for i := range notes {
-			createNote(t, a, fmt.Sprintf("note %d", i))
+		bareRepo, err := gitobj.Open(bare, bare)
+		if err != nil {
+			t.Fatal(err)
 		}
-		sync(t, a)
+		updates := make([]gitcmd.RefUpdate, 0, notes)
+		for i := range notes {
+			ops := []model.Op{model.CreateNote{Nonce: model.NewNonce(), Title: fmt.Sprintf("note %d", i)}}
+			sha, err := bareRepo.WriteOpsCommit(t.Context(), nil, sig, "seed", model.Pack{Lamport: 1, Ops: ops})
+			if err != nil {
+				t.Fatal(err)
+			}
+			updates = append(updates, gitcmd.RefUpdate{Ref: refs.For(model.KindNote, model.EntityID(sha)), New: sha})
+		}
+		if err := (gitcmd.Git{Dir: bare}).UpdateRefs(t.Context(), updates); err != nil {
+			t.Fatal(err)
+		}
 		b := clone(t, bare, "Bob", "bob@example.com")
 
 		if report := sync(t, b); report.Created != notes {
 			t.Fatalf("fresh clone sync of %d notes created %d", notes, report.Created)
 		}
 		if got, want := ccRefs(t, b.Git.Dir), ccRefs(t, bare); !maps.Equal(got, want) {
-			t.Fatalf("fresh clone of %d notes holds %v, want the remote's %v", notes, got, want)
+			t.Fatalf("fresh clone of %d notes holds %d refs, want %d", notes, len(got), len(want))
 		}
-		if _, err := b.Repo.Tip(t.Context(), sourceindex.Ref); !errors.Is(err, gitobj.ErrRefNotFound) {
-			t.Fatalf("fresh clone sync built %s eagerly: %v", sourceindex.Ref, err)
+		if _, err := b.Repo.Tip(t.Context(), sourceindex.LiveRef); !errors.Is(err, gitobj.ErrRefNotFound) {
+			t.Fatalf("fresh clone sync built %s eagerly: %v", sourceindex.LiveRef, err)
+		}
+		sourceTip, err := b.Repo.Tip(t.Context(), sourceindex.Ref)
+		if err != nil {
+			t.Fatalf("fresh clone sync missing placeholder %s: %v", sourceindex.Ref, err)
+		}
+		rev, err := b.ResolveRevision(t.Context(), sourceTip)
+		if err != nil || rev.ProjectionAvailable || rev.EntityRoot != "" {
+			t.Fatalf("fresh clone sync placeholder = %+v err=%v", rev, err)
 		}
 		db, err := bolt.Open(managed.Path(filepath.Join(b.Git.Dir, ".git")), 0o600, &bolt.Options{ReadOnly: true})
 		if err != nil {
@@ -1582,11 +1693,11 @@ func TestSyncCreatesAFreshCloneInOneManagedTransaction(t *testing.T) {
 		}
 		revisions[notes] = gittest.Git(t, b.Git.Dir, "rev-list", "--count", sourceindex.Ref)
 	}
-	if sequences[40] != sequences[1] {
-		t.Fatalf("fresh clone ran %d managed transactions for 40 notes and %d for 1, want one transaction however many it creates", sequences[40], sequences[1])
+	if sequences[520] != sequences[1] {
+		t.Fatalf("fresh clone ran %d managed transactions for 520 notes and %d for 1, want one transaction however many it creates", sequences[520], sequences[1])
 	}
-	if revisions[40] != revisions[1] {
-		t.Fatalf("fresh clone wrote %s managed source revisions for 40 notes and %s for 1, want one revision on first source use", revisions[40], revisions[1])
+	if revisions[520] != revisions[1] {
+		t.Fatalf("fresh clone wrote %s managed source revisions for 520 notes and %s for 1, want one revision on first source use", revisions[520], revisions[1])
 	}
 }
 
