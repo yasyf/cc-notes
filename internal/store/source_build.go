@@ -305,14 +305,6 @@ func (s *Store) describeDirtySourceRefs(ctx context.Context, previous sourceinde
 }
 
 func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, previous sourceindex.Revision, tips map[string]model.SHA, publications *foldPublicationBatch) (*managedIntent, error) {
-	same := false
-	if previous.Token != "" {
-		var err error
-		same, err = sourceImportsSame(ctx, s, previous, tips)
-		if err != nil {
-			return nil, err
-		}
-	}
 	next := sourceindex.Revision{
 		Predecessor:         previous.Token,
 		Height:              previous.Height + 1,
@@ -320,17 +312,35 @@ func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, prev
 		ProjectionAvailable: true,
 		RenderPolicy:        sourceview.RenderPolicy,
 	}
-	if !same && (previous.Token != "" || len(tips) > 0) {
-		next.EntityGeneration++
-	}
+	baseline := previous
 	if previous.Token != "" {
 		if err := db.View(func(tx *bolt.Tx) error {
+			if !previous.ProjectionAvailable && previous.EntityRoot == "" && previous.Predecessor != "" {
+				pred, err := sourceRevisionRaw(tx, previous.Predecessor)
+				if err != nil {
+					return err
+				}
+				if (pred.ProjectionAvailable || pred.EntityRoot != "") && pred.EntityGeneration == previous.EntityGeneration {
+					baseline = pred
+				}
+			}
 			var err error
 			next.AncestorJumps, err = sourceJumps(tx, previous)
 			return err
 		}); err != nil {
 			return nil, err
 		}
+	}
+	same := false
+	if baseline.Token != "" {
+		var err error
+		same, err = sourceImportsSame(ctx, s, baseline, tips)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !same && (previous.Token != "" || len(tips) > 0) {
+		next.EntityGeneration++
 	}
 	entities := make(map[string]sourceview.Entity, len(tips))
 	if len(tips) > 0 {
@@ -382,14 +392,14 @@ func (s *Store) buildFullSourceProjection(ctx context.Context, db *bolt.DB, prev
 	return &managedIntent{Updates: updates, Source: &sourcePublication{Revision: &next}}, nil
 }
 
-func (s *Store) writeDeferredSourceRevision(ctx context.Context, previous sourceindex.Revision, jumps []model.SHA, hold bool) (sourceindex.Revision, error) {
+func (s *Store) writeDeferredSourceRevision(ctx context.Context, previous sourceindex.Revision, jumps []model.SHA, bumpGeneration, hold bool) (sourceindex.Revision, error) {
 	next := sourceindex.Revision{
 		Predecessor:      previous.Token,
 		Height:           previous.Height + 1,
 		EntityGeneration: previous.EntityGeneration,
 		AncestorJumps:    jumps,
 	}
-	if previous.Token != "" {
+	if bumpGeneration {
 		next.EntityGeneration++
 	}
 	err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {

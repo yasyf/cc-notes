@@ -241,15 +241,16 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 	oldHead := snapshot.source[sourceindex.Ref]
 	keepHead := false
 	reusePlaceholder := false
-	if current.Token != "" && !imported.legacy[current.Token] {
-		if current.ProjectionAvailable && current.RenderPolicy == sourceview.RenderPolicy {
-			same, err := sourceImportsSame(ctx, s, current, tips)
+	same := false
+	if current.Token != "" {
+		if !imported.legacy[current.Token] && !current.ProjectionAvailable && current.EntityRoot == "" && current.RetentionRoot == "" && oldHead == current.Token && imported.live == "" {
+			reusePlaceholder = true
+		} else if current.ProjectionAvailable || imported.legacy[current.Token] || current.EntityRoot != "" {
+			same, err = sourceImportsSame(ctx, s, current, tips)
 			if err != nil {
 				return err
 			}
-			keepHead = same
-		} else if !current.ProjectionAvailable && current.EntityRoot == "" && current.RetentionRoot == "" && oldHead == current.Token && imported.live == "" {
-			reusePlaceholder = true
+			keepHead = same && !imported.legacy[current.Token] && current.ProjectionAvailable && current.RenderPolicy == sourceview.RenderPolicy
 		}
 	}
 	if !keepHead && !reusePlaceholder {
@@ -263,7 +264,7 @@ func (s *Store) buildReindex(ctx context.Context, snapshot reindexSnapshot, poli
 				return err
 			}
 		}
-		current, err = s.writeDeferredSourceRevision(ctx, current, jumps, false)
+		current, err = s.writeDeferredSourceRevision(ctx, current, jumps, current.Token != "" && !same, false)
 		if err != nil {
 			return err
 		}

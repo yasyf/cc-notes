@@ -542,7 +542,7 @@ func (s *Store) buildDeferredManagedIntent(ctx context.Context, db *bolt.DB, upd
 	if !needHead {
 		return &managedIntent{Updates: updates, Rows: rows}, nil
 	}
-	placeholder, err := s.writeDeferredSourceRevision(ctx, sourceindex.Revision{}, nil, true)
+	placeholder, err := s.writeDeferredSourceRevision(ctx, sourceindex.Revision{}, nil, false, true)
 	if err != nil {
 		return nil, err
 	}

@@ -601,3 +601,110 @@ func TestDeferredSourceProjectionDeletesAfterMaterialization(t *testing.T) {
 		t.Fatalf("kept SourceObject found=%t err=%v; want true", found, err)
 	}
 }
+
+func TestDeferredSourcePlaceholderPreservesEntityGenerationWhenUnchanged(t *testing.T) {
+	s := initStore(t)
+	ctx := t.Context()
+	created := create(t, s, noteOps("placeholder generation")).(model.Note)
+	writeStalePolicy := func(previous sourceindex.Revision) sourceindex.Revision {
+		t.Helper()
+		old := previous
+		old.Token = ""
+		old.Predecessor = previous.Token
+		old.Height++
+		old.RenderPolicy = "cc-notes-sourceview-v1"
+		if err := s.managedView(ctx, func(tx *bolt.Tx) error {
+			var err error
+			old.AncestorJumps, err = sourceJumps(tx, previous)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Repo.SourceObjects(ctx, func(objects *gitobj.SourceObjects) error {
+			var err error
+			old.Token, err = writeSourceRevision(objects, old)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.managedWrite(ctx, func(*bolt.DB) (*managedIntent, error) {
+			return &managedIntent{Updates: []gitcmd.RefUpdate{{Ref: sourceindex.Ref, Old: previous.Token, New: old.Token}}, Source: &sourcePublication{Revision: &old}}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return old
+	}
+
+	previous, err := s.SourceHead(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := writeStalePolicy(previous)
+	if err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tip, err := s.Repo.Tip(ctx, sourceindex.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder, err := s.ResolveRevision(ctx, tip)
+	if err != nil || placeholder.ProjectionAvailable || placeholder.EntityRoot != "" || placeholder.Predecessor != old.Token || placeholder.EntityGeneration != old.EntityGeneration {
+		t.Fatalf("unchanged placeholder = %+v err=%v; want predecessor=%s generation=%d", placeholder, err, old.Token, old.EntityGeneration)
+	}
+	if err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tipAgain, err := s.Repo.Tip(ctx, sourceindex.Ref)
+	if err != nil || tipAgain != placeholder.Token {
+		t.Fatalf("repeat reindex moved placeholder = %s err=%v; want %s", tipAgain, err, placeholder.Token)
+	}
+	head, err := s.SourceHead(ctx)
+	if err != nil || !head.ProjectionAvailable || head.Predecessor != placeholder.Token || head.EntityGeneration != old.EntityGeneration {
+		t.Fatalf("materialized unchanged head = %+v err=%v; want predecessor=%s generation=%d", head, err, placeholder.Token, old.EntityGeneration)
+	}
+
+	old2 := writeStalePolicy(head)
+	if err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tip2, err := s.Repo.Tip(ctx, sourceindex.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder2, err := s.ResolveRevision(ctx, tip2)
+	if err != nil || placeholder2.ProjectionAvailable || placeholder2.EntityGeneration != old2.EntityGeneration {
+		t.Fatalf("second unchanged placeholder = %+v err=%v; want generation=%d", placeholder2, err, old2.EntityGeneration)
+	}
+	ref := refs.For(model.KindNote, created.ID)
+	appended, err := s.Append(ctx, ref, []model.Op{model.SetTitle{Title: "changed after placeholder"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterAppend, err := s.SourceHead(ctx)
+	if err != nil || !afterAppend.ProjectionAvailable || afterAppend.Predecessor != placeholder2.Token || afterAppend.EntityGeneration != old2.EntityGeneration+1 {
+		t.Fatalf("materialized changed head = %+v err=%v; want predecessor=%s generation=%d", afterAppend, err, placeholder2.Token, old2.EntityGeneration+1)
+	}
+
+	raw, err := s.PrepareAppendAt(ctx, ref, appended.Meta().Head, []model.Op{model.SetTitle{Title: "changed before reindex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordsGit.UpdateRefs(ctx, []gitcmd.RefUpdate{raw.RefUpdate()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tip3, err := s.Repo.Tip(ctx, sourceindex.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placeholder3, err := s.ResolveRevision(ctx, tip3)
+	if err != nil || placeholder3.ProjectionAvailable || placeholder3.Predecessor != afterAppend.Token || placeholder3.EntityGeneration != afterAppend.EntityGeneration+1 {
+		t.Fatalf("changed placeholder = %+v err=%v; want predecessor=%s generation=%d", placeholder3, err, afterAppend.Token, afterAppend.EntityGeneration+1)
+	}
+	afterExternal, err := s.SourceHead(ctx)
+	if err != nil || !afterExternal.ProjectionAvailable || afterExternal.EntityGeneration <= afterAppend.EntityGeneration {
+		t.Fatalf("materialized external head = %+v err=%v; want generation > %d", afterExternal, err, afterAppend.EntityGeneration)
+	}
+}
