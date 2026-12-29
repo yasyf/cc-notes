@@ -337,11 +337,8 @@ func (r *Repo) readChainsLocked(ctx context.Context, tips []model.SHA) (chains [
 			}
 			parsed, ok := parseRawCommit(h, data)
 			if !ok {
-				var decErr error
-				parsed, decErr = decodeCommitFallback(h, data)
-				if decErr != nil {
-					return fmt.Errorf("read commit %s: %w", h, decErr)
-				}
+				missingCommits[h] = true
+				return nil
 			}
 			commits[h] = parsed
 			if _, done := treeBlobs[parsed.tree]; !done && !missingTrees[parsed.tree] && !corruptTrees[parsed.tree] && !treeQueued[parsed.tree] {
@@ -563,34 +560,6 @@ func parseAuthorLine(b []byte) (model.Actor, int64, bool) {
 		return model.Actor(b[:gt+1]), unix, true
 	}
 	return model.Actor(string(name) + " <" + string(email) + ">"), unix, true
-}
-
-func decodeCommitFallback(hash plumbing.Hash, data []byte) (parsedCommit, error) {
-	mem := &plumbing.MemoryObject{}
-	mem.SetType(plumbing.CommitObject)
-	mem.SetSize(int64(len(data)))
-	w, err := mem.Writer()
-	if err != nil {
-		return parsedCommit{}, err
-	}
-	if _, err := w.Write(data); err != nil {
-		_ = w.Close()
-		return parsedCommit{}, err
-	}
-	if err := w.Close(); err != nil {
-		return parsedCommit{}, err
-	}
-	var c object.Commit
-	if err := c.Decode(mem); err != nil {
-		return parsedCommit{}, err
-	}
-	return parsedCommit{
-		hash:       hash,
-		tree:       c.TreeHash,
-		parents:    c.ParentHashes,
-		author:     model.Actor(fmt.Sprintf("%s <%s>", c.Author.Name, c.Author.Email)),
-		authorTime: c.Author.When.Unix(),
-	}, nil
 }
 
 func findTreeEntry(data []byte, target string) (plumbing.Hash, bool, error) {
