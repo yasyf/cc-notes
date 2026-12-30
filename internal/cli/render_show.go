@@ -11,16 +11,13 @@ import (
 	"github.com/yasyf/cc-notes/model"
 )
 
-// renderNoteShow renders the lean show view: the fixed-order header block,
-// then the body separated by a blank line. The header carries the verify
-// metadata, the supersede edges in both directions, the computed drift
-// verdict, and one attachment line per attachment (with a missing-locally
-// marker when the content has not been synced). The deleted header appears
-// only on a tombstoned note.
-func renderNoteShow(n model.Note, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
+func renderDocumentShow(n model.Note, when *string, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
 	var b strings.Builder
 	header(&b, "id", string(n.ID))
 	header(&b, "title", n.Title)
+	if when != nil {
+		header(&b, "when", orDash(*when))
+	}
 	header(&b, "tags", csvOrDash(n.Tags))
 	header(&b, "commits", csvOrDash(render.AnchorValues(n.Anchors, model.AnchorCommit)))
 	header(&b, "paths", csvOrDash(render.AnchorValues(n.Anchors, model.AnchorPath)))
@@ -51,43 +48,14 @@ func renderNoteShow(n model.Note, drift string, supersedes []model.EntityID, att
 	return b.String()
 }
 
-func renderAnswerShow(a model.Answer, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
-	var b strings.Builder
-	header(&b, "id", string(a.ID))
-	header(&b, "title", a.Title)
-	header(&b, "tags", csvOrDash(a.Tags))
-	header(&b, "commits", csvOrDash(render.AnchorValues(a.Anchors, model.AnchorCommit)))
-	header(&b, "paths", csvOrDash(render.AnchorValues(a.Anchors, model.AnchorPath)))
-	header(&b, "dirs", csvOrDash(render.AnchorValues(a.Anchors, model.AnchorDir)))
-	header(&b, "branches", csvOrDash(render.AnchorValues(a.Anchors, model.AnchorBranch)))
-	header(&b, "author", string(a.Author))
-	header(&b, "created", render.RFC3339(a.CreatedAt))
-	header(&b, "updated", render.RFC3339(a.UpdatedAt))
-	header(&b, "verified_at", orDash(render.OptTimeString(a.VerifiedAt)))
-	header(&b, "verified_by", orDash(string(a.VerifiedBy)))
-	header(&b, "superseded_by", csvOrDash(shortIDs(a.SupersededBy)))
-	header(&b, "supersedes", csvOrDash(shortIDs(supersedes)))
-	header(&b, "drift", orDash(drift))
-	if a.StaleAt != 0 {
-		header(&b, "stale_at", orDash(render.OptTimeString(a.StaleAt)))
-		header(&b, "stale_by", string(a.StaleBy))
-		header(&b, "stale_reason", a.StaleReason)
-	}
-	attachmentHeaders(&b, atts)
-	if a.Deleted {
-		header(&b, "deleted", "true")
-	}
-	if a.Body != "" {
-		b.WriteByte('\n')
-		b.WriteString(a.Body)
-		b.WriteByte('\n')
-	}
-	return b.String()
+func renderNoteShow(n model.Note, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
+	return renderDocumentShow(n, nil, drift, supersedes, atts)
 }
 
-// attachmentHeaders writes one attachment header line per attachment:
-// "<name> (<size> bytes, oid <oid7>)", with a missing-locally marker when the
-// content is not in the local LFS store yet; a read downloads it.
+func renderAnswerShow(a model.Answer, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
+	return renderDocumentShow(noteFromAnswer(a), nil, drift, supersedes, atts)
+}
+
 func attachmentHeaders(b *strings.Builder, atts []attachmentDTO) {
 	for _, a := range atts {
 		header(b, "attachment", attachmentDisplay(a))
@@ -101,45 +69,8 @@ func attachmentDisplay(a attachmentDTO) string {
 	return fmt.Sprintf("%s (%d bytes, oid %s)", a.Name, a.Size, a.OID[:7])
 }
 
-// renderDocShow renders the lean show view of a doc: the fixed-order header
-// block, with the free-text When trigger on a "when" line right after the
-// title, then the body separated by a blank line. The header carries the
-// verify metadata, the supersede edges in both directions, the computed
-// drift verdict, and one attachment line per attachment. The deleted header
-// appears only on a tombstoned doc.
 func renderDocShow(d model.Doc, drift string, supersedes []model.EntityID, atts []attachmentDTO) string {
-	var b strings.Builder
-	header(&b, "id", string(d.ID))
-	header(&b, "title", d.Title)
-	header(&b, "when", orDash(d.When))
-	header(&b, "tags", csvOrDash(d.Tags))
-	header(&b, "commits", csvOrDash(render.AnchorValues(d.Anchors, model.AnchorCommit)))
-	header(&b, "paths", csvOrDash(render.AnchorValues(d.Anchors, model.AnchorPath)))
-	header(&b, "dirs", csvOrDash(render.AnchorValues(d.Anchors, model.AnchorDir)))
-	header(&b, "branches", csvOrDash(render.AnchorValues(d.Anchors, model.AnchorBranch)))
-	header(&b, "author", string(d.Author))
-	header(&b, "created", render.RFC3339(d.CreatedAt))
-	header(&b, "updated", render.RFC3339(d.UpdatedAt))
-	header(&b, "verified_at", orDash(render.OptTimeString(d.VerifiedAt)))
-	header(&b, "verified_by", orDash(string(d.VerifiedBy)))
-	header(&b, "superseded_by", csvOrDash(shortIDs(d.SupersededBy)))
-	header(&b, "supersedes", csvOrDash(shortIDs(supersedes)))
-	header(&b, "drift", orDash(drift))
-	if d.StaleAt != 0 {
-		header(&b, "stale_at", orDash(render.OptTimeString(d.StaleAt)))
-		header(&b, "stale_by", string(d.StaleBy))
-		header(&b, "stale_reason", d.StaleReason)
-	}
-	attachmentHeaders(&b, atts)
-	if d.Deleted {
-		header(&b, "deleted", "true")
-	}
-	if d.Body != "" {
-		b.WriteByte('\n')
-		b.WriteString(d.Body)
-		b.WriteByte('\n')
-	}
-	return b.String()
+	return renderDocumentShow(noteFromDoc(d), &d.When, drift, supersedes, atts)
 }
 
 // renderLogShow renders the lean show view of a log: the fixed-order header

@@ -24,8 +24,7 @@ Prefer the `cc-notes` MCP server when one is connected, for its 18 high-frequenc
 tools; use the `ccn` CLI (`ccn --help`) for everything else. Each MCP tool
 drives the CLI in-process and returns `--json`:
 
-- [references/mcp-tools.md](references/mcp-tools.md) lists the tools, summaries
-  versus full records, properties, and CLI-only commands.
+- [references/mcp-tools.md](references/mcp-tools.md) lists the tools, summaries vs. full records, properties, and CLI-only commands.
 
 ## Common commands
 
@@ -33,6 +32,7 @@ drives the CLI in-process and returns `--json`:
 `note_add`, `ccn doc add`, `answer_add`, `log_add`, `papercut` for knowledge ·
 `ccn ledger row set --session` for commitments · `ccn reconcile` and `ccn sync`
 after merges. The "Read a reference" table says which file holds each in full.
+To show a person the board, write `ccn status --page <file>.page.json` and publish with `cc-present show <file>.page.json --session <page-name>`.
 
 ## Automatic hooks
 
