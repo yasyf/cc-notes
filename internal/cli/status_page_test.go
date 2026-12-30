@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -226,13 +227,47 @@ func TestBuildStatusPageDecisions(t *testing.T) {
 
 	t.Run("held unblocked backlog task explains assignee hold", func(t *testing.T) {
 		held := makeTask(0, "held task")
-		held.Assignee = "bob"
+		held.Assignee = "Bob <bob@example.com>"
 		report := notes.StatusReport{
 			Backlog: []notes.StatusBacklogTask{{Task: held, Ready: false}},
 		}
 		page := buildStatusPage(report, true)
-		if got := page.Blocks[0].Rows[0][3]; got != "held by bob" {
-			t.Errorf("blocked_by cell = %v, want held by bob", got)
+		if !slices.Equal(page.Blocks[0].Columns, []string{"Title", "Blocked by", "ID", "Priority"}) {
+			t.Errorf("blocked columns = %v", page.Blocks[0].Columns)
+		}
+		if got := page.Blocks[0].Rows[0][1]; got != "held by Bob" {
+			t.Errorf("blocked_by cell = %v, want held by Bob", got)
+		}
+	})
+
+	t.Run("in-progress backlog tasks stay out of blocked and strip assignee email", func(t *testing.T) {
+		wip := makeTask(0, "active task")
+		wip.Status = model.StatusInProgress
+		wip.Assignee = "Alice Worker <alice@example.com>"
+		blocked := makeTask(1, "waiting task")
+		blocked.BlockedBy = []model.EntityID{wip.ID}
+		report := notes.StatusReport{
+			Backlog: []notes.StatusBacklogTask{
+				{Task: wip, Ready: false},
+				{Task: blocked, Ready: false},
+			},
+			InProgress: []notes.StatusAssignee{{
+				Assignee: wip.Assignee,
+				Tasks:    []notes.StatusTask{{Task: wip, Stale: true}},
+			}},
+		}
+		page := buildStatusPage(report, true)
+		if page.Title != "Task board: 1 in progress, 0 ready, 1 blocked" {
+			t.Errorf("title = %q, want 1 in progress, 0 ready, 1 blocked", page.Title)
+		}
+		if !slices.Equal(page.Blocks[0].Columns, []string{"Title", "Lease", "Assignee", "ID", "Priority"}) {
+			t.Errorf("in-progress columns = %v", page.Blocks[0].Columns)
+		}
+		if got := page.Blocks[0].Rows[0][2]; got != "Alice Worker" {
+			t.Errorf("assignee cell = %v, want Alice Worker", got)
+		}
+		if len(page.Blocks[1].Rows) != 1 || page.Blocks[1].Rows[0][0] != "waiting task" {
+			t.Errorf("blocked rows = %+v, want only waiting task", page.Blocks[1].Rows)
 		}
 	})
 }

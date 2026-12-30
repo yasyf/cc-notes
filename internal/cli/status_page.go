@@ -68,6 +68,9 @@ func writeStatusPage(cmd *cobra.Command, pagePath, commonDir string, report note
 func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 	var ready, blocked []model.Task
 	for _, bt := range report.Backlog {
+		if bt.Task.Status == model.StatusInProgress {
+			continue
+		}
 		if bt.Ready {
 			ready = append(ready, bt.Task)
 		} else {
@@ -121,10 +124,10 @@ func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 				if len(rows) == statusPageRowCap {
 					break
 				}
-				rows = append(rows, []any{string(grp.Assignee), st.Task.ID.Short(), fmt.Sprintf("P%d", st.Task.Priority), st.Task.Title, pageLeaseCell(st.Stale)})
+				rows = append(rows, []any{st.Task.Title, pageLeaseCell(st.Stale), pageActorName(grp.Assignee), st.Task.ID.Short(), fmt.Sprintf("P%d", st.Task.Priority)})
 			}
 		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("In progress (%d)", inProgTotal), inProgTotal, []string{"Assignee", "ID", "Priority", "Title", "Lease"}, rows, false))
+		blocks = append(blocks, pageTable(fmt.Sprintf("In progress (%d)", inProgTotal), inProgTotal, []string{"Title", "Lease", "Assignee", "ID", "Priority"}, rows, false))
 	}
 	if len(report.YourBranch) > 0 {
 		title := fmt.Sprintf("Your branch (%d)", len(report.YourBranch))
@@ -148,9 +151,9 @@ func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 	if len(blocked) > 0 {
 		rows := make([][]any, 0, min(len(blocked), statusPageRowCap))
 		for _, t := range blocked[:min(len(blocked), statusPageRowCap)] {
-			rows = append(rows, []any{t.ID.Short(), fmt.Sprintf("P%d", t.Priority), t.Title, pageBlockerText(t)})
+			rows = append(rows, []any{t.Title, pageBlockerText(t), t.ID.Short(), fmt.Sprintf("P%d", t.Priority)})
 		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("Blocked (%d)", len(blocked)), len(blocked), []string{"ID", "Priority", "Title", "Blocked by"}, rows, tabbed))
+		blocks = append(blocks, pageTable(fmt.Sprintf("Blocked (%d)", len(blocked)), len(blocked), []string{"Title", "Blocked by", "ID", "Priority"}, rows, tabbed))
 	}
 	if !tasksOnly && len(report.Runs) > 0 {
 		rows := make([][]any, 0, min(len(report.Runs), statusPageRowCap))
@@ -229,9 +232,19 @@ func pageBlockerText(t model.Task) string {
 		return strings.Join(shortIDs(t.BlockedBy), ", ")
 	}
 	if t.Assignee != "" {
-		return "held by " + string(t.Assignee)
+		return "held by " + pageActorName(t.Assignee)
 	}
 	return "-"
+}
+
+func pageActorName(a model.Actor) string {
+	s := string(a)
+	if name, _, ok := strings.Cut(s, "<"); ok && strings.HasSuffix(s, ">") {
+		if name = strings.TrimSpace(name); name != "" {
+			return name
+		}
+	}
+	return s
 }
 
 func pageSessionName(commonDir, path string) string {
