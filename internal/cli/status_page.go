@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -68,29 +69,31 @@ func writeStatusPage(cmd *cobra.Command, pagePath, commonDir string, report note
 func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 	var ready, blocked []model.Task
 	for _, bt := range report.Backlog {
-		if bt.Ready {
+		switch {
+		case bt.Task.Status == model.StatusInProgress:
+		case bt.Ready:
 			ready = append(ready, bt.Task)
-		} else {
+		default:
 			blocked = append(blocked, bt.Task)
 		}
 	}
-	inProgTotal, staleTasks, staleRuns := 0, 0, 0
+	var inProgRows [][]any
+	inProgTotal, staleTasks := 0, 0
 	for _, grp := range report.InProgress {
 		inProgTotal += len(grp.Tasks)
 		for _, st := range grp.Tasks {
 			if st.Stale {
 				staleTasks++
 			}
-		}
-	}
-	for _, r := range report.Runs {
-		if r.Stale {
-			staleRuns++
+			if len(inProgRows) < statusPageRowCap {
+				inProgRows = append(inProgRows, []any{st.Task.Title, pageLeaseCell(st.Stale), pageActorName(grp.Assignee), st.Task.ID.Short(), fmt.Sprintf("P%d", st.Task.Priority)})
+			}
 		}
 	}
 	needsReview := report.Notes.NeedsReview + report.Docs.NeedsReview + report.Answers.NeedsReview
 
-	parts := []string{fmt.Sprintf("%d in progress", inProgTotal), fmt.Sprintf("%d ready", len(ready)), fmt.Sprintf("%d blocked", len(blocked))}
+	summary := fmt.Sprintf("%d in progress, %d ready, %d blocked", inProgTotal, len(ready), len(blocked))
+	parts := []string{summary}
 	if staleTasks > 0 {
 		parts = append(parts, fmt.Sprintf("%d stale", staleTasks))
 	}
@@ -101,65 +104,40 @@ func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 		parts = append(parts, fmt.Sprintf("%d need review", needsReview))
 	}
 
+	staleRun := slices.ContainsFunc(report.Runs, func(r notes.StatusRun) bool { return r.Stale })
 	tone := "good"
 	switch {
-	case staleTasks > 0 || report.SkippedOps > 0 || (!tasksOnly && (staleRuns > 0 || needsReview > 0 || report.Investigations.OpenFindings > 0)):
+	case staleTasks > 0 || report.SkippedOps > 0 || (!tasksOnly && (staleRun || needsReview > 0 || report.Investigations.OpenFindings > 0)):
 		tone = "warn"
 	case inProgTotal > 0 || len(ready) > 0 || len(blocked) > 0 || len(report.YourBranch) > 0 || (!tasksOnly && len(report.Runs) > 0):
 		tone = "info"
 	}
 
-	next := statusPageNext(report, ready, inProgTotal, staleTasks, len(blocked), needsReview, tasksOnly)
 	var blocks []uiBlock
 	if report.SkippedOps > 0 {
 		blocks = append(blocks, uiBlock{Kind: "callout", Tone: "warn", Text: fmt.Sprintf("Skipped %d op(s) this cc-notes cannot fold; %s", report.SkippedOps, UpgradeRemedy)})
 	}
 	if inProgTotal > 0 {
-		rows := make([][]any, 0, min(inProgTotal, statusPageRowCap))
-		for _, grp := range report.InProgress {
-			for _, st := range grp.Tasks {
-				if len(rows) == statusPageRowCap {
-					break
-				}
-				rows = append(rows, []any{string(grp.Assignee), st.Task.ID.Short(), fmt.Sprintf("P%d", st.Task.Priority), st.Task.Title, pageLeaseCell(st.Stale)})
-			}
-		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("In progress (%d)", inProgTotal), inProgTotal, []string{"Assignee", "ID", "Priority", "Title", "Lease"}, rows, false))
+		blocks = append(blocks, pageTable(fmt.Sprintf("In progress (%d)", inProgTotal), inProgTotal, []string{"Title", "Lease", "Assignee", "ID", "Priority"}, inProgRows, false))
 	}
-	if len(report.YourBranch) > 0 {
-		title := fmt.Sprintf("Your branch (%d)", len(report.YourBranch))
-		if report.Branch != "" {
-			title = fmt.Sprintf("Your branch: %s (%d)", report.Branch, len(report.YourBranch))
-		}
-		rows := make([][]any, 0, min(len(report.YourBranch), statusPageRowCap))
-		for _, t := range report.YourBranch[:min(len(report.YourBranch), statusPageRowCap)] {
-			rows = append(rows, []any{t.ID.Short(), string(t.Status), fmt.Sprintf("P%d", t.Priority), orDash(string(t.Assignee)), t.Title})
-		}
-		blocks = append(blocks, pageTable(title, len(report.YourBranch), []string{"ID", "Status", "Priority", "Assignee", "Title"}, rows, false))
+	branchLabel := "Your branch"
+	if report.Branch != "" {
+		branchLabel += ": " + string(report.Branch)
 	}
+	blocks = appendPageTable(blocks, branchLabel, []string{"Title", "Status", "Assignee", "ID", "Priority"}, report.YourBranch, false, func(t model.Task) []any {
+		return []any{t.Title, string(t.Status), orDash(pageActorName(t.Assignee)), t.ID.Short(), fmt.Sprintf("P%d", t.Priority)}
+	})
 	tabbed := len(ready) > 0 && len(blocked) > 0
-	if len(ready) > 0 {
-		rows := make([][]any, 0, min(len(ready), statusPageRowCap))
-		for _, t := range ready[:min(len(ready), statusPageRowCap)] {
-			rows = append(rows, []any{t.ID.Short(), fmt.Sprintf("P%d", t.Priority), t.Title})
-		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("Ready (%d)", len(ready)), len(ready), []string{"ID", "Priority", "Title"}, rows, tabbed))
-	}
-	if len(blocked) > 0 {
-		rows := make([][]any, 0, min(len(blocked), statusPageRowCap))
-		for _, t := range blocked[:min(len(blocked), statusPageRowCap)] {
-			rows = append(rows, []any{t.ID.Short(), fmt.Sprintf("P%d", t.Priority), t.Title, pageBlockerText(t)})
-		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("Blocked (%d)", len(blocked)), len(blocked), []string{"ID", "Priority", "Title", "Blocked by"}, rows, tabbed))
-	}
-	if !tasksOnly && len(report.Runs) > 0 {
-		rows := make([][]any, 0, min(len(report.Runs), statusPageRowCap))
-		for _, r := range report.Runs[:min(len(report.Runs), statusPageRowCap)] {
-			rows = append(rows, []any{r.Runbook.Short(), render.ShortWireID(r.Run.ID), r.Title, string(r.Run.Runner), pageLeaseCell(r.Stale)})
-		}
-		blocks = append(blocks, pageTable(fmt.Sprintf("Runs in flight (%d)", len(report.Runs)), len(report.Runs), []string{"Runbook", "Run", "Title", "Runner", "Lease"}, rows, false))
-	}
+	blocks = appendPageTable(blocks, "Ready", []string{"ID", "Priority", "Title"}, ready, tabbed, func(t model.Task) []any {
+		return []any{t.ID.Short(), fmt.Sprintf("P%d", t.Priority), t.Title}
+	})
+	blocks = appendPageTable(blocks, "Blocked", []string{"Title", "Blocked by", "ID", "Priority"}, blocked, tabbed, func(t model.Task) []any {
+		return []any{t.Title, pageBlockerText(t), t.ID.Short(), fmt.Sprintf("P%d", t.Priority)}
+	})
 	if !tasksOnly {
+		blocks = appendPageTable(blocks, "Runs in flight", []string{"Title", "Lease", "Runner", "Runbook", "Run"}, report.Runs, false, func(r notes.StatusRun) []any {
+			return []any{r.Title, pageLeaseCell(r.Stale), pageActorName(r.Run.Runner), r.Runbook.Short(), render.ShortWireID(r.Run.ID)}
+		})
 		blocks = append(blocks, pageTable("Records", 0, []string{"Kind", "Total", "Attention"}, [][]any{
 			{"Notes", strconv.Itoa(report.Notes.Total), pageAttentionCell(report.Notes.NeedsReview, "need review")},
 			{"Docs", strconv.Itoa(report.Docs.Total), pageAttentionCell(report.Docs.NeedsReview, "need review")},
@@ -174,8 +152,8 @@ func buildStatusPage(report notes.StatusReport, tasksOnly bool) uiPage {
 		blocks = append(blocks, uiBlock{Kind: "status", State: "done", Text: "No open or in-progress tasks."})
 	}
 	return uiPage{
-		Title:  fmt.Sprintf("Task board: %d in progress, %d ready, %d blocked", inProgTotal, len(ready), len(blocked)),
-		Glance: uiGlance{Tone: tone, Status: strings.Join(parts, ", "), Next: next},
+		Title:  "Task board: " + summary,
+		Glance: uiGlance{Tone: tone, Status: strings.Join(parts, ", "), Next: statusPageNext(report, ready, inProgTotal, staleTasks, len(blocked), needsReview, tasksOnly)},
 		Blocks: blocks,
 	}
 }
@@ -197,6 +175,17 @@ func statusPageNext(report notes.StatusReport, ready []model.Task, inProg, stale
 	default:
 		return "No open work"
 	}
+}
+
+func appendPageTable[T any](blocks []uiBlock, label string, cols []string, items []T, tabbed bool, row func(T) []any) []uiBlock {
+	if len(items) == 0 {
+		return blocks
+	}
+	rows := make([][]any, 0, min(len(items), statusPageRowCap))
+	for _, item := range items[:min(len(items), statusPageRowCap)] {
+		rows = append(rows, row(item))
+	}
+	return append(blocks, pageTable(fmt.Sprintf("%s (%d)", label, len(items)), len(items), cols, rows, tabbed))
 }
 
 func pageTable(title string, total int, cols []string, rows [][]any, tabbed bool) uiBlock {
@@ -229,9 +218,14 @@ func pageBlockerText(t model.Task) string {
 		return strings.Join(shortIDs(t.BlockedBy), ", ")
 	}
 	if t.Assignee != "" {
-		return "held by " + string(t.Assignee)
+		return "held by " + pageActorName(t.Assignee)
 	}
 	return "-"
+}
+
+func pageActorName(a model.Actor) string {
+	name, _, _ := strings.Cut(string(a), " <")
+	return name
 }
 
 func pageSessionName(commonDir, path string) string {
