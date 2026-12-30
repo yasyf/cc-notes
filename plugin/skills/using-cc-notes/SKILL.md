@@ -32,7 +32,7 @@ drives the CLI in-process and returns `--json`:
 `note_add`, `ccn doc add`, `answer_add`, `log_add`, `papercut` for knowledge ·
 `ccn ledger row set --session` for commitments · `ccn reconcile` and `ccn sync`
 after merges. The "Read a reference" table says which file holds each in full.
-To show a person the board, write `ccn status --page <file>.page.json` and publish with `cc-present show <file>.page.json --session <page-name>`.
+To show a person the board, write `ccn status --page <file>.page.json` and run the `cc-present show` line it prints; its `--session` name keeps each repo on its own page.
 
 ## Automatic hooks
 

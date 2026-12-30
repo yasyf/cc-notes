@@ -239,6 +239,7 @@ func TestBuildStatusPageDecisions(t *testing.T) {
 
 func TestStatusPageCLIWriteRefreshAndFailures(t *testing.T) {
 	dir := gittest.InitRepo(t)
+	session := "--session " + filepath.Base(dir) + "-tasks-board\n"
 	run := func(args ...string) (string, string, error) {
 		cmd := NewRootCmd()
 		var out, errBuf bytes.Buffer
@@ -280,7 +281,7 @@ func TestStatusPageCLIWriteRefreshAndFailures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status --page: %v", err)
 	}
-	if !strings.Contains(stdout, "wrote "+pageFile) || !strings.Contains(stdout, "cc-present show "+pageFile+" --session tasks-board") {
+	if !strings.Contains(stdout, "wrote "+pageFile) || !strings.Contains(stdout, "cc-present show "+pageFile+" "+session) {
 		t.Fatalf("stdout = %q, want wrote + publish hint with fixed session name", stdout)
 	}
 	if strings.Contains(stdout, `"blocks"`) {
@@ -303,8 +304,8 @@ func TestStatusPageCLIWriteRefreshAndFailures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status --page refresh: %v", err)
 	}
-	if !strings.Contains(stdout2, "--session tasks-board") {
-		t.Fatalf("refresh stdout = %q, want same --session tasks-board", stdout2)
+	if !strings.Contains(stdout2, session) {
+		t.Fatalf("refresh stdout = %q, want same %q", stdout2, session)
 	}
 	raw2, err := os.ReadFile(pageFile)
 	if err != nil {
@@ -323,5 +324,21 @@ func TestStatusPageCLIWriteRefreshAndFailures(t *testing.T) {
 	pageDash := assertValidPageSchema(t, []byte(dashOut))
 	if pageDash.Title != page2.Title {
 		t.Errorf("dash title = %q, want %q", pageDash.Title, page2.Title)
+	}
+}
+
+func TestPageSessionNameSeparatesRepos(t *testing.T) {
+	for _, tc := range []struct{ commonDir, path, want string }{
+		{"/src/api/.git", "/tmp/board.page.json", "api-board"},
+		{"/src/web/.git", "/tmp/board.page.json", "web-board"},
+		{"/src/api/.git", "api-board.page.json", "api-board"},
+		{"/src/api.git", "board.json", "api-board"},
+		{"/src/app/.git/modules/lib", "board.page.json", "lib-board"},
+		{"/src/site.js/.git", "my board.page.json", "site-js-my-board"},
+		{"/src/api/.git", ".page.json", "api"},
+	} {
+		if got := pageSessionName(tc.commonDir, tc.path); got != tc.want {
+			t.Errorf("pageSessionName(%q, %q) = %q, want %q", tc.commonDir, tc.path, got, tc.want)
+		}
 	}
 }

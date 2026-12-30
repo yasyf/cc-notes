@@ -26,7 +26,7 @@ func newStatusCmd() *cobra.Command {
 				return &UsageError{Err: errors.New("--page requires a file path")}
 			}
 			ctx := cmd.Context()
-			c, err := openClient(cmd)
+			s, c, err := openStoreClient(cmd)
 			if err != nil {
 				return err
 			}
@@ -40,7 +40,7 @@ func newStatusCmd() *cobra.Command {
 				return err
 			}
 			if pageSet {
-				return writeStatusPage(cmd, pagePath, report, tasksOnly)
+				return writeStatusPage(cmd, pagePath, s.CommonDir(), report, tasksOnly)
 			}
 			if tasksOnly {
 				if jsonOut {

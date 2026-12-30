@@ -46,7 +46,7 @@ type uiCell struct {
 	Tone string `json:"tone,omitempty"`
 }
 
-func writeStatusPage(cmd *cobra.Command, pagePath string, report notes.StatusReport, tasksOnly bool) error {
+func writeStatusPage(cmd *cobra.Command, pagePath, commonDir string, report notes.StatusReport, tasksOnly bool) error {
 	page := buildStatusPage(report, tasksOnly)
 	data, err := json.MarshalIndent(page, "", "  ")
 	if err != nil {
@@ -61,7 +61,7 @@ func writeStatusPage(cmd *cobra.Command, pagePath string, report notes.StatusRep
 		return err
 	}
 	_, err = fmt.Fprintf(cmd.OutOrStdout(), "wrote %s (%s)\npublish: cc-present show %s --session %s\n",
-		pagePath, page.Glance.Status, pagePath, pageSessionName(pagePath))
+		pagePath, page.Glance.Status, pagePath, pageSessionName(commonDir, pagePath))
 	return err
 }
 
@@ -234,14 +234,15 @@ func pageBlockerText(t model.Task) string {
 	return "-"
 }
 
-func pageSessionName(path string) string {
+func pageSessionName(commonDir, path string) string {
+	repo := filepath.Base(strings.TrimSuffix(strings.TrimSuffix(commonDir, "/.git"), ".git")) + "-"
 	base := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(path), ".page.json"), ".json")
 	s := strings.Map(func(r rune) rune {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
 			return r
 		}
 		return '-'
-	}, base)
+	}, repo+strings.TrimPrefix(base, repo))
 	if s = strings.Trim(s, "-_"); s != "" {
 		return s
 	}

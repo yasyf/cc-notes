@@ -389,7 +389,7 @@ A sectioned, read-only view to orient before picking up work:
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--json` | off | Emit JSON |
-| `--page <file>` | off | Write a cc-ui page JSON (`-` for stdout) with each table capped at 25 rows and its total; mutually exclusive with `--json` |
+| `--page <file>` | off | Write a cc-ui page JSON (`-` for stdout) with each table capped at 25 rows and its total, and print the `cc-present show` line that publishes it under `<repo>-<file>`; mutually exclusive with `--json` |
 | `--tasks` | off | Report only sections 1–3, skipping the other folds and the review behind the counts; the JSON keeps `branch`, `backlog`, `your_branch`, `in_progress`, and a `skipped_ops` over tasks alone |
 
 ```console
