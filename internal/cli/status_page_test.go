@@ -270,6 +270,27 @@ func TestBuildStatusPageDecisions(t *testing.T) {
 			t.Errorf("blocked rows = %+v, want only waiting task", page.Blocks[1].Rows)
 		}
 	})
+
+	t.Run("branch tasks and runs lead with title and strip actor email", func(t *testing.T) {
+		bt := makeTask(0, "branch work")
+		bt.Assignee = "Alice Worker <alice@example.com>"
+		report := notes.StatusReport{
+			Branch:     "feat/x",
+			YourBranch: []model.Task{bt},
+			Runs: []notes.StatusRun{{
+				Runbook: model.EntityID(fmt.Sprintf("%040x", 9)),
+				Title:   "nightly check",
+				Run:     model.RunbookRun{ID: "run0001", Runner: "CI Bot <ci@example.com>"},
+			}},
+		}
+		page := buildStatusPage(report, false)
+		if !slices.Equal(page.Blocks[0].Columns, []string{"Title", "Status", "Assignee", "ID", "Priority"}) || page.Blocks[0].Rows[0][0] != "branch work" || page.Blocks[0].Rows[0][2] != "Alice Worker" {
+			t.Errorf("your-branch block = %+v", page.Blocks[0])
+		}
+		if !slices.Equal(page.Blocks[1].Columns, []string{"Title", "Lease", "Runner", "Runbook", "Run"}) || page.Blocks[1].Rows[0][0] != "nightly check" || page.Blocks[1].Rows[0][2] != "CI Bot" {
+			t.Errorf("runs block = %+v", page.Blocks[1])
+		}
+	})
 }
 
 func TestStatusPageCLIWriteRefreshAndFailures(t *testing.T) {
