@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -13,30 +14,39 @@ import (
 
 func newStatusCmd() *cobra.Command {
 	var jsonOut, tasksOnly bool
+	var pagePath string
 	cmd := &cobra.Command{
 		Use:     "status",
 		Aliases: []string{"board"},
 		Short:   "Orient: the backlog by readiness, your branch, in-progress leases, runs in flight, and record counts",
 		Args:    exactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			pageSet := cmd.Flags().Changed("page")
+			if pageSet && strings.TrimSpace(pagePath) == "" {
+				return &UsageError{Err: errors.New("--page requires a file path")}
+			}
 			ctx := cmd.Context()
 			c, err := openClient(cmd)
 			if err != nil {
 				return err
 			}
+			var report notes.StatusReport
 			if tasksOnly {
-				report, err := c.TaskStatus(ctx)
-				if err != nil {
-					return err
-				}
+				report, err = c.TaskStatus(ctx)
+			} else {
+				report, err = c.Status(ctx)
+			}
+			if err != nil {
+				return err
+			}
+			if pageSet {
+				return writeStatusPage(cmd, pagePath, report, tasksOnly)
+			}
+			if tasksOnly {
 				if jsonOut {
 					return printTaskStatusJSON(cmd, report)
 				}
 				return printTaskStatusText(cmd, report)
-			}
-			report, err := c.Status(ctx)
-			if err != nil {
-				return err
 			}
 			if jsonOut {
 				return printStatusJSON(cmd, report)
@@ -45,7 +55,9 @@ func newStatusCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit JSON")
+	cmd.Flags().StringVar(&pagePath, "page", "", "write a cc-ui page JSON to file (or - for stdout)")
 	cmd.Flags().BoolVar(&tasksOnly, "tasks", false, "report only the task buckets — backlog, your branch, in-progress leases — skipping the record counts and their drift review")
+	cmd.MarkFlagsMutuallyExclusive("json", "page")
 	return cmd
 }
 
@@ -97,8 +109,6 @@ func writeTaskBuckets(b *strings.Builder, report notes.StatusReport) {
 	}
 }
 
-// readyFlag renders a backlog task's dependency verdict as the board's
-// ready/blocked column.
 func readyFlag(ready bool) string {
 	if ready {
 		return "ready"
@@ -106,7 +116,6 @@ func readyFlag(ready bool) string {
 	return "blocked"
 }
 
-// staleFlag renders a lease verdict as the board's fresh/STALE column.
 func staleFlag(stale bool) string {
 	if stale {
 		return "STALE"
@@ -169,8 +178,6 @@ func statusAssigneeDTOs(groups []notes.StatusAssignee, blocks map[model.EntityID
 	return dtos
 }
 
-// taskSummaryDTOs maps tasks to their JSON summary DTOs against one
-// TasksBlockingIndex pass, nil when there are none.
 func taskSummaryDTOs(tasks []model.Task, blocks map[model.EntityID][]model.EntityID) []taskSummaryDTO {
 	dtos := make([]taskSummaryDTO, 0, len(tasks))
 	for _, t := range tasks {
@@ -179,8 +186,6 @@ func taskSummaryDTOs(tasks []model.Task, blocks map[model.EntityID][]model.Entit
 	return dtos
 }
 
-// statusBacklogDTOs maps backlog rows to their JSON DTOs against the same
-// TasksBlockingIndex pass every other status slice reads.
 func statusBacklogDTOs(backlog []notes.StatusBacklogTask, blocks map[model.EntityID][]model.EntityID) []statusBacklogDTO {
 	dtos := make([]statusBacklogDTO, 0, len(backlog))
 	for _, bt := range backlog {
@@ -189,10 +194,6 @@ func statusBacklogDTOs(backlog []notes.StatusBacklogTask, blocks map[model.Entit
 	return dtos
 }
 
-// statusDTO fixes the JSON field order for a status report: the current
-// branch, the backlog and your-branch task slices, the in-progress tasks
-// grouped by assignee, the runs in flight, the note, doc, answer, log, papercut,
-// and investigation summaries, and the skipped-op count.
 type statusDTO struct {
 	Branch         string                  `json:"branch"`
 	Backlog        []statusBacklogDTO      `json:"backlog,omitempty"`
@@ -209,9 +210,6 @@ type statusDTO struct {
 	SkippedOps     int                     `json:"skipped_ops"`
 }
 
-// statusTasksDTO is the task-buckets-only status report: the same branch,
-// backlog, your-branch, and in-progress fields as statusDTO, and the skipped-op
-// count over tasks alone.
 type statusTasksDTO struct {
 	Branch     string              `json:"branch"`
 	Backlog    []statusBacklogDTO  `json:"backlog,omitempty"`
@@ -220,16 +218,11 @@ type statusTasksDTO struct {
 	SkippedOps int                 `json:"skipped_ops"`
 }
 
-// statusBacklogDTO embeds a taskSummaryDTO, inlining its fields, plus the
-// dependency verdict: whether the task is claimable right now.
 type statusBacklogDTO struct {
 	taskSummaryDTO
 	Ready bool `json:"ready"`
 }
 
-// statusRunDTO is one runbook run still in flight: the owning runbook and its
-// title, the run's identity and runner, its RFC3339 UTC start, and the
-// lease-style stale verdict.
 type statusRunDTO struct {
 	Runbook   string `json:"runbook"`
 	Title     string `json:"title"`
@@ -239,39 +232,29 @@ type statusRunDTO struct {
 	Stale     bool   `json:"stale"`
 }
 
-// statusAssigneeDTO groups one assignee's in-progress tasks.
 type statusAssigneeDTO struct {
 	Assignee string           `json:"assignee"`
 	Tasks    []statusStaleDTO `json:"tasks"`
 }
 
-// statusStaleDTO embeds a taskSummaryDTO, inlining its fields, plus the
-// reader-side stale verdict.
 type statusStaleDTO struct {
 	taskSummaryDTO
 	Stale bool `json:"stale"`
 }
 
-// statusNotesDTO is the note summary: total notes and the count needing review.
 type statusNotesDTO struct {
 	Total       int `json:"total"`
 	NeedsReview int `json:"needs_review"`
 }
 
-// statusLogsDTO is the log and papercut summary: a bare total. Neither carries
-// a freshness lifecycle, so there is no needs_review count.
 type statusLogsDTO struct {
 	Total int `json:"total"`
 }
 
-// statusPlansDTO is the in-flight-plan summary: the plans still draft,
-// approved, or executing. A plan goes out of date through its status machine
-// rather than a freshness lifecycle, so there is no needs_review count.
 type statusPlansDTO struct {
 	InFlight int `json:"in_flight"`
 }
 
-// statusInvestigationsDTO is the active-investigation summary.
 type statusInvestigationsDTO struct {
 	Open            int `json:"open"`
 	AwaitingConfirm int `json:"awaiting_confirm"`

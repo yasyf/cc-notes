@@ -17,6 +17,7 @@ import (
 
 var excludedFlags = map[string]bool{
 	"json":        true,
+	"page":        true,
 	"checkout":    true,
 	"apply":       true,
 	"abort":       true,

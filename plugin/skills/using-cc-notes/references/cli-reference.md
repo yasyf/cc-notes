@@ -383,15 +383,13 @@ A sectioned, read-only view to orient before picking up work:
 2. your current branch's open and in-progress tasks,
 3. every in-progress task across all branches, grouped by assignee, each flagged `fresh` or
    `STALE` by its lease,
-4. every runbook run still in flight, with the same lease-style flag measured from its last
-   recorded step,
-5. the note, answer, doc, log, papercut, investigation, and plan counts, including how many notes,
-   answers, and docs need review, how many investigation findings are still undecided, and how many plans are in
-   flight (draft, approved, or executing).
+4. every runbook run still in flight, with the same lease-style flag measured from its last recorded step,
+5. the note, answer, doc, log, papercut, investigation, and plan counts, including how many notes, answers, and docs need review, how many investigation findings are still undecided, and how many plans are in flight (draft, approved, or executing).
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--json` | off | Emit JSON |
+| `--page <file>` | off | Write a cc-ui page JSON (`-` for stdout) with each table capped at 25 rows and its total; mutually exclusive with `--json` |
 | `--tasks` | off | Report only sections 1–3, skipping the other folds and the review behind the counts; the JSON keeps `branch`, `backlog`, `your_branch`, `in_progress`, and a `skipped_ops` over tasks alone |
 
 ```console
@@ -729,7 +727,7 @@ never part of normal sync.
 
 MCP: — (CLI-only: launches a local visualization web server or emits a JSON snapshot)
 
-Serve a live localhost web view of branch flow and note, answer, task, and doc lifecycles (`--port`, `--no-open`, `--poll`); it is a human-facing visualization, so tell the user about it or open it for them.
+Serve a loopback-only web view of branch flow and note, answer, task, and doc lifecycles (`--port`, `--no-open`, `--poll`); to share status with a person, use `ccn status --page <file>`.
 
 Use `cc-notes viz snapshot --json` (`--since`, `--max-lanes`, `--build-timeout`) in headless environments or Cursor Canvas apps to emit the branch lanes, lifecycle events, entity legend, dependency DAG (`dag.nodes` / `dag.edges`), and file/directory anchors (`anchors`) as a single JSON snapshot without starting a web server.
 

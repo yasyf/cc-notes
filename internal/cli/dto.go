@@ -32,15 +32,7 @@ type attachmentDTO struct {
 	Present bool   `json:"present"`
 }
 
-// noteDTO fixes the JSON field order and formats for note output: full hex
-// id, RFC3339 UTC timestamps, sorted set slices, per-anchor witnesses, the
-// verify metadata, every replacement id, the reverse supersede index, the
-// transitive supersede heads, and the computed drift verdict. Only the id,
-// title, and timestamps survive their zero value.
-type noteDTO struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Body           string          `json:"body,omitempty"`
+type noteTailDTO struct {
 	Tags           []string        `json:"tags,omitempty"`
 	Anchors        []anchorDTO     `json:"anchors,omitempty"`
 	Author         string          `json:"author,omitempty"`
@@ -60,9 +52,13 @@ type noteDTO struct {
 	Attachments    []attachmentDTO `json:"attachments,omitempty"`
 }
 
-// noteSummaryDTO is one note in a listing or write acknowledgement: the
-// identity, the tags, the drift verdict, the commit the note was last checked
-// against, and the expiry reason, without the body.
+type noteDTO struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body,omitempty"`
+	noteTailDTO
+}
+
 type noteSummaryDTO struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
@@ -74,35 +70,14 @@ type noteSummaryDTO struct {
 	StaleReason    string   `json:"stale_reason,omitempty"`
 }
 
-// docDTO fixes the JSON field order and formats for doc output: the noteDTO
-// shape plus the free-text When trigger, surfaced verbatim right after the
-// body.
 type docDTO struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Body           string          `json:"body,omitempty"`
-	When           string          `json:"when,omitempty"`
-	Tags           []string        `json:"tags,omitempty"`
-	Anchors        []anchorDTO     `json:"anchors,omitempty"`
-	Author         string          `json:"author,omitempty"`
-	CreatedAt      string          `json:"created_at"`
-	UpdatedAt      string          `json:"updated_at"`
-	VerifiedAt     *string         `json:"verified_at,omitempty"`
-	VerifiedBy     *string         `json:"verified_by,omitempty"`
-	VerifiedCommit *string         `json:"verified_commit,omitempty"`
-	SupersededBy   []string        `json:"superseded_by,omitempty"`
-	Supersedes     []string        `json:"supersedes,omitempty"`
-	LiveHead       []string        `json:"live_head,omitempty"`
-	Drift          *string         `json:"drift,omitempty"`
-	Deleted        bool            `json:"deleted,omitempty"`
-	StaleAt        *string         `json:"stale_at,omitempty"`
-	StaleBy        *string         `json:"stale_by,omitempty"`
-	StaleReason    *string         `json:"stale_reason,omitempty"`
-	Attachments    []attachmentDTO `json:"attachments,omitempty"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Body  string `json:"body,omitempty"`
+	When  string `json:"when,omitempty"`
+	noteTailDTO
 }
 
-// docSummaryDTO is the noteSummaryDTO shape plus the free-text When trigger,
-// the field a reader needs to decide whether the doc applies.
 type docSummaryDTO struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
@@ -116,27 +91,11 @@ type docSummaryDTO struct {
 }
 
 type answerDTO struct {
-	ID             string          `json:"id"`
-	Title          string          `json:"title"`
-	Body           string          `json:"body,omitempty"`
-	RetrievalText  string          `json:"retrieval_text,omitempty"`
-	Tags           []string        `json:"tags,omitempty"`
-	Anchors        []anchorDTO     `json:"anchors,omitempty"`
-	Author         string          `json:"author,omitempty"`
-	CreatedAt      string          `json:"created_at"`
-	UpdatedAt      string          `json:"updated_at"`
-	VerifiedAt     *string         `json:"verified_at,omitempty"`
-	VerifiedBy     *string         `json:"verified_by,omitempty"`
-	VerifiedCommit *string         `json:"verified_commit,omitempty"`
-	SupersededBy   []string        `json:"superseded_by,omitempty"`
-	Supersedes     []string        `json:"supersedes,omitempty"`
-	LiveHead       []string        `json:"live_head,omitempty"`
-	Drift          *string         `json:"drift,omitempty"`
-	Deleted        bool            `json:"deleted,omitempty"`
-	StaleAt        *string         `json:"stale_at,omitempty"`
-	StaleBy        *string         `json:"stale_by,omitempty"`
-	StaleReason    *string         `json:"stale_reason,omitempty"`
-	Attachments    []attachmentDTO `json:"attachments,omitempty"`
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	Body          string `json:"body,omitempty"`
+	RetrievalText string `json:"retrieval_text,omitempty"`
+	noteTailDTO
 }
 
 // answerSummaryDTO is one answer in a listing or write acknowledgement: the
@@ -296,9 +255,19 @@ type taskDTO struct {
 	ClosedForced bool           `json:"closed_forced,omitempty"`
 }
 
-// taskRunDTO is one tracked runbook run citing the task: the runbook that owns
-// the run (a run id is unique only within its runbook), the run's identity,
-// its status, and its RFC3339 UTC start and finish.
+type entitySummaryDTO struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type (
+	sprintSummaryDTO  = entitySummaryDTO
+	projectSummaryDTO = entitySummaryDTO
+	planSummaryDTO    = entitySummaryDTO
+)
+
 type taskRunDTO struct {
 	Runbook    string  `json:"runbook"`
 	Run        string  `json:"run"`
@@ -307,10 +276,6 @@ type taskRunDTO struct {
 	FinishedAt *string `json:"finished_at,omitempty"`
 }
 
-// taskSummaryDTO is one task in a listing or write acknowledgement: the fields
-// a reader needs to triage and claim, plus the planning edges and the
-// acceptance-criteria tally, without the description, comments, or the criteria
-// themselves.
 type taskSummaryDTO struct {
 	ID            string   `json:"id"`
 	Title         string   `json:"title"`
@@ -330,9 +295,6 @@ type taskSummaryDTO struct {
 	UpdatedAt     string   `json:"updated_at"`
 }
 
-// criterionDTO is one structured acceptance criterion: the full nonce id, its
-// text, the optional check script (omitted when none), the latest validation
-// status, and the optional evidence note recorded with that verdict.
 type criterionDTO struct {
 	ID     string `json:"id"`
 	Text   string `json:"text"`
@@ -341,9 +303,6 @@ type criterionDTO struct {
 	Note   string `json:"note,omitempty"`
 }
 
-// criterionSummaryDTO is one acceptance criterion in a listing: the identity,
-// the latest validation status, and the evidence note, reporting whether a
-// check script is attached rather than carrying its body.
 type criterionSummaryDTO struct {
 	ID        string `json:"id"`
 	Text      string `json:"text"`
@@ -352,10 +311,6 @@ type criterionSummaryDTO struct {
 	HasScript bool   `json:"has_script,omitempty"`
 }
 
-// sprintDTO fixes the JSON field order and formats for sprint output: full hex
-// ids, RFC3339 UTC timestamps, the user-set start/end dates, sorted set
-// slices, and the full-hex ids of the sprint's tasks (the reverse index,
-// passed in).
 type sprintDTO struct {
 	ID          string       `json:"id"`
 	Project     *string      `json:"project,omitempty"`
@@ -375,19 +330,6 @@ type sprintDTO struct {
 	Tasks       []string     `json:"tasks,omitempty"`
 }
 
-// sprintSummaryDTO is one sprint in a listing or write acknowledgement: the
-// identity and lifecycle status, without the description, comments, or task
-// roll-up.
-type sprintSummaryDTO struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	UpdatedAt string `json:"updated_at"`
-}
-
-// projectDTO fixes the JSON field order and formats for project output: full
-// hex ids, RFC3339 UTC timestamps, sorted set slices, and the full-hex ids of
-// the project's sprints and tasks (the reverse indexes, passed in).
 type projectDTO struct {
 	ID          string       `json:"id"`
 	Title       string       `json:"title"`
@@ -404,19 +346,6 @@ type projectDTO struct {
 	Tasks       []string     `json:"tasks,omitempty"`
 }
 
-// projectSummaryDTO is one project in a listing or write acknowledgement: the
-// identity and lifecycle status, without the description, comments, or sprint
-// and task roll-ups.
-type projectSummaryDTO struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	UpdatedAt string `json:"updated_at"`
-}
-
-// runbookStepDTO is one ordered runbook step: the full nonce id, its
-// instruction text, the optional shell command (omitted when none), and the
-// fractional-index position string.
 type runbookStepDTO struct {
 	ID       string `json:"id"`
 	Text     string `json:"text"`
@@ -424,10 +353,6 @@ type runbookStepDTO struct {
 	Position string `json:"position"`
 }
 
-// runbookRunStepDTO is one step's status within a run, in runbook step order:
-// the full step id, the step's current shell command so the run is
-// copy-pasteable, its recorded status ("pending" when no result), and the
-// recorded note.
 type runbookRunStepDTO struct {
 	Step    string `json:"step"`
 	Command string `json:"command,omitempty"`
@@ -435,10 +360,6 @@ type runbookRunStepDTO struct {
 	Note    string `json:"note,omitempty"`
 }
 
-// runbookRunDTO fixes the JSON field order for one tracked run: the full run
-// id, the optional cited task, the runner, the run status, RFC3339 UTC
-// start/finish (finish omitted while running), and one entry per current step
-// in order.
 type runbookRunDTO struct {
 	ID         string              `json:"id"`
 	Task       *string             `json:"task,omitempty"`
@@ -449,9 +370,6 @@ type runbookRunDTO struct {
 	Steps      []runbookRunStepDTO `json:"steps,omitempty"`
 }
 
-// runbookRunSummaryDTO is one tracked run in a listing or write
-// acknowledgement: the identity, the runner, and the step progress, without
-// the per-step entries.
 type runbookRunSummaryDTO struct {
 	ID         string `json:"id"`
 	Status     string `json:"status"`
@@ -461,9 +379,6 @@ type runbookRunSummaryDTO struct {
 	StepsTotal int    `json:"steps_total,omitempty"`
 }
 
-// runbookDTO fixes the JSON field order and formats for runbook output: full
-// hex ids, RFC3339 UTC timestamps, sorted set slices, the ordered steps, and
-// the append-only runs.
 type runbookDTO struct {
 	ID          string           `json:"id"`
 	Title       string           `json:"title"`
@@ -481,9 +396,6 @@ type runbookDTO struct {
 	Deleted     bool             `json:"deleted,omitempty"`
 }
 
-// runbookSummaryDTO is one runbook in a listing or write acknowledgement: the
-// identity, the lifecycle status, and the step and run tallies, without the
-// steps or runs.
 type runbookSummaryDTO struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
@@ -493,12 +405,6 @@ type runbookSummaryDTO struct {
 	RunCount  int    `json:"run_count,omitempty"`
 }
 
-// planDTO fixes the JSON field order and formats for plan output: full hex ids,
-// RFC3339 UTC timestamps, the recorded plan body verbatim, the outcome prose,
-// and the full-hex ids of the tasks implementing the plan (the reverse index of
-// their upward pointer, passed in). A plan carries no per-anchor witness and no
-// verify lifecycle, so every anchor omits its witness and there is no
-// verified/stale/drift field.
 type planDTO struct {
 	ID           string       `json:"id"`
 	Title        string       `json:"title"`
@@ -519,24 +425,28 @@ type planDTO struct {
 	Deleted      bool         `json:"deleted,omitempty"`
 }
 
-// planSummaryDTO is one plan in a listing or write acknowledgement: the
-// identity and lifecycle status, without the body, outcome, comments, or task
-// roll-up.
-type planSummaryDTO struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	UpdatedAt string `json:"updated_at"`
+func noteFromDoc(d model.Doc) model.Note {
+	return model.Note{
+		ID: d.ID, Title: d.Title, Body: d.Body, Tags: d.Tags, Anchors: d.Anchors,
+		Author: d.Author, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt, Deleted: d.Deleted,
+		VerifiedAt: d.VerifiedAt, VerifiedBy: d.VerifiedBy, VerifiedCommit: d.VerifiedCommit,
+		Witness: d.Witness, SupersededBy: d.SupersededBy, StaleAt: d.StaleAt,
+		StaleBy: d.StaleBy, StaleReason: d.StaleReason, Head: d.Head, Attachments: d.Attachments,
+	}
 }
 
-// newNoteDTO renders a note snapshot into its DTO. supersedes is the reverse
-// supersede index and liveHead the transitive supersede heads, both resolved by
-// the caller against the live listing.
-func newNoteDTO(n model.Note, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) noteDTO {
-	return noteDTO{
-		ID:             string(n.ID),
-		Title:          n.Title,
-		Body:           n.Body,
+func noteFromAnswer(a model.Answer) model.Note {
+	return model.Note{
+		ID: a.ID, Title: a.Title, Body: a.Body, Tags: a.Tags, Anchors: a.Anchors,
+		Author: a.Author, CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, Deleted: a.Deleted,
+		VerifiedAt: a.VerifiedAt, VerifiedBy: a.VerifiedBy, VerifiedCommit: a.VerifiedCommit,
+		Witness: a.Witness, SupersededBy: a.SupersededBy, StaleAt: a.StaleAt,
+		StaleBy: a.StaleBy, StaleReason: a.StaleReason, Head: a.Head, Attachments: a.Attachments,
+	}
+}
+
+func newNoteTailDTO(n model.Note, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) noteTailDTO {
+	return noteTailDTO{
 		Tags:           n.Tags,
 		Anchors:        anchorDTOs(n.Anchors, n.Witness),
 		Author:         string(n.Author),
@@ -557,8 +467,10 @@ func newNoteDTO(n model.Note, drift string, supersedes, liveHead []model.EntityI
 	}
 }
 
-// newNoteSummaryDTO renders a note snapshot and its drift verdict into the
-// listing projection, carrying the full id so it stays a usable handle.
+func newNoteDTO(n model.Note, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) noteDTO {
+	return noteDTO{ID: string(n.ID), Title: n.Title, Body: n.Body, noteTailDTO: newNoteTailDTO(n, drift, supersedes, liveHead, atts)}
+}
+
 func newNoteSummaryDTO(n model.Note, drift string) noteSummaryDTO {
 	return noteSummaryDTO{
 		ID:             string(n.ID),
@@ -572,36 +484,10 @@ func newNoteSummaryDTO(n model.Note, drift string) noteSummaryDTO {
 	}
 }
 
-// newDocDTO renders a doc snapshot into its DTO, mirroring newNoteDTO with the
-// When trigger.
 func newDocDTO(d model.Doc, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) docDTO {
-	return docDTO{
-		ID:             string(d.ID),
-		Title:          d.Title,
-		Body:           d.Body,
-		When:           d.When,
-		Tags:           d.Tags,
-		Anchors:        anchorDTOs(d.Anchors, d.Witness),
-		Author:         string(d.Author),
-		CreatedAt:      render.RFC3339(d.CreatedAt),
-		UpdatedAt:      render.RFC3339(d.UpdatedAt),
-		VerifiedAt:     render.OptTime(d.VerifiedAt),
-		VerifiedBy:     render.OptString(string(d.VerifiedBy)),
-		VerifiedCommit: render.OptString(string(d.VerifiedCommit)),
-		SupersededBy:   render.IDStrings(d.SupersededBy),
-		Supersedes:     render.IDStrings(supersedes),
-		LiveHead:       render.IDStrings(liveHead),
-		Drift:          render.OptString(drift),
-		Deleted:        d.Deleted,
-		StaleAt:        render.OptTime(d.StaleAt),
-		StaleBy:        render.OptString(string(d.StaleBy)),
-		StaleReason:    render.OptString(d.StaleReason),
-		Attachments:    atts,
-	}
+	return docDTO{ID: string(d.ID), Title: d.Title, Body: d.Body, When: d.When, noteTailDTO: newNoteTailDTO(noteFromDoc(d), drift, supersedes, liveHead, atts)}
 }
 
-// anchorDTOs renders anchors in stored order, stamping each with its content
-// witness when the entity carries one for that anchor.
 func anchorDTOs(anchors []model.Anchor, witness []model.AnchorWitness) []anchorDTO {
 	byAnchor := witnessIndex(witness)
 	out := make([]anchorDTO, 0, len(anchors))
@@ -616,8 +502,6 @@ func anchorDTOs(anchors []model.Anchor, witness []model.AnchorWitness) []anchorD
 	return out
 }
 
-// newDocSummaryDTO renders a doc snapshot and its drift verdict into the
-// listing projection, keeping the When trigger the reader selects on.
 func newDocSummaryDTO(d model.Doc, drift string) docSummaryDTO {
 	return docSummaryDTO{
 		ID:             string(d.ID),
@@ -633,29 +517,7 @@ func newDocSummaryDTO(d model.Doc, drift string) docSummaryDTO {
 }
 
 func newAnswerDTO(a model.Answer, drift string, supersedes, liveHead []model.EntityID, atts []attachmentDTO) answerDTO {
-	return answerDTO{
-		ID:             string(a.ID),
-		Title:          a.Title,
-		Body:           a.Body,
-		RetrievalText:  a.RetrievalText,
-		Tags:           a.Tags,
-		Anchors:        anchorDTOs(a.Anchors, a.Witness),
-		Author:         string(a.Author),
-		CreatedAt:      render.RFC3339(a.CreatedAt),
-		UpdatedAt:      render.RFC3339(a.UpdatedAt),
-		VerifiedAt:     render.OptTime(a.VerifiedAt),
-		VerifiedBy:     render.OptString(string(a.VerifiedBy)),
-		VerifiedCommit: render.OptString(string(a.VerifiedCommit)),
-		SupersededBy:   render.IDStrings(a.SupersededBy),
-		Supersedes:     render.IDStrings(supersedes),
-		LiveHead:       render.IDStrings(liveHead),
-		Drift:          render.OptString(drift),
-		Deleted:        a.Deleted,
-		StaleAt:        render.OptTime(a.StaleAt),
-		StaleBy:        render.OptString(string(a.StaleBy)),
-		StaleReason:    render.OptString(a.StaleReason),
-		Attachments:    atts,
-	}
+	return answerDTO{ID: string(a.ID), Title: a.Title, Body: a.Body, RetrievalText: a.RetrievalText, noteTailDTO: newNoteTailDTO(noteFromAnswer(a), drift, supersedes, liveHead, atts)}
 }
 
 type answerMatchDTO struct {
@@ -682,19 +544,13 @@ func newAnswerSummaryDTO(a model.Answer, drift string) answerSummaryDTO {
 	}
 }
 
-// newLogDTO renders a log snapshot into its DTO. A log carries no per-anchor
-// witness, so every anchor's witness is omitted.
 func newLogDTO(l model.Log, atts []attachmentDTO) logDTO {
-	anchors := make([]anchorDTO, 0, len(l.Anchors))
-	for _, a := range l.Anchors {
-		anchors = append(anchors, anchorDTO{Kind: string(a.Kind), Value: a.Value, Witness: nil})
-	}
 	return logDTO{
 		ID:          string(l.ID),
 		Title:       l.Title,
 		Entries:     logEntryDTOs(l.Entries),
 		Tags:        l.Tags,
-		Anchors:     anchors,
+		Anchors:     anchorDTOs(l.Anchors, nil),
 		Author:      string(l.Author),
 		CreatedAt:   render.RFC3339(l.CreatedAt),
 		UpdatedAt:   render.RFC3339(l.UpdatedAt),
@@ -735,12 +591,7 @@ func findingDTOs(findings []model.Finding) []findingDTO {
 	return out
 }
 
-// newInvestigationDTO renders an investigation snapshot into its DTO.
 func newInvestigationDTO(inv model.Investigation, atts []attachmentDTO) investigationDTO {
-	anchors := make([]anchorDTO, 0, len(inv.Anchors))
-	for _, anchor := range inv.Anchors {
-		anchors = append(anchors, anchorDTO{Kind: string(anchor.Kind), Value: anchor.Value, Witness: nil})
-	}
 	return investigationDTO{
 		ID:           string(inv.ID),
 		Title:        inv.Title,
@@ -754,7 +605,7 @@ func newInvestigationDTO(inv model.Investigation, atts []attachmentDTO) investig
 		FixCommits:   render.SHAStrings(inv.FixCommits),
 		Commits:      render.SHAStrings(inv.Commits),
 		Labels:       inv.Tags,
-		Anchors:      anchors,
+		Anchors:      anchorDTOs(inv.Anchors, nil),
 		SupersededBy: render.IDStrings(inv.SupersededBy),
 		Author:       string(inv.Author),
 		CreatedAt:    render.RFC3339(inv.CreatedAt),
@@ -1052,10 +903,6 @@ func newRunbookDTO(rb model.Runbook) runbookDTO {
 	for _, r := range rb.Runs {
 		runs = append(runs, newRunbookRunDTO(rb, r))
 	}
-	anchors := make([]anchorDTO, 0, len(rb.Anchors))
-	for _, a := range rb.Anchors {
-		anchors = append(anchors, anchorDTO{Kind: string(a.Kind), Value: a.Value, Witness: nil})
-	}
 	return runbookDTO{
 		ID:          string(rb.ID),
 		Title:       rb.Title,
@@ -1064,7 +911,7 @@ func newRunbookDTO(rb model.Runbook) runbookDTO {
 		Steps:       runbookStepDTOs(rb.Steps),
 		Runs:        runs,
 		Labels:      rb.Labels,
-		Anchors:     anchors,
+		Anchors:     anchorDTOs(rb.Anchors, nil),
 		Comments:    commentDTOs(rb.Comments),
 		Author:      string(rb.Author),
 		CreatedAt:   render.RFC3339(rb.CreatedAt),
@@ -1087,14 +934,7 @@ func newRunbookSummaryDTO(rb model.Runbook) runbookSummaryDTO {
 	}
 }
 
-// newPlanDTO renders a plan snapshot plus the reverse-index ids of the tasks
-// implementing it into its DTO. Like a task, a plan anchor carries no witness,
-// so every anchor's witness is omitted.
 func newPlanDTO(p model.Plan, tasks []model.EntityID) planDTO {
-	anchors := make([]anchorDTO, 0, len(p.Anchors))
-	for _, a := range p.Anchors {
-		anchors = append(anchors, anchorDTO{Kind: string(a.Kind), Value: a.Value, Witness: nil})
-	}
 	return planDTO{
 		ID:           string(p.ID),
 		Title:        p.Title,
@@ -1102,7 +942,7 @@ func newPlanDTO(p model.Plan, tasks []model.EntityID) planDTO {
 		Status:       string(p.Status),
 		Outcome:      p.Outcome,
 		Labels:       p.Labels,
-		Anchors:      anchors,
+		Anchors:      anchorDTOs(p.Anchors, nil),
 		SupersededBy: render.IDStrings(p.SupersededBy),
 		Tasks:        render.IDStrings(tasks),
 		Comments:     commentDTOs(p.Comments),
@@ -1216,13 +1056,7 @@ func ledgerRowDTOs(rows []model.LedgerRow) []ledgerRowDTO {
 	return out
 }
 
-// newLedgerDTO renders a ledger snapshot into its DTO, projecting the effective
-// column order so a reader sees the same columns the rendered table uses.
 func newLedgerDTO(l model.Ledger) ledgerDTO {
-	anchors := make([]anchorDTO, 0, len(l.Anchors))
-	for _, a := range l.Anchors {
-		anchors = append(anchors, anchorDTO{Kind: string(a.Kind), Value: a.Value, Witness: nil})
-	}
 	return ledgerDTO{
 		ID:          string(l.ID),
 		Title:       l.Title,
@@ -1231,7 +1065,7 @@ func newLedgerDTO(l model.Ledger) ledgerDTO {
 		Columns:     model.LedgerColumns(l),
 		Rows:        ledgerRowDTOs(l.Rows),
 		Labels:      l.Labels,
-		Anchors:     anchors,
+		Anchors:     anchorDTOs(l.Anchors, nil),
 		Comments:    commentDTOs(l.Comments),
 		Author:      string(l.Author),
 		CreatedAt:   render.RFC3339(l.CreatedAt),
