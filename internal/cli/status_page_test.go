@@ -83,7 +83,7 @@ func makeTask(i int, title string) model.Task {
 }
 
 func TestBuildStatusPageCapsTablesAt25WithTotals(t *testing.T) {
-	var backlog []notes.StatusBacklogTask
+	backlog := make([]notes.StatusBacklogTask, 0, 58)
 	for i := range 30 {
 		backlog = append(backlog, notes.StatusBacklogTask{Task: makeTask(i, fmt.Sprintf("ready-%d", i)), Ready: true})
 	}
@@ -92,17 +92,17 @@ func TestBuildStatusPageCapsTablesAt25WithTotals(t *testing.T) {
 		bt.BlockedBy = []model.EntityID{model.EntityID(fmt.Sprintf("%040x", i+1))}
 		backlog = append(backlog, notes.StatusBacklogTask{Task: bt, Ready: false})
 	}
-	var inProg []notes.StatusTask
+	inProg := make([]notes.StatusTask, 0, 27)
 	for i := range 27 {
 		task := makeTask(200+i, fmt.Sprintf("wip-%d", i))
 		task.Status = model.StatusInProgress
 		inProg = append(inProg, notes.StatusTask{Task: task, Stale: i == 0})
 	}
-	var branchTasks []model.Task
+	branchTasks := make([]model.Task, 0, 26)
 	for i := range 26 {
 		branchTasks = append(branchTasks, makeTask(300+i, fmt.Sprintf("branch-%d", i)))
 	}
-	var runs []notes.StatusRun
+	runs := make([]notes.StatusRun, 0, 29)
 	for i := range 29 {
 		runs = append(runs, notes.StatusRun{
 			Runbook: model.EntityID(fmt.Sprintf("%040x", 400+i)),
