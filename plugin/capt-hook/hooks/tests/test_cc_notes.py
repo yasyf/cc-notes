@@ -1482,22 +1482,27 @@ def test_float_session_tasks_floats_ready_backlog_first(monkeypatch, tmp_path) -
 
 
 def test_float_session_tasks_renders_stealable_lease(monkeypatch, tmp_path) -> None:
-    """An expired lease leads the block and carries the exact reclaim call.
+    """An expired lease on this branch carries the exact reclaim call; one elsewhere stays out.
 
     A fresh lease in the same group must NOT render: it is someone's live work, and a
-    steal hint on it would invite a race.
+    steal hint on it would invite a race. An expired lease on another branch or the
+    backlog is unrelated to this session and only costs prompt bytes.
     """
+    abandoned = {"id": "dead0001abc", "status": "in_progress", "title": "abandoned claim", "assignee": "ben <ben@example.com>"}
+    elsewhere = {"id": "gone0004abc", "status": "in_progress", "title": "abandoned elsewhere", "assignee": "cat"}
     report = {
         "in_progress": [
             {
                 "assignee": "ben <ben@example.com>",
                 "tasks": [
-                    {"id": "dead0001abc", "status": "in_progress", "title": "abandoned claim", "assignee": "ben <ben@example.com>", "stale": True},
+                    dict(abandoned, stale=True),
                     {"id": "live0002abc", "status": "in_progress", "title": "live claim", "assignee": "ben <ben@example.com>", "stale": False},
                 ],
-            }
+            },
+            {"assignee": "cat", "tasks": [dict(elsewhere, stale=True)]},
         ],
-        "backlog": [{"id": "back0003abc", "status": "open", "title": "shared work", "ready": True}],
+        "your_branch": [dict(abandoned)],
+        "backlog": [dict(elsewhere, ready=False), {"id": "back0003abc", "status": "open", "title": "shared work", "ready": True}],
     }
     result = float_session_tasks(_status_evt(monkeypatch, tmp_path, report))
     check("float steal: warns", result is not None and result.action is Action.warn, repr(result))
@@ -1509,6 +1514,7 @@ def test_float_session_tasks_renders_stealable_lease(monkeypatch, tmp_path) -> N
         )
         check("float steal: the expired lease leads", result.message.index("dead000") < result.message.index("back000"), result.message)
         check("float steal: a live lease is not offered", "live000" not in result.message, result.message)
+        check("float steal: an expired lease off this branch is not floated", "gone000" not in result.message, result.message)
 
 
 def test_float_session_tasks_silent_no_tasks(monkeypatch, tmp_path) -> None:
