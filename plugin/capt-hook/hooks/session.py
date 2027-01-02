@@ -46,12 +46,11 @@ from .common import (
 )
 def float_session_tasks(evt: UserPromptSubmitEvent) -> HookResult | None:
     report = parse_status(run_cc_notes(evt, "status", "--json", "--tasks"))
-    stealable = stale_leases(report)
-    backlog = sorted(status_tasks(report, "backlog"), key=lambda t: not t.get("ready"))
-    tasks = dedup_tasks(stealable + status_tasks(report, "your_branch") + backlog)
+    stale_ids = {t["id"] for t in stale_leases(report) if t.get("id")}
+    backlog = sorted((t for t in status_tasks(report, "backlog") if t.get("id") not in stale_ids), key=lambda t: not t.get("ready"))
+    tasks = dedup_tasks(status_tasks(report, "your_branch") + backlog)
     if not tasks:
         return None
-    stale_ids = {t["id"] for t in stealable if t.get("id")}
     lines = [render_steal_line(t) if t.get("id") in stale_ids else render_task_line(t) for t in tasks]
     lede = "Durable cc-notes tasks are in play. Run `cc-notes status` to orient, then `cc-notes task claim <id>` to take one:"
     return evt.warn(lede, *cap_lines(lines, SESSION_TASK_CAP, "run `cc-notes status`"))
